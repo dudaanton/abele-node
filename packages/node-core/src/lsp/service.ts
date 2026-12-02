@@ -30,6 +30,9 @@ type Slot = {
   tsserver?: string
   diagnosticProvider?: { identifier?: string }
   pulls?: Map<string, boolean>
+  diagnosticRetryAt?: number
+  deferredDiagnostics?: Set<string>
+  diagnosticTimer?: NodeJS.Timeout
 }
 export type LspOptions = {
   idleMs?: number
@@ -64,6 +67,8 @@ function waitFor<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 /** One process per server/root, shared by all devices and sessions. All URI boundaries are confined. */
 export class LspService {
+  private diagnosticTimeouts = 0
+  private starts = 0
   private slots = new Map<string, Slot>()
   private diagnostics = new Map<string, Map<Language, LspDiagnostic[]>>()
   private closed = false
@@ -220,6 +225,8 @@ export class LspService {
     clearTimeout(slot.timer)
     clearInterval(slot.memory)
     clearTimeout(slot.restart)
+    clearTimeout(slot.diagnosticTimer)
+    slot.deferredDiagnostics?.clear()
     slot.cancelRestart?.()
     for (const doc of slot.docs.values()) this.setDiagnostics(slot, doc.path, [])
     await slot.connection.stop()
@@ -274,6 +281,34 @@ export class LspService {
     }
     return items
   }
+  private deferDiagnostics(slot: Slot, path: string) {
+    if (!slot.docs.has(path)) return
+    ;(slot.deferredDiagnostics ??= new Set()).add(path)
+    if (slot.diagnosticTimer) return
+    slot.diagnosticTimer = setTimeout(
+      () => {
+        slot.diagnosticTimer = undefined
+        if (this.closed || this.slots.get(this.key(slot.root, slot.language)) !== slot) return
+        const remaining = (slot.diagnosticRetryAt ?? 0) - Date.now()
+        if (remaining > 0) {
+          for (const deferred of slot.deferredDiagnostics ?? []) {
+            if (slot.docs.has(deferred)) {
+              this.deferDiagnostics(slot, deferred)
+              break
+            }
+          }
+          return
+        }
+        for (const deferred of slot.deferredDiagnostics ?? []) {
+          slot.deferredDiagnostics!.delete(deferred)
+          const doc = slot.docs.get(deferred)
+          if (doc) this.pullDiagnostics(slot, doc)
+        }
+      },
+      Math.max(0, (slot.diagnosticRetryAt ?? 0) - Date.now())
+    )
+    slot.diagnosticTimer.unref()
+  }
   private pullDiagnostics(slot: Slot, doc: Document) {
     if (
       this.closed ||
@@ -282,6 +317,10 @@ export class LspService {
       !this.allowed(slot.root, slot.language)
     )
       return
+    if ((slot.diagnosticRetryAt ?? 0) > Date.now()) {
+      this.deferDiagnostics(slot, doc.path)
+      return
+    }
     const pulls = (slot.pulls ??= new Map())
     if (pulls.has(doc.path)) {
       pulls.set(doc.path, true)
@@ -314,6 +353,11 @@ export class LspService {
           slot.connection === connection &&
           this.allowed(slot.root, slot.language)
         ) {
+          if (error instanceof Error && error.message === 'lsp_timeout') {
+            this.diagnosticTimeouts++
+            slot.diagnosticRetryAt = Date.now() + 60_000
+            this.deferDiagnostics(slot, doc.path)
+          }
           console.warn('[Abele LSP] diagnostic request failed', {
             root: slot.root,
             language: slot.language,
@@ -340,6 +384,11 @@ export class LspService {
       })
   }
   private start(slot: Slot, command: { command: string; args: string[] }) {
+    this.starts++
+    clearTimeout(slot.diagnosticTimer)
+    slot.diagnosticTimer = undefined
+    slot.deferredDiagnostics?.clear()
+    slot.diagnosticRetryAt = undefined
     if (!this.allowed(slot.root, slot.language)) throw new Error('untrusted_folder')
     const c = (slot.connection = new LspConnection(
       command.command,
@@ -790,6 +839,7 @@ export class LspService {
     const doc = slot.docs.get(path)
     if (!doc || !doc.owners.delete(owner) || doc.owners.size) return
     slot.docs.delete(path)
+    slot.deferredDiagnostics?.delete(path)
     try {
       slot.connection.notify('textDocument/didClose', {
         textDocument: { uri: pathToFileURL(resolve(slot.root, path)).href },
@@ -929,6 +979,24 @@ export class LspService {
     for (const pending of this.pending) pending.controller.abort()
     await Promise.all([...this.slots.values()].map((s) => this.remove(s)))
     this.diagnostics.clear()
+  }
+  resourceStats() {
+    return {
+      starts: this.starts,
+      diagnostic_timeouts: this.diagnosticTimeouts,
+      pending_owners: this.pending.size,
+      diagnostic_documents: this.diagnostics.size,
+      failure_roots: this.failures.size,
+      servers: [...this.slots.values()].map((s) => ({
+        kind: 'lsp:' + s.language,
+        pid: s.connection.child.pid,
+        documents: s.docs.size,
+        pending: s.connection.resourceStats().pending,
+        timeouts: s.connection.resourceStats().timeouts,
+        diagnostic_cooldown_ms: Math.max(0, (s.diagnosticRetryAt ?? 0) - Date.now()),
+        deferred_diagnostics: s.deferredDiagnostics?.size ?? 0,
+      })),
+    }
   }
   async releaseRoot(root: string) {
     // Slots hold canonical roots; the folder may already be gone, so fall back to the name given.

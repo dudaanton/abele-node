@@ -9,6 +9,16 @@ import { LspService } from './service.js'
 import { install, status, servers } from './servers.js'
 
 export class NodeLsp {
+  resourceStats() {
+    return {
+      roots: this.roots.size,
+      edited_sessions: this.edited.size,
+      connections: this.connections.size,
+      requests: this.requests.size,
+      refreshes: this.refreshes.size,
+      ...this.service.resourceStats(),
+    }
+  }
   async releaseRoot(root: string) {
     this.roots.delete(root)
     await this.service.releaseRoot(root)
@@ -256,16 +266,17 @@ export class NodeLsp {
     return job
   }
   private async refreshAfterEdit(session: string) {
+    const edited = this.edited.get(session)
+    this.edited.delete(session)
     if (this.stopped) return
     try {
       const root = this.sessionRoot(session)
       // No consumer: avoid a Git subprocess and its deadline on every chat turn.
       // Discover again next turn so installing a server takes effect immediately.
       if (!this.service.canRefresh(root)) {
-        this.edited.delete(session)
         return
       }
-      const paths = new Set(this.edited.get(session) ?? [])
+      const paths = new Set(edited ?? [])
       if (existsSync(join(root, '.git'))) {
         try {
           const fields = decodeGit(await this.r.git.run(root, { kind: 'status' }))
@@ -288,7 +299,6 @@ export class NodeLsp {
         }
       }
       if (this.stopped || this.sessionRoot(session) !== root) return
-      this.edited.delete(session)
       const opened = new Set<string>()
       for (const raw of paths) {
         const path = isAbsolute(raw) ? relative(root, raw) : raw
@@ -306,6 +316,8 @@ export class NodeLsp {
   }
   stop() {
     this.stopped = true
+    this.edited.clear()
+    this.roots.clear()
     for (const [signal, { release }] of this.connections)
       signal.removeEventListener('abort', release)
     this.connections.clear()

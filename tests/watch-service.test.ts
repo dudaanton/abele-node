@@ -36,6 +36,27 @@ async function until(check: () => boolean) {
   }
 }
 const factory = new URL('./fixtures/watch-factory.mjs', import.meta.url)
+it('retires failed native watches and backs off after EMFILE', async () => {
+  const service = new WatchService({
+    platform: 'darwin',
+    factory: new URL('./fixtures/watch-emfile.mjs', import.meta.url),
+  })
+  try {
+    let failed = false
+    const handle = service.watch('/one', true, () => {})
+    handle.on('error', () => {
+      failed = true
+      handle.close()
+    })
+    await until(() => failed)
+    await until(() => service.resourceStats().entries === 0)
+    expect(service.resourceStats().last_error_kind).toBe('EMFILE')
+    expect(service.resourceStats().backoff_ms).toBeGreaterThan(0)
+    expect(() => service.watch('/two', true, () => {})).toThrow('watch_resource_backoff')
+  } finally {
+    await service.stop()
+  }
+})
 it('reports and terminates an owner blocked inside watch startup', async () => {
   const state = fixture()
   store(state.dir, 4, 1)

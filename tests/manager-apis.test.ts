@@ -1116,6 +1116,12 @@ it('requires an exact durable approval from another device, streams bounded outp
   expect(Buffer.byteLength(result.stdout)).toBeLessThanOrEqual(1100)
   expect(result.stdout).toContain('[truncated]')
   expect(f.core.read(f.session.session_id, 0).some((e) => e.type === 'command.output')).toBe(true)
+  expect(f.core.manager.resourceStats()).toMatchObject({
+    active: 0,
+    children: [],
+    completed: 1,
+    output_bytes: 10003,
+  })
 })
 it('refuses untrusted projects and cwd escapes before opening an approval', async () => {
   const f = await fixture('untrusted')

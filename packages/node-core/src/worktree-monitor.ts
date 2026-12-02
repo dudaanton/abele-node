@@ -25,9 +25,10 @@ export function sourceMetadata(path: string): string | null {
  * If setup fails, callers use the conservative full-validation route instead.
  */
 export class WorktreeMonitor {
-  private watchers: WatchHandle[] = []
+  private readonly watchers = new Map<string, WatchHandle>()
   private readonly starting = new Set<WatchHandle>()
   private watchFailed = false
+  private retry?: NodeJS.Timeout
   private baseline: ReadonlyMap<string, string | null> = new Map()
   private ignoreBaseline: ReadonlyMap<string, string | null> = new Map()
   private gitBaseline: ReadonlyMap<string, string | null> = new Map()
@@ -47,37 +48,73 @@ export class WorktreeMonitor {
     readonly root: string,
     readonly gitdir: string,
     readonly common: string,
-    watch: WatchFactory
+    private readonly watch: WatchFactory,
+    private readonly retryMs = 60_000
   ) {
-    for (const path of new Set([root, gitdir, common])) {
+    this.retryWatches()
+  }
+  private paths() {
+    return new Set([this.root, this.gitdir, this.common])
+  }
+  private scheduleRetry() {
+    if (this.closed || this.retry) return
+    this.retry = setTimeout(() => {
+      this.retry = undefined
+      this.retryWatches()
+    }, this.retryMs)
+    this.retry.unref()
+  }
+  private becameReliable() {
+    if (
+      this.closed ||
+      this.watchFailed ||
+      this.starting.size ||
+      this.watchers.size < this.paths().size
+    )
+      return
+    clearTimeout(this.retry)
+    this.retry = undefined
+    if (!this.reliable) {
+      // Force validation of snapshots captured while hints were unavailable.
+      this.generation++
+      this.reliable = true
+      for (const listener of this.listeners) listener(false)
+    }
+  }
+  retryWatches() {
+    if (this.closed || this.watchers.size === this.paths().size) return
+    this.watchFailed = false
+    for (const path of this.paths()) {
+      if (this.watchers.has(path)) continue
       try {
-        const watcher = watch(path, true, (_event, name) => this.changed(path, name))
+        const watcher = this.watch(path, true, (_event, name) => this.changed(path, name))
+        this.watchers.set(path, watcher)
         if (!watcher.ready) {
           this.reliable = false
           this.starting.add(watcher)
           watcher.on('ready', () => {
             if (this.closed) return
             this.starting.delete(watcher)
-            if (this.starting.size || this.watchFailed) return
-            // A snapshot captured before the owner installed its watches must
-            // take the full validation route, even after hints become reliable.
-            this.generation++
-            this.reliable = true
-            for (const listener of this.listeners) listener(false)
+            this.becameReliable()
           })
         }
         watcher.on('error', () => {
+          this.starting.delete(watcher)
+          this.watchers.delete(path)
+          watcher.close()
           this.watchFailed = true
           this.generation++
           this.reliable = false
           for (const listener of this.listeners) listener(true)
+          this.scheduleRetry()
         })
-        this.watchers.push(watcher)
       } catch {
         this.watchFailed = true
         this.reliable = false
+        this.scheduleRetry()
       }
     }
+    this.becameReliable()
   }
   private settingsSources() {
     return [
@@ -295,10 +332,11 @@ export class WorktreeMonitor {
   close() {
     this.releaseBaseline()
     this.closed = true
+    clearTimeout(this.retry)
     this.reliable = false
     this.generation++
-    for (const watcher of this.watchers) watcher.close()
-    this.watchers = []
+    for (const watcher of this.watchers.values()) watcher.close()
+    this.watchers.clear()
     this.starting.clear()
     this.listeners.clear()
   }

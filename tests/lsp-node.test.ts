@@ -199,8 +199,8 @@ it.each(['status', 'open'] as const)(
       const gitFile = readFileSync(join(linked, '.git'), 'utf8')
       renameSync(join(linked, '.git'), join(linked, '.git.previous'))
       writeFileSync(join(linked, '.git'), gitFile)
-      await expect(client.status(ref)).rejects.toThrow('stale_resource')
-      await expect(client.open(ref, 'a.ts')).rejects.toThrow('stale_resource')
+      await expect(client.status(ref)).rejects.toMatchObject({ code: 'stale_resource' })
+      await expect(client.open(ref, 'a.ts')).rejects.toMatchObject({ code: 'stale_resource' })
     } finally {
       await core.resources.stop()
       core.close()

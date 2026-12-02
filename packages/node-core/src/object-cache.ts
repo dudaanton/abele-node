@@ -33,4 +33,7 @@ export class RepositoryObjectCache {
     this.entries.clear()
     this.bytes = 0
   }
+  resourceStats() {
+    return { entries: this.entries.size, bytes: this.bytes }
+  }
 }

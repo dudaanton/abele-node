@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { tmpdir, hostname } from 'node:os'
 import {
   NodeCore,
+  resourceDiagnostics,
   ClaudeProviderAdapter,
   PiProviderAdapter,
   CodexProviderAdapter,
@@ -181,6 +182,7 @@ const WorktreeRecoveryControlSchema = z
   })
   .strict()
 const CodexPreflightSchema = z.object({ action: z.literal('codex.preflight') }).strict()
+const ResourcesControlSchema = z.object({ action: z.literal('resources') }).strict()
 const ServeControlSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('tailscale.enable'), policy_verified: z.literal(true) }).strict(),
   z.object({ action: z.literal('tailscale.disable') }).strict(),
@@ -444,7 +446,9 @@ export async function startDaemon(
             // Serve runs several Tailscale commands; match the client's own deadline.
             if (WorktreeRecoveryControlSchema.safeParse(raw).success || serve.success)
               socket.setTimeout(60000, () => socket.destroy())
-            if (preflight.success) {
+            if (ResourcesControlSchema.safeParse(raw).success) {
+              socket.end(JSON.stringify({ result: await resourceDiagnostics(core!) }))
+            } else if (preflight.success) {
               socket.setTimeout(60000, () => socket.destroy())
               await codex.prepare()
               const report = codex.capabilities()

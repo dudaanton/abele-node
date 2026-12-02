@@ -16,16 +16,355 @@ import {
 import { DatabaseSync } from 'node:sqlite'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { stableFingerprint } from '../packages/node-core/src/filesystem-identity.js'
+import { GitRunner } from '../packages/node-core/src/git.js'
 import { FrameCodec } from '../packages/channel-protocol/src/index.js'
 
 mkdirSync('.scratch', { recursive: true })
 const dirs: string[] = []
 const cores: NodeCore[] = []
+const gitExecutable = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+  ? '/Library/Developer/CommandLineTools/usr/bin/git'
+  : '/usr/bin/git'
+it.each([
+  'managed_workspaces',
+  'workspace_leased',
+  'execution_leased',
+  'deletion_reserved',
+  'active_run',
+])('explains project removal blocked by %s', async (reason) => {
+  const s = setup()
+  const p = await registered(s)
+  const workspace = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+  const session = (await s.request('session.create', { provider: 'fake', title: 'Holder' })) as any
+  if (reason === 'managed_workspaces') {
+    workspace.kind = 'managed'
+    s.core.resources.workspaces.save(workspace)
+  } else if (reason === 'workspace_leased' || reason === 'active_run') {
+    s.core.db
+      .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+      .run(workspace.workspace_id, session.session_id)
+    if (reason === 'active_run')
+      s.core.db
+        .prepare('INSERT INTO provider_runs(run_id,session_id,state) VALUES(?,?,?)')
+        .run('held-run', session.session_id, 'active')
+  } else if (reason === 'execution_leased') {
+    s.core.db
+      .prepare('INSERT INTO execution_target_leases VALUES(?,?,?,?,?)')
+      .run('held-key', session.session_id, 'held-run', p.project_id, workspace.path)
+  } else {
+    s.core.db
+      .prepare('INSERT INTO execution_target_reservations VALUES(?,?,?,?,?,?)')
+      .run(
+        'held-key',
+        p.project_id,
+        workspace.path,
+        'held-worktree',
+        s.actor.installation_id,
+        'held-operation'
+      )
+  }
+  await expect(s.request('project.remove', { project_id: p.project_id })).rejects.toMatchObject({
+    code: 'resource_busy',
+    details: {
+      reason,
+      holders: expect.arrayContaining([
+        expect.objectContaining(
+          reason === 'deletion_reserved'
+            ? { worktree_id: 'held-worktree', operation_id: 'held-operation', path: workspace.path }
+            : reason === 'execution_leased' || reason === 'active_run'
+              ? { session_id: session.session_id, run_id: 'held-run', title: 'Holder' }
+              : reason === 'workspace_leased'
+                ? {
+                    workspace_id: workspace.workspace_id,
+                    path: workspace.path,
+                    session_id: session.session_id,
+                    title: 'Holder',
+                  }
+                : { workspace_id: workspace.workspace_id, path: workspace.path }
+        ),
+      ]),
+    },
+  })
+  expect(s.core.resources.projects.get(p.project_id)).toBeDefined()
+})
+
+it('explains a worktree removal blocked by its state', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const workspace = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+  workspace.kind = 'managed'
+  workspace.state = 'needs_attention'
+  s.core.resources.workspaces.save(workspace)
+  await expect(
+    s.request('workspace.remove', { workspace_id: workspace.workspace_id })
+  ).rejects.toMatchObject({
+    code: 'resource_busy',
+    details: {
+      reason: 'workspace_state',
+      holders: [
+        expect.objectContaining({
+          workspace_id: workspace.workspace_id,
+          path: workspace.path,
+          state: 'needs_attention',
+        }),
+      ],
+    },
+  })
+})
+it.each(['execution_leased', 'workspace_leased', 'session_busy', 'workspace_not_retirable'])(
+  'explains a worktree deletion blocked by %s',
+  async (reason) => {
+    const s = setup()
+    const p = await registered(s)
+    const workspace = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+    workspace.kind = 'managed'
+    s.core.resources.workspaces.save(workspace)
+    const session = (await s.request('session.create', {
+      provider: 'fake',
+      title: 'Holder',
+    })) as any
+    if (reason === 'execution_leased') {
+      s.core.db
+        .prepare('INSERT INTO execution_target_leases VALUES(?,?,?,?,?)')
+        .run('held-key', session.session_id, 'held-run', p.project_id, workspace.path)
+    } else if (reason === 'workspace_leased' || reason === 'session_busy') {
+      s.core.db
+        .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+        .run(workspace.workspace_id, session.session_id)
+      if (reason === 'workspace_leased') {
+        // A lease can arrive while releaseWorktree awaits a detach or LSP cleanup.
+        vi.spyOn(s.core.resources, 'releaseWorktree').mockResolvedValueOnce(undefined)
+      } else {
+        vi.spyOn(s.core.resources.targets, 'pathForSession').mockImplementation((id) =>
+          id === session.session_id ? workspace.path : undefined
+        )
+      }
+    }
+    await expect(
+      s.request(reason === 'workspace_not_retirable' ? 'workspace.retire' : 'workspace.remove', {
+        workspace_id: workspace.workspace_id,
+      })
+    ).rejects.toMatchObject({
+      code: 'resource_busy',
+      details: {
+        reason,
+        holders: expect.arrayContaining([
+          expect.objectContaining(
+            reason === 'workspace_not_retirable'
+              ? { workspace_id: workspace.workspace_id, path: workspace.path }
+              : { session_id: session.session_id, title: 'Holder' }
+          ),
+        ]),
+      },
+    })
+  }
+)
+
+it('explains a path lease even for a missing removed workspace in another project', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const workspace = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+  workspace.path = join(s.dir, 'missing')
+  workspace.state = 'removed'
+  s.core.resources.workspaces.save(workspace)
+  const session = (await s.request('session.create', { provider: 'fake', title: 'Holder' })) as any
+  s.core.db
+    .prepare('INSERT INTO execution_target_leases VALUES(?,?,?,?,?)')
+    .run('held-key', session.session_id, 'held-run', crypto.randomUUID(), workspace.path)
+  await expect(s.request('project.remove', { project_id: p.project_id })).rejects.toMatchObject({
+    code: 'resource_busy',
+    details: {
+      reason: 'execution_leased',
+      holders: [
+        expect.objectContaining({
+          session_id: session.session_id,
+          run_id: 'held-run',
+          path: workspace.path,
+        }),
+      ],
+    },
+  })
+})
+
+it('reports every worktree and lease together without removing the project', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const root = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+  const workspaces = ['one', 'two'].map((name) => {
+    const workspace = {
+      ...root,
+      workspace_id: crypto.randomUUID(),
+      kind: 'managed' as const,
+      branch: name,
+      path: join(s.dir, name),
+    }
+    mkdirSync(workspace.path)
+    s.core.db
+      .prepare('INSERT INTO workspaces VALUES(?,?,?,?)')
+      .run(workspace.workspace_id, p.project_id, workspace.state, JSON.stringify(workspace))
+    return workspace
+  })
+  const session = (await s.request('session.create', { provider: 'fake', title: 'Holder' })) as any
+  s.core.db
+    .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+    .run(workspaces[0]!.workspace_id, session.session_id)
+  await expect(s.request('project.remove', { project_id: p.project_id })).rejects.toMatchObject({
+    code: 'resource_busy',
+    details: {
+      reason: 'managed_workspaces',
+      holders: expect.arrayContaining([
+        ...workspaces.map((w) =>
+          expect.objectContaining({ reason: 'managed_workspaces', name: w.branch, path: w.path })
+        ),
+        expect.objectContaining({
+          reason: 'workspace_leased',
+          session_id: session.session_id,
+          title: 'Holder',
+        }),
+      ]),
+    },
+  })
+  expect(s.core.resources.projects.get(p.project_id)).toBeDefined()
+})
+it('allows stale project removal with a managed worktree still on disk', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const workspace = await provision(s, p.project_id)
+  const common = join(s.repo, '.git')
+  renameSync(common, join(s.dir, 'old-common'))
+  cpSync(join(s.dir, 'old-common'), common, { recursive: true })
+  expect(
+    s.core.resources.repository.identityChanged(s.core.resources.projects.get(p.project_id))
+  ).toBe(true)
+  await expect(s.request('project.remove', { project_id: p.project_id })).resolves.toEqual({
+    project_id: p.project_id,
+    removed: true,
+  })
+  expect(existsSync(workspace.path)).toBe(true)
+})
+
+it.each(['execution_leased', 'workspace_job'])(
+  'reports %s while refusing stale project removal',
+  async (reason) => {
+    const s = setup()
+    const p = await registered(s)
+    const workspace = await provision(s, p.project_id)
+    const common = join(s.repo, '.git')
+    renameSync(common, join(s.dir, 'old-common'))
+    cpSync(join(s.dir, 'old-common'), common, { recursive: true })
+    expect(
+      s.core.resources.repository.identityChanged(s.core.resources.projects.get(p.project_id))
+    ).toBe(true)
+    if (reason === 'execution_leased') {
+      const session = (await s.request('session.create', {
+        provider: 'fake',
+        title: 'Holder',
+      })) as any
+      s.core.db
+        .prepare('INSERT INTO execution_target_leases VALUES(?,?,?,?,?)')
+        .run('held-key', session.session_id, 'held-run', p.project_id, workspace.path)
+    } else {
+      const row = s.core.db
+        .prepare('SELECT job_id FROM jobs WHERE workspace_id=? ORDER BY rowid DESC LIMIT 1')
+        .get(workspace.workspace_id) as { job_id: string }
+      s.core.db.prepare("UPDATE jobs SET state='queued' WHERE job_id=?").run(row.job_id)
+    }
+    await expect(s.request('project.remove', { project_id: p.project_id })).rejects.toMatchObject({
+      code: 'resource_busy',
+      details: {
+        reason,
+        holders: expect.arrayContaining([
+          expect.objectContaining(
+            reason === 'execution_leased'
+              ? { reason, run_id: 'held-run', path: workspace.path }
+              : { reason, workspace_id: workspace.workspace_id }
+          ),
+        ]),
+      },
+    })
+  }
+)
+it.each(['execution_leased', 'workspace_leased', 'deletion_reserved', 'deletion_reservation_lost'])(
+  'explains a repository worktree deletion fence: %s',
+  async (reason) => {
+    const s = setup()
+    const p = await registered(s)
+    const session = (await s.request('session.create', {
+      provider: 'fake',
+      title: 'Holder',
+    })) as any
+    const targets = s.core.resources.targets
+    const release =
+      reason === 'deletion_reserved'
+        ? targets.reserveDeletion(s.actor, p.project_id, s.repo, 'held-worktree', 'held-operation')
+        : undefined
+    if (reason === 'execution_leased')
+      s.core.db
+        .prepare('INSERT INTO execution_target_leases VALUES(?,?,?,?,?)')
+        .run('held-key', session.session_id, 'held-run', p.project_id, s.repo)
+    if (reason === 'workspace_leased') {
+      const workspace = (await s.core.resources.workspaces.list({ ...p, limit: 100 }))[0]!
+      s.core.db
+        .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+        .run(workspace.workspace_id, session.session_id)
+    }
+    try {
+      expect(() =>
+        reason === 'deletion_reservation_lost'
+          ? targets.checkDeletionReservation(s.actor, s.repo, 'missing-operation')
+          : targets.reserveDeletion(
+              s.actor,
+              p.project_id,
+              s.repo,
+              'other-worktree',
+              'other-operation'
+            )
+      ).toThrow(
+        expect.objectContaining({
+          code: 'resource_busy',
+          details: expect.objectContaining({
+            reason,
+            holders: expect.arrayContaining([expect.objectContaining({ path: s.repo })]),
+          }),
+        })
+      )
+    } finally {
+      release?.()
+    }
+  }
+)
 function git(cwd: string, ...args: string[]) {
-  const r = spawnSync('/usr/bin/git', args, { cwd, encoding: 'utf8' })
+  const r = spawnSync(gitExecutable, args, { cwd, encoding: 'utf8' })
   if (r.status !== 0) throw new Error(r.stderr)
   return r.stdout.trim()
 }
+it('explains a Git lock blocking repository worktree deletion', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const path = join(s.dir, 'external')
+  git(s.repo, 'worktree', 'add', '-b', 'side', path)
+  await s.request('project.repository_settings', { project_id: p.project_id, external_read: true })
+  const entries = (await s.request('repository.v1.worktrees', { project_id: p.project_id })) as any
+  const target = entries.entries.find((entry: any) => entry.kind === 'external')
+  git(s.repo, 'worktree', 'lock', path)
+  const observed = (await s.request('repository.v1.observe', {
+    worktree_id: target.worktree_id,
+  })) as any
+  await expect(
+    s.request('repository.v1.worktree.delete', {
+      worktree_id: target.worktree_id,
+      expected_head: observed.revision.head,
+      expected_observation_id: observed.revision.observation_id,
+    })
+  ).rejects.toMatchObject({
+    code: 'resource_busy',
+    details: {
+      reason: 'git_worktree_locked',
+      holders: [{ worktree_id: target.worktree_id, path }],
+    },
+  })
+})
 function setup() {
   const dir = mkdtempSync(resolve('.scratch/workspaces-'))
   dirs.push(dir)
@@ -38,7 +377,7 @@ function setup() {
   git(repo, 'add', '.')
   git(repo, 'commit', '-m', 'fixture')
   const state = join(dir, 'state')
-  const core = new NodeCore(state)
+  const core = new NodeCore(state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let operation = 0
@@ -83,6 +422,14 @@ it('places branch-named worktrees beside the repository by default', async () =>
   git(s.repo, 'worktree', 'move', workspace.path, legacyPath)
   workspace.path = legacyPath
   s.core.resources.workspaces.save(workspace)
+  // Model an older registration at the legacy path, including its durable target pin.
+  s.core.db
+    .prepare('UPDATE repository_targets SET path=?,fingerprint=? WHERE workspace_id=?')
+    .run(
+      legacyPath,
+      stableFingerprint([legacyPath, join(legacyPath, '.git')]),
+      workspace.workspace_id
+    )
   expect(
     await s.request('workspace.status', { workspace_id: workspace.workspace_id })
   ).toBeDefined()
@@ -250,12 +597,16 @@ it('never repins a registered linked root to a replaced common directory or revi
   const common = join(s.repo, '.git')
   renameSync(common, join(s.dir, 'old-common'))
   cpSync(join(s.dir, 'old-common'), common, { recursive: true })
-  await expect(s.core.resources.targets.runtime(session.session_id)).rejects.toThrow(
-    'stale_resource'
-  )
+  await expect(s.core.resources.targets.runtime(session.session_id)).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
   await expect(
     s.request('project.register', { path: linked, trust: 'untrusted', exact_root: true })
-  ).rejects.toThrow('stale_resource')
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
   expect(pin()).toEqual(original)
   await s.request('project.remove', p)
   const fresh = (await s.request('project.register', {
@@ -501,7 +852,7 @@ it.each(['branch_created', 'worktree_created'] as const)(
     }
     await expect(s.core.resources.jobs.drain()).rejects.toThrow('simulated_crash')
     s.core.close()
-    const reopened = new NodeCore(s.state)
+    const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
     cores.push(reopened)
     await reopened.resources.jobs.drain()
     expect(
@@ -519,12 +870,18 @@ it('fails closed for missing/moved repositories and symlink-replaced workspaces'
     w = await provision(s, p.project_id)
   renameSync(w.path, w.path + '-moved')
   symlinkSync(w.path + '-moved', w.path)
-  await expect(s.request('workspace.remove', { workspace_id: w.workspace_id })).rejects.toThrow(
-    'unmanaged_workspace'
-  )
-  await expect(s.request('workspace.status', { workspace_id: w.workspace_id })).rejects.toThrow(
-    'unmanaged_workspace'
-  )
+  await expect(
+    s.request('workspace.remove', { workspace_id: w.workspace_id })
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
+  await expect(
+    s.request('workspace.status', { workspace_id: w.workspace_id })
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
   renameSync(s.repo, s.repo + '-moved')
   await expect(s.request('workspace.create', { project_id: p.project_id })).rejects.toThrow(
     'repository_unavailable'
@@ -544,7 +901,7 @@ it('reconciles a crash after removal without deleting the branch or losing the j
   }
   await expect(s.core.resources.jobs.drain()).rejects.toThrow('simulated_crash')
   s.core.close()
-  const reopened = new NodeCore(s.state)
+  const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(reopened)
   await reopened.resources.jobs.drain()
   expect(
@@ -582,7 +939,7 @@ it('refuses session detachment with queued/running work, retains leases across r
     'resource_busy'
   )
   s.core.close()
-  const reopened = new NodeCore(s.state)
+  const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(reopened)
   await expect(
     reopened.resources.request(
@@ -675,7 +1032,7 @@ it('upgrades a stage 1 database without losing identity, credentials or session 
     'DROP TABLE debug_operations; DROP TABLE debug_grants; DROP TABLE debug_policy; DROP TABLE debug_history_payloads; DROP TABLE debug_history; DROP TABLE debug_events; DROP TABLE debug_sessions; DROP TABLE delegation_reports; DROP TABLE delegations; DROP TABLE delegation_grants; DROP TABLE provider_native_sessions; DROP TABLE codex_thread_bindings; DROP TABLE file_recovery_copies; DROP TABLE IF EXISTS legacy_file_recoveries; DROP TABLE file_mutations; DROP TABLE diff_snapshots; DROP TABLE workspace_contents; DROP TABLE prompt_deliveries; DROP INDEX prompts_session; DROP INDEX prompts_run; DROP TABLE provider_runs; DROP TABLE workspace_leases; DROP TABLE jobs; DROP TABLE workspaces; DROP TABLE projects; PRAGMA user_version=1;'
   )
   db.close()
-  const reopened = new NodeCore(s.state)
+  const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(reopened)
   expect(reopened.node_id).toBe(identity)
   expect(await reopened.request(s.actor, 'session.create', { title: 'old' }, 'old-create')).toEqual(
@@ -780,7 +1137,10 @@ it('allows an explicit empty node-owned root before provisioning and pins it acr
   const s = setup()
   const custom = join(s.dir, 'custom worktrees')
   s.core.close()
-  const configured = new NodeCore(s.state, { worktreeRoot: custom })
+  const configured = new NodeCore(s.state, {
+    worktreeRoot: custom,
+    git: new GitRunner(15000, 512 * 1024, gitExecutable),
+  })
   cores.push(configured)
   const p = (await configured.request(
     s.actor,
@@ -799,13 +1159,17 @@ it('allows an explicit empty node-owned root before provisioning and pins it acr
     configured.resources.workspaces.get(created.workspace_id).path.startsWith(custom + '/')
   ).toBe(true)
   configured.close()
-  const reopened = new NodeCore(s.state)
+  const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(reopened)
   expect(reopened.resources.worktreeRoot).toBe(custom)
   reopened.close()
-  expect(() => new NodeCore(s.state, { worktreeRoot: join(s.dir, 'another') })).toThrow(
-    'worktree_root_already_configured'
-  )
+  expect(
+    () =>
+      new NodeCore(s.state, {
+        worktreeRoot: join(s.dir, 'another'),
+        git: new GitRunner(15000, 512 * 1024, gitExecutable),
+      })
+  ).toThrow('worktree_root_already_configured')
 })
 it('drains failed in-flight provisioning during shutdown without skipping resource cleanup', async () => {
   const s = setup(),
@@ -948,7 +1312,7 @@ it('preserves an existing workspace binding when upgrading the single-session le
     DROP TABLE leases_new;
     PRAGMA user_version=18; COMMIT;`)
   db.close()
-  const reopened = new NodeCore(s.state)
+  const reopened = new NodeCore(s.state, { git: new GitRunner(15000, 512 * 1024, gitExecutable) })
   cores.push(reopened)
   reopened.resources.workspaces.assertLease(w.workspace_id, one.session_id)
   const two = (await reopened.request(

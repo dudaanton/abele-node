@@ -3,8 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, renameSync, existsSync }
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { GitRunner } from '../packages/node-core/src/git.js'
 const dirs: string[] = [],
   cores: NodeCore[] = []
+const gitExecutable = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+  ? '/Library/Developer/CommandLineTools/usr/bin/git'
+  : '/usr/bin/git'
 async function setup(trust: 'trusted' | 'untrusted' = 'untrusted') {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/init-races-'))
@@ -12,7 +16,9 @@ async function setup(trust: 'trusted' | 'untrusted' = 'untrusted') {
   const folder = join(dir, 'folder')
   mkdirSync(folder)
   writeFileSync(join(folder, 'source'), 'original')
-  const core = new NodeCore(join(dir, 'state'))
+  const core = new NodeCore(join(dir, 'state'), {
+    git: new GitRunner(15000, 512 * 1024, gitExecutable),
+  })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let op = 0
@@ -37,14 +43,19 @@ it('does not initialize or repin a directory replacing a stored plain registrati
   mkdirSync(s.folder)
   await expect(
     s.request('project.git_init', { project_id: s.project.project_id, initial_branch: 'trunk' })
-  ).rejects.toThrow('stale_resource')
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
   expect(existsSync(join(s.folder, '.git'))).toBe(false)
   expect(
     (await s.request('project.get', { project_id: s.project.project_id })).repository_path
   ).toBeNull()
-  await expect(s.request('workspace.files', { workspace_id: s.workspace_id })).rejects.toThrow(
-    'stale_resource'
-  )
+  await expect(
+    s.request('workspace.files', { workspace_id: s.workspace_id })
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+  })
 })
 it('preserves a concurrent trust revocation and permission policy instead of restoring the pre-init project snapshot', async () => {
   const s = await setup('trusted')
@@ -126,7 +137,7 @@ it('keeps the original registration pinned through reinspection and the final in
     const inspected = await original(...args)
     renameSync(s.folder, s.folder + '-old')
     mkdirSync(s.folder)
-    const result = spawnSync('/usr/bin/git', ['init', '-b', 'replacement'], {
+    const result = spawnSync(gitExecutable, ['init', '-b', 'replacement'], {
       cwd: s.folder,
       encoding: 'utf8',
     })
@@ -135,11 +146,16 @@ it('keeps the original registration pinned through reinspection and the final in
   })
   await expect(
     s.request('project.git_init', { project_id: s.project.project_id, initial_branch: 'trunk' })
-  ).rejects.toThrow('stale_resource')
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+    details: { reason: 'folder_identity_changed' },
+  })
   expect(
     (await s.request('project.get', { project_id: s.project.project_id })).repository_path
   ).toBeNull()
-  await expect(s.request('workspace.files', { workspace_id: s.workspace_id })).rejects.toThrow(
-    'stale_resource'
-  )
+  await expect(
+    s.request('workspace.files', { workspace_id: s.workspace_id })
+  ).rejects.toMatchObject({
+    code: 'stale_resource',
+  })
 })

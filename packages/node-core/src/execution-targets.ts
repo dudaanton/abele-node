@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
@@ -12,6 +12,7 @@ import {
 } from '@abele/node-protocol'
 import { canonical } from './index.js'
 import type { ResourceServices } from './resources.js'
+import { stableFingerprint, stableStamp } from './filesystem-identity.js'
 export interface ResolvedExecutionTarget {
   project_id: string
   target: ExecutionTarget
@@ -32,7 +33,7 @@ const identity = (path: string) => {
   const s = lstatSync(path)
   if (!s.isDirectory() || s.isSymbolicLink() || realpathSync(path) !== path)
     throw new ChannelError('stale_resource')
-  return createHash('sha256').update(`${s.dev}:${s.ino}`).digest('hex')
+  return stableFingerprint([path])
 }
 /** Target binding is separate from permission and never accepts a caller-supplied cwd. */
 export class ExecutionTargetService {
@@ -57,6 +58,107 @@ export class ExecutionTargetService {
         "DELETE FROM execution_target_leases WHERE EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id=execution_target_leases.session_id AND json_extract(body,'$.provider')='fake')"
       )
       .run()
+    this.migrateBindings()
+  }
+  private migrateBindings() {
+    const db = this.r.core.db
+    const migrate = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(migrate)
+      if (!value || typeof value !== 'object') return value
+      const body = value as Record<string, unknown>
+      for (const [key, child] of Object.entries(body)) body[key] = migrate(child)
+      if (typeof body.cwd === 'string' && typeof body.cwd_fingerprint === 'string') {
+        try {
+          const match = this.r.repository.matchesLegacyStamp(body.cwd_fingerprint, body.cwd)
+          if (match) body.cwd_fingerprint = stableStamp(body.cwd)
+        } catch {
+          /* Missing command directories stay stale. */
+        }
+      }
+      if (typeof body.project_fingerprint === 'string') {
+        const next = this.r.repository.migratedFingerprints.get(body.project_fingerprint)
+        if (next) body.project_fingerprint = next
+      }
+      if (typeof body.common_stamp === 'string' && body.target && typeof body.target === 'object') {
+        const target = body.target as { project_id: string }
+        try {
+          const project = this.r.projects.get(target.project_id)
+          const match =
+            project.git_common_dir &&
+            this.r.repository.matchesLegacyStamp(body.common_stamp, project.git_common_dir)
+          if (project.git_common_dir && match)
+            body.common_stamp = stableStamp(project.git_common_dir)
+        } catch {
+          /* Leave unprovable deletion intents fenced. */
+        }
+      }
+      if (typeof body.path === 'string') {
+        try {
+          if (typeof body.fingerprint === 'string') {
+            const replacement = this.r.repository.migratedFingerprints.get(body.fingerprint)
+            if (replacement) body.fingerprint = replacement
+            else if (this.r.repository.matchesLegacyPin(body.fingerprint, [body.path], true))
+              body.fingerprint = identity(body.path)
+          }
+          if (
+            typeof body.canonical_key === 'string' &&
+            this.r.repository.matchesLegacyPin(body.canonical_key, [body.path], true)
+          )
+            body.canonical_key = identity(body.path)
+        } catch {
+          // Missing or replaced folders keep their stale binding.
+        }
+      }
+      return body
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const table of [
+        'session_execution_targets',
+        'execution_target_grants',
+        'session_target_switches',
+        'command_contexts',
+        'manager_runs',
+        'repository_deletions',
+      ]) {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+          continue
+        // Completed manager runs are history, never execution authority. The
+        // prompt table stores approvals only and contains no filesystem pins.
+        const where =
+          table === 'manager_runs'
+            ? "json_extract(body,'$.state') IN ('pending_approval','running')"
+            : 'body IS NOT NULL'
+        for (const row of db.prepare(`SELECT rowid,body FROM ${table} WHERE ${where}`).all() as {
+          rowid: number
+          body: string
+        }[]) {
+          const next = JSON.stringify(migrate(JSON.parse(row.body)))
+          if (next !== row.body)
+            db.prepare(`UPDATE ${table} SET body=? WHERE rowid=?`).run(next, row.rowid)
+        }
+      }
+      for (const table of ['execution_target_leases', 'execution_target_reservations']) {
+        for (const row of db.prepare(`SELECT canonical_key,path FROM ${table}`).all() as {
+          canonical_key: string
+          path: string
+        }[]) {
+          try {
+            if (this.r.repository.matchesLegacyPin(row.canonical_key, [row.path], true))
+              db.prepare(`UPDATE ${table} SET canonical_key=? WHERE canonical_key=?`).run(
+                identity(row.path),
+                row.canonical_key
+              )
+          } catch {
+            /* Missing/replaced paths retain their reservations. */
+          }
+        }
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
   }
   bound(session: string): ResolvedExecutionTarget | undefined {
     const row = this.r.core.db
@@ -152,11 +254,59 @@ export class ExecutionTargetService {
     return current.workspace_id ? this.r.workspaces.get(current.workspace_id).path : undefined
   }
   checkSession(session: string) {
+    const current = this.r.core.session(session)
+    if (current.workspace_id && this.r.workspaces.get(current.workspace_id).state !== 'ready')
+      throw new ChannelError('resource_busy')
     const binding = this.bound(session)
-    if (binding) this.check(binding)
+    if (binding) {
+      this.check(binding)
+      return
+    }
+    if (current.workspace_id)
+      this.r.workspaces.checkIdentity(this.r.workspaces.get(current.workspace_id))
   }
   leasedPath(path: string) {
     return !!this.r.core.db.prepare('SELECT 1 FROM execution_target_leases WHERE path=?').get(path)
+  }
+  private deletionBusy(path: string, key: string, operation: string) {
+    const executions = this.r.core.db
+      .prepare(
+        'SELECT session_id,run_id,path FROM execution_target_leases WHERE canonical_key=? OR path=?'
+      )
+      .all(key, path) as { session_id: string; run_id: string; path: string }[]
+    const reservations = this.r.core.db
+      .prepare(
+        'SELECT worktree_id,operation_id,path FROM execution_target_reservations WHERE canonical_key=? OR path=?'
+      )
+      .all(key, path) as { worktree_id: string; operation_id: string; path: string }[]
+    const sessions = this.r.core.db
+      .prepare(
+        `SELECT l.session_id,l.workspace_id FROM workspace_leases l JOIN workspaces w ON w.workspace_id=l.workspace_id
+       LEFT JOIN delegations d ON d.session_id=l.session_id WHERE json_extract(w.body,'$.path')=?
+       AND (d.session_id IS NULL OR json_extract(d.body,'$.state') IN ('running','provisioning')
+         OR EXISTS (SELECT 1 FROM inputs i WHERE i.session_id=l.session_id AND i.state IN ('accepted','queued','dispatching','delivered')))`
+      )
+      .all(path) as { session_id: string; workspace_id: string }[]
+    const holders: Record<string, unknown>[] = [
+      ...executions.map((lease) => ({
+        ...lease,
+        reason: 'execution_leased',
+        title: this.r.core.session(lease.session_id).title,
+      })),
+      ...reservations.map((reservation) => ({ ...reservation, reason: 'deletion_reserved' })),
+      ...sessions.map((session) => ({
+        ...session,
+        path,
+        reason: 'workspace_leased',
+        title: this.r.core.session(session.session_id).title,
+      })),
+    ]
+    if (!holders.length)
+      holders.push({ path, operation_id: operation, reason: 'deletion_reservation_lost' })
+    return new ChannelError('resource_busy', 'resource_busy', {
+      reason: holders[0]!.reason,
+      holders,
+    })
   }
   reserveDeletion(
     actor: AuthorityContext,
@@ -169,7 +319,7 @@ export class ExecutionTargetService {
     this.r.core.transaction(() => {
       this.r.core.authority.check(actor, 'mutate', worktree)
       if (!this.canLease({ path, canonical_key: key }, '') || this.leasedPath(path))
-        throw new ChannelError('resource_busy')
+        throw this.deletionBusy(path, key, operation)
       this.r.core.db
         .prepare('INSERT INTO execution_target_reservations VALUES(?,?,?,?,?,?)')
         .run(key, project, path, worktree, actor.installation_id, operation)
@@ -190,7 +340,7 @@ export class ExecutionTargetService {
         'SELECT 1 FROM execution_target_reservations WHERE canonical_key=? AND path=? AND principal_id=? AND operation_id=?'
       )
       .get(key, path, actor.installation_id, operation)
-    if (!reserved || this.leasedPath(path)) throw new ChannelError('resource_busy')
+    if (!reserved || this.leasedPath(path)) throw this.deletionBusy(path, key, operation)
   }
   projectBusy(project: string) {
     return (
@@ -207,39 +357,52 @@ export class ExecutionTargetService {
         .get(project)
     )
   }
-  assertProjectIdle(project: string) {
-    if (!this.projectBusy(project)) return
-    const lease = this.r.core.db
+  projectHolders(project: string) {
+    const executions = this.r.core.db
       .prepare(
-        `SELECT session_id,run_id FROM execution_target_leases WHERE project_id=?
-        UNION ALL SELECT r.session_id,r.run_id FROM provider_runs r
+        `SELECT session_id,run_id,path,'execution_leased' AS reason FROM execution_target_leases WHERE project_id=?
+        UNION SELECT r.session_id,r.run_id,json_extract(w.body,'$.path') AS path,'active_run' AS reason FROM provider_runs r
         JOIN workspace_leases l ON l.session_id=r.session_id
         JOIN workspaces w ON w.workspace_id=l.workspace_id
-        WHERE w.project_id=? AND r.state='active' LIMIT 1`
+        WHERE w.project_id=? AND r.state='active'`
       )
-      .get(project, project) as { session_id: string; run_id: string } | undefined
-    if (lease) {
-      const title = this.r.core.session(lease.session_id).title
-      throw new ChannelError('resource_busy', `resource_busy: execution session ${title}`, {
-        holder: 'execution',
-        ...lease,
-        title,
-      })
-    }
-    const reservation = this.r.core.db
+      .all(project, project) as {
+      session_id: string
+      run_id: string
+      path: string
+      reason: string
+    }[]
+    const reservations = this.r.core.db
       .prepare(
-        'SELECT worktree_id,operation_id FROM execution_target_reservations WHERE project_id=? LIMIT 1'
+        'SELECT worktree_id,operation_id,path FROM execution_target_reservations WHERE project_id=?'
       )
-      .get(project) as { worktree_id: string; operation_id: string }
+      .all(project) as { worktree_id: string; operation_id: string; path: string }[]
+    return [
+      ...executions.map((lease) => ({
+        ...lease,
+        holder: 'execution',
+        title: this.r.core.session(lease.session_id).title,
+      })),
+      ...reservations.map((reservation) => ({
+        ...reservation,
+        holder: 'deletion',
+        reason: 'deletion_reserved',
+      })),
+    ]
+  }
+  assertProjectIdle(project: string) {
+    const holders = this.projectHolders(project)
+    const first = holders[0]
+    if (!first) return
     throw new ChannelError(
       'resource_busy',
-      `resource_busy: worktree deletion ${reservation.operation_id}`,
-      {
-        holder: 'deletion',
-        ...reservation,
-      }
+      'title' in first
+        ? `resource_busy: execution session ${first.title}`
+        : `resource_busy: worktree deletion ${first.operation_id}`,
+      { ...first, holders }
     )
   }
+
   busy(session: string, queued = true) {
     return (
       !!this.r.core.db

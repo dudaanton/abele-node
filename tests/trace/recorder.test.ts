@@ -742,6 +742,10 @@ describe('a run recorded over a debugger session', () => {
     try {
       const dapId = await f.breakpoint('bp-1', 4)
       f.points.set(f.session.id, [{ breakpoint_id: 'bp-1', take: [] }], [])
+      // Start the request interval after fixture startup, which can exceed a
+      // second on a busy runner before the breakpoint is even dispatched.
+      captured.started = Date.now() - 1000
+      captured.ended = Date.now() + 1000
       f.recorder.attach(f.session)
       const run = f.recorder.recording(f.session.id)!.run_id
       f.fake.hit([dapId])

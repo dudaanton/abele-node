@@ -97,7 +97,12 @@ export const WorkspaceDiffSchema = z
 const page = { after_id: id.optional(), limit: z.number().int().min(1).max(256).default(256) }
 export const ResourceMethodSchemas = {
   'project.register': z
-    .object({ path, trust: TrustSchema, exact_root: z.boolean().optional() })
+    .object({
+      path,
+      trust: TrustSchema,
+      exact_root: z.boolean().optional(),
+      confirm_identity_change: z.boolean().optional(),
+    })
     .strict(),
   'project.list': z.object(page).strict(),
   'project.get': z.object({ project_id: id }).strict(),

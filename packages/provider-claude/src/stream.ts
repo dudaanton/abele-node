@@ -56,7 +56,13 @@ export class ClaudeEventMapper {
     const base = { parent_tool_use_id: parent }
     if (r.type === 'system' && r.subtype === 'init')
       return [{ type: 'claude.init', data: { ...base, configuration: r } }]
-    if (r.type === 'result') return [{ type: 'claude.result', data: { ...base, result: r } }]
+    if (r.type === 'result') {
+      // The mapper survives across turns in a live session. Partial/final reconciliation
+      // needs these snapshots only until the turn result, not for chat history.
+      this.messages.clear()
+      this.blocks.clear()
+      return [{ type: 'claude.result', data: { ...base, result: r } }]
+    }
     if (r.type === 'system' && r.subtype === 'status')
       return [
         {

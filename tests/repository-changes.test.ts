@@ -102,6 +102,15 @@ const entry = (path: string, kind: 'file' | 'directory', size: number | null = 1
   size: kind === 'directory' ? null : size,
 })
 
+function fakeNativeWatch() {
+  vi.mocked(watch).mockImplementation((...args) => {
+    const handle = Object.assign(new EventEmitter(), { close: vi.fn() })
+    const listener = args.at(-1)
+    if (typeof listener === 'function') handle.on('change', listener)
+    return handle as unknown as ReturnType<typeof watch>
+  })
+}
+
 it.each([false, true])(
   'delivers immediate nested edits to independent leases within a second (lost hints: %s)',
   async (lostHints) => {
@@ -223,6 +232,22 @@ it('shares native watch handles across acquisition and legacy renewal until the 
   for (const handle of handles) expect(handle.close).toHaveBeenCalledTimes(1)
 })
 
+it('releases a subscription watcher when its native handle fails', async () => {
+  fakeNativeWatch()
+  const s = await setup(true)
+  const result = await s.request('repository.v1.watch', {
+    worktree_id: s.root,
+    changes: null,
+  })
+  const subscription = (s.core.resources.repository as any).subscriptions.get(
+    result.subscription_id
+  )
+  const failed = subscription.watchers[0]
+  failed.emit('error', new Error('EMFILE'))
+  expect(failed.close).toHaveBeenCalledTimes(1)
+  expect(subscription.watchers).not.toContain(failed)
+})
+
 it('replaces 50 legacy renewals without stealing an explicit lease', async () => {
   const s = await setup(),
     repository = s.core.resources.repository as any
@@ -299,7 +324,8 @@ it('retains consumer A when B stops and reads a same-size dirty edit', async () 
 }, 60000)
 
 it('isolates failed acquisition and renewal and rejects foreign or missing renewal IDs', async () => {
-  const s = await setup(),
+  fakeNativeWatch()
+  const s = await setup(true),
     repository = s.core.resources.repository as any
   expect(s.core.discovery().supported_capabilities).toContain('repository_watch_renewal_v1')
   const a = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
@@ -340,9 +366,15 @@ it('isolates failed acquisition and renewal and rejects foreign or missing renew
   })
   for (let attempt = 0; attempt < 10; attempt++) {
     const calls = fingerprint.mock.calls.length
-    repository.subscriptions
-      .get(a.subscription_id)
-      .watchers[0].emit('error', new Error('fixture hint'))
+    const subscription = repository.subscriptions.get(a.subscription_id)
+    if (attempt === 0) {
+      const failedWatcher = subscription.watchers[0]
+      failedWatcher.emit('error', new Error('fixture hint'))
+      expect(subscription.watchers).not.toContain(failedWatcher)
+    } else {
+      // The failed native handle is retired; further reconciliation does not need it.
+      subscription.run('overflow')
+    }
     await wait(() => fingerprint.mock.calls.length > calls)
     const error = new Error('fixture acquisition')
     await expect(
@@ -824,7 +856,8 @@ it('keeps a lease streaming after the request that opened it would have run out 
   ])
 }, 60000)
 it('marks a batch incomplete after a watcher overflow and keeps counting', async () => {
-  const s = await setup(),
+  fakeNativeWatch()
+  const s = await setup(true),
     repository = s.core.resources.repository as any
   const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
   const subscription = repository.subscriptions.get(lease.subscription_id)
@@ -841,6 +874,7 @@ it('marks a batch incomplete after a watcher overflow and keeps counting', async
   })
   before = s.core.head('catalog')
   writeFileSync(join(s.repo, 'after-overflow'), 'x\n')
+  subscription.run('filesystem')
   await wait(() => s.batches(before).some((b) => b.complete))
   expect(s.batches(before).find((b) => b.complete)).toMatchObject({ revision: 2 })
 }, 60000)

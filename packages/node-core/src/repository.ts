@@ -38,6 +38,7 @@ import type { WatchHandle } from './watch-service.js'
 import { debuglog } from 'node:util'
 import { ChangeStreams, baselineOf } from './repository-changes.js'
 import { decodeGit, parseWorktrees as parseGitWorktrees, type GitCommand } from './git.js'
+import { stableStamp, stableFingerprint, matchesLegacyFingerprint } from './filesystem-identity.js'
 
 const watchDebug = debuglog('abele-repository-watch')
 
@@ -63,16 +64,13 @@ const pathIdentity = (path: string) => {
   for (const component of path.split('/').filter(Boolean)) {
     at = join(at, component)
     const s = lstatSync(at)
-    parts.push([at, s.dev, s.ino, s.mode, s.isSymbolicLink() ? readlinkSync(at) : null])
+    parts.push([at, s.ino, s.birthtimeMs, s.mode, s.isSymbolicLink() ? readlinkSync(at) : null])
   }
   return hash(JSON.stringify(parts))
 }
 
 const hash = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex')
-const stamp = (path: string) => {
-  const s = lstatSync(path)
-  return `${s.dev}:${s.ino}`
-}
+const stamp = stableStamp
 const metadata = (path: string) => {
   const s = lstatSync(path)
   return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`
@@ -231,6 +229,25 @@ interface Subscription {
 
 /** Repository targets deliberately do not enter the managed-workspace/provider tables. */
 export class RepositoryService {
+  readonly migratedFingerprints = new Map<string, string>()
+  private monitorStarts = 0
+  private monitorEvictions = 0
+  resourceStats() {
+    return {
+      monitors: this.monitors.size,
+      monitor_starts: this.monitorStarts,
+      monitor_evictions: this.monitorEvictions,
+      snapshots: this.snapshots.size,
+      observations: this.observations.size,
+      cursors: this.cursors.size,
+      comparisons: this.comparisons.size,
+      subscriptions: this.subscriptions.size,
+      watch_probes: this.watchProbes.size,
+      workers: this.workers.size,
+      queued_readers: this.readers.length,
+      objects: this.objectCache.resourceStats(),
+    }
+  }
   private explicitRenewalInstallations = new Set<string>()
   deleteFault?: () => void
   deletionProbe: ProcessProbe = systemProcessProbe
@@ -291,6 +308,8 @@ export class RepositoryService {
     r.core.db.exec(`BEGIN IMMEDIATE;
       CREATE INDEX IF NOT EXISTS repository_workspace_path ON workspaces(project_id,json_extract(body,'$.path')) WHERE state!='removed';
       CREATE TABLE IF NOT EXISTS repository_projects(project_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, external_read INTEGER NOT NULL DEFAULT 0, default_branch TEXT);
+      CREATE TABLE IF NOT EXISTS repository_identity_migrations(old_pin TEXT PRIMARY KEY, new_pin TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS repository_identity_attempts(pin_key TEXT PRIMARY KEY, migrated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS repository_targets(worktree_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, workspace_id TEXT, fingerprint TEXT NOT NULL, active INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS repository_contents(worktree_id TEXT NOT NULL, content_id TEXT NOT NULL, content BLOB NOT NULL, touched INTEGER NOT NULL, PRIMARY KEY(worktree_id,content_id));
       CREATE TABLE IF NOT EXISTS repository_deletions(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, body TEXT, PRIMARY KEY(principal_id,operation_id));
@@ -308,11 +327,133 @@ export class RepositoryService {
       ).some((c) => c.name === 'body')
     )
       r.core.db.exec('ALTER TABLE repository_deletions ADD COLUMN body TEXT')
+    r.core.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.migratePins()
+      r.core.db.exec('COMMIT')
+    } catch (error) {
+      r.core.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  private migratePins() {
+    const db = this.r.core.db
+    for (const row of db
+      .prepare('SELECT old_pin,new_pin FROM repository_identity_migrations')
+      .all() as { old_pin: string; new_pin: string }[])
+      this.migratedFingerprints.set(row.old_pin, row.new_pin)
+    const migrate = (
+      table: string,
+      key: string,
+      id: string,
+      pin: string,
+      paths: (string | null)[]
+    ) => {
+      try {
+        if (!this.matchesLegacyPin(pin, paths)) return
+        const next = stableFingerprint(paths)
+        db.prepare(`UPDATE ${table} SET fingerprint=? WHERE ${key}=?`).run(next, id)
+        db.prepare('INSERT OR REPLACE INTO repository_identity_migrations VALUES(?,?)').run(
+          pin,
+          next
+        )
+        this.migratedFingerprints.set(pin, next)
+      } catch {
+        // Missing or replaced folders retain their old pins and remain refused.
+      }
+    }
+    for (const row of db
+      .prepare(
+        'SELECT p.body,r.fingerprint FROM projects p JOIN repository_projects r USING(project_id)'
+      )
+      .all() as { body: string; fingerprint: string }[]) {
+      const p = JSON.parse(row.body) as Project
+      migrate('repository_projects', 'project_id', p.project_id, row.fingerprint, [
+        p.root_path,
+        p.git_common_dir,
+      ])
+    }
+    for (const t of db.prepare('SELECT * FROM repository_targets').all() as unknown as Target[])
+      migrate('repository_targets', 'worktree_id', t.worktree_id, t.fingerprint, [
+        t.path,
+        join(t.path, '.git'),
+      ])
+  }
+  matchesLegacyPin(pin: string, paths: (string | null)[], scalar = false) {
+    if (!/^[a-f0-9]{64}$/.test(pin)) return false
+    const key = hash(JSON.stringify([pin, paths, scalar]))
+    const db = this.r.core.db
+    if (
+      db
+        .prepare('SELECT 1 FROM repository_identity_attempts WHERE pin_key=? AND migrated=0')
+        .get(key)
+    )
+      return false
+    let matched = false
+    try {
+      // Only the root must be canonical. A literal .git entry may be a symlink;
+      // its legacy pin uses lstat, while its new pin also records its realpath.
+      matched =
+        paths[0] !== null &&
+        realpathSync(paths[0]!) === paths[0] &&
+        matchesLegacyFingerprint(pin, paths, scalar)
+    } catch {
+      /* Missing or replaced folders require owner recovery. */
+    }
+    db.prepare('INSERT OR REPLACE INTO repository_identity_attempts VALUES(?,?)').run(
+      key,
+      matched ? 1 : 0
+    )
+    return matched
+  }
+  matchesLegacyStamp(pin: string, path: string) {
+    if (!/^\d+:\d+$/.test(pin)) return false
+    return this.matchesLegacyPin(hash(pin), [path], true)
+  }
+  identityChanged(p: Project) {
+    try {
+      const row = this.r.core.db
+        .prepare('SELECT fingerprint FROM repository_projects WHERE project_id=?')
+        .get(p.project_id) as { fingerprint: string } | undefined
+      if (row && row.fingerprint !== this.projectFingerprint(p)) return true
+      return (
+        this.r.core.db
+          .prepare(
+            `SELECT t.path,t.fingerprint FROM repository_targets t
+             LEFT JOIN workspaces w ON w.workspace_id=t.workspace_id
+             WHERE t.project_id=? AND t.active=1 AND (w.state IS NULL OR w.state!='removed')`
+          )
+          .all(p.project_id) as { path: string; fingerprint: string }[]
+      ).some((target) => {
+        if (!target.fingerprint) return false
+        if (/^[a-f0-9]{64}$/.test(target.fingerprint)) {
+          const key = hash(
+            JSON.stringify([target.fingerprint, [target.path, join(target.path, '.git')], false])
+          )
+          return !!this.r.core.db
+            .prepare('SELECT 1 FROM repository_identity_attempts WHERE pin_key=? AND migrated=0')
+            .get(key)
+        }
+        return this.targetFingerprint(target.path) !== target.fingerprint
+      })
+    } catch {
+      return true
+    }
+  }
+  identityRefusal(p: Project) {
+    return new ChannelError(
+      'stale_resource',
+      'Folder identity changed; re-add the folder and confirm its new identity.',
+      {
+        reason: 'folder_identity_changed',
+        project_id: p.project_id,
+        path: p.root_path,
+        recovery: 'confirm_re_registration',
+      }
+    )
   }
   private projectFingerprint(p: Project) {
-    return hash(
-      JSON.stringify([stamp(p.root_path), p.git_common_dir ? stamp(p.git_common_dir) : null])
-    )
+    return stableFingerprint([p.root_path, p.git_common_dir])
   }
   sameRegistration(p: Project, inspected: Pick<Project, 'repository_path' | 'git_common_dir'>) {
     if (
@@ -347,9 +488,8 @@ export class RepositoryService {
       // Only an explicit folder -> Git upgrade may change a pin in place.
       // A repository/common-directory replacement must never inherit sessions
       // or execution grants, even if the linked root and its .git file survived.
-      const folderFingerprint = hash(JSON.stringify([stamp(p.root_path), null]))
-      if (!p.git_common_dir || old.fingerprint !== folderFingerprint)
-        throw new ChannelError('stale_resource')
+      const folderFingerprint = stableFingerprint([p.root_path, null])
+      if (!p.git_common_dir || old.fingerprint !== folderFingerprint) throw this.identityRefusal(p)
       this.removed(p.project_id)
     }
     this.r.core.db
@@ -500,21 +640,22 @@ export class RepositoryService {
     try {
       if (row.fingerprint !== this.projectFingerprint(p)) throw new Error()
     } catch {
-      throw new ChannelError('stale_resource')
+      throw this.identityRefusal(p)
     }
     return row
   }
   checkWorkspaceIdentity(project: string) {
     return this.config(project).fingerprint
   }
-  executionIdentity(id: string) {
+  executionIdentity(id: string, allowRemoving = false) {
     const target = this.get(id)
     this.checkRead(target)
-    if (!target.active || this.targetFingerprint(target.path) !== target.fingerprint)
-      throw new ChannelError('stale_resource')
+    if (!target.active) throw new ChannelError('stale_resource')
+    if (this.targetFingerprint(target.path) !== target.fingerprint)
+      throw this.identityRefusal(this.r.projects.get(target.project_id))
     if (target.workspace_id) {
       const workspace = this.r.workspaces.get(target.workspace_id)
-      if (workspace.state !== 'ready')
+      if (workspace.state !== 'ready' && !(allowRemoving && workspace.state === 'removing'))
         throw new ChannelError(
           'resource_busy',
           `This folder's workspace record is not ready: ${workspace.state}`,
@@ -528,7 +669,68 @@ export class RepositoryService {
     return this.executionIdentity(id)
   }
   private targetFingerprint(path: string) {
-    return hash(JSON.stringify([stamp(path), stamp(join(path, '.git'))]))
+    return stableFingerprint([path, join(path, '.git')])
+  }
+  /** Called only after registration, provisioning or a workspace Git inspection. */
+  pinInspectedWorkspace(workspace: {
+    workspace_id: string
+    project_id: string
+    path: string
+    kind: string
+  }) {
+    const fingerprint = this.targetFingerprint(workspace.path)
+    const previous = this.r.core.db
+      .prepare(
+        'SELECT worktree_id,fingerprint FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
+      )
+      .get(workspace.workspace_id) as { worktree_id: string; fingerprint: string } | undefined
+    if (previous) {
+      if (previous.fingerprint && previous.fingerprint !== fingerprint)
+        throw this.identityRefusal(this.r.projects.get(workspace.project_id))
+      if (!previous.fingerprint)
+        this.r.core.db
+          .prepare('UPDATE repository_targets SET fingerprint=? WHERE worktree_id=?')
+          .run(fingerprint, previous.worktree_id)
+      return previous.worktree_id
+    }
+    const byPath = this.r.core.db
+      .prepare(
+        'SELECT worktree_id,fingerprint FROM repository_targets WHERE project_id=? AND path=? AND active=1 ORDER BY rowid DESC LIMIT 1'
+      )
+      .get(workspace.project_id, workspace.path) as
+      { worktree_id: string; fingerprint: string } | undefined
+    if (byPath) {
+      if (byPath.fingerprint && byPath.fingerprint !== fingerprint)
+        throw this.identityRefusal(this.r.projects.get(workspace.project_id))
+      this.r.core.db
+        .prepare(
+          'UPDATE repository_targets SET workspace_id=?,kind=?,fingerprint=? WHERE worktree_id=?'
+        )
+        .run(workspace.workspace_id, workspace.kind, fingerprint, byPath.worktree_id)
+      return byPath.worktree_id
+    }
+    const id = randomUUID()
+    this.r.core.db
+      .prepare('INSERT INTO repository_targets VALUES(?,?,?,?,?,?,?)')
+      .run(
+        id,
+        workspace.project_id,
+        workspace.path,
+        workspace.kind,
+        workspace.workspace_id,
+        fingerprint,
+        1
+      )
+    return id
+  }
+  pinRootWorkspace(project: Project) {
+    const row = this.r.core.db
+      .prepare(
+        "SELECT workspace_id FROM workspaces WHERE project_id=? AND json_extract(body,'$.kind')='root' AND state='ready' ORDER BY rowid ASC LIMIT 1"
+      )
+      .get(project.project_id) as { workspace_id: string } | undefined
+    if (!row) throw new ChannelError('not_found')
+    return this.pinInspectedWorkspace(this.r.workspaces.get(row.workspace_id))
   }
   private async deletionRegistration(target: Target) {
     const project = this.r.projects.get(target.project_id)
@@ -548,12 +750,11 @@ export class RepositoryService {
     // Every read pays for these checks twice, so their Git processes run side by side.
     const available = this.r.projects.available(project)
     const checks = (async () => {
-      if (
-        realpathSync(target.path) !== target.path ||
-        lstatSync(target.path).isSymbolicLink() ||
-        this.targetFingerprint(target.path) !== target.fingerprint
-      )
+      if (/^[a-f0-9]{64}$/.test(target.fingerprint)) throw this.identityRefusal(project)
+      if (realpathSync(target.path) !== target.path || lstatSync(target.path).isSymbolicLink())
         throw new Error()
+      if (this.targetFingerprint(target.path) !== target.fingerprint)
+        throw this.identityRefusal(project)
       const [identity, worktrees] = await Promise.all([
         this.r.git.identity(target.path),
         this.r.git.run(project.root_path, { kind: 'worktrees' }),
@@ -565,7 +766,9 @@ export class RepositoryService {
         throw new Error()
       const records = parseWorktrees(worktrees)
       if (!records.some((w) => w.path === target.path && !w.bare)) throw new Error()
-    })().catch(() => {
+    })().catch((error: unknown) => {
+      if (error instanceof ChannelError && error.details.reason === 'folder_identity_changed')
+        throw error
       throw new ChannelError('repository_unavailable')
     })
     await Promise.all([available, checks])
@@ -580,11 +783,13 @@ export class RepositoryService {
       if (!target.active) throw new ChannelError('stale_resource')
       if (target.kind === 'external' && !config.external_read)
         throw new ChannelError('unauthorized')
+      let matches = false
       try {
-        if (this.targetFingerprint(target.path) !== target.fingerprint) throw new Error()
+        matches = this.targetFingerprint(target.path) === target.fingerprint
       } catch {
-        throw new ChannelError('stale_resource')
+        /* Missing targets cannot satisfy their stored identity. */
       }
+      if (!matches) throw this.identityRefusal(this.r.projects.get(target.project_id))
     } else {
       const config = this.config(String(p.project_id))
       if (
@@ -610,14 +815,17 @@ export class RepositoryService {
   }
   private checkedFileRoot(target: Target) {
     try {
-      if (
-        realpathSync(target.path) !== target.path ||
-        this.targetFingerprint(target.path) !== target.fingerprint
-      )
-        throw new Error()
+      if (realpathSync(target.path) !== target.path) throw new Error()
     } catch {
       throw new ChannelError('stale_resource')
     }
+    let matches = false
+    try {
+      matches = this.targetFingerprint(target.path) === target.fingerprint
+    } catch {
+      /* Missing Git metadata cannot satisfy the stored identity. */
+    }
+    if (!matches) throw this.identityRefusal(this.r.projects.get(target.project_id))
     if (target.workspace_id) {
       const w = this.r.workspaces.get(target.workspace_id)
       if (w.state !== 'ready' || w.path !== target.path) throw new ChannelError('resource_busy')
@@ -874,22 +1082,20 @@ export class RepositoryService {
   worktreeForWorkspace(id: string): string | null {
     const workspace = this.r.workspaces.get(id)
     if (workspace.state !== 'ready') return null
-    const fingerprint = this.targetFingerprint(workspace.path)
     const previous = this.r.core.db
       .prepare(
         'SELECT worktree_id,fingerprint FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
       )
       .get(id) as { worktree_id: string; fingerprint: string } | undefined
-    if (previous?.fingerprint === fingerprint) return previous.worktree_id
-    if (previous)
-      this.r.core.db
-        .prepare('UPDATE repository_targets SET active=0 WHERE worktree_id=?')
-        .run(previous.worktree_id)
-    const worktree = randomUUID()
-    this.r.core.db
-      .prepare('INSERT INTO repository_targets VALUES(?,?,?,?,?,?,?)')
-      .run(worktree, workspace.project_id, workspace.path, workspace.kind, id, fingerprint, 1)
-    return worktree
+    if (previous?.fingerprint) {
+      try {
+        if (previous.fingerprint === this.targetFingerprint(workspace.path))
+          return previous.worktree_id
+      } catch {
+        /* Missing or uninspectable targets are identity refusals too. */
+      }
+    }
+    throw this.identityRefusal(this.r.projects.get(workspace.project_id))
   }
   private get(id: string) {
     const row = this.r.core.db
@@ -899,11 +1105,8 @@ export class RepositoryService {
     return { ...row, readGeneration: this.readGenerations.get(row.project_id) ?? 0 }
   }
   private dropMonitor(id: string) {
-    const probe = this.watchProbes.get(id)
-    if (probe) {
-      probe.stamps = undefined
-      probe.scan = undefined
-    }
+    if (this.monitors.has(id)) this.monitorEvictions++
+    this.watchProbes.delete(id)
     this.monitors.get(id)?.close()
     this.monitors.delete(id)
     for (const key of this.snapshots.keys())
@@ -1117,14 +1320,49 @@ export class RepositoryService {
           'SELECT * FROM repository_targets WHERE project_id=? AND path=? AND active=1 ORDER BY rowid DESC LIMIT 1'
         )
         .get(project.project_id, record.path) as unknown as Target | undefined
-      if (target && fingerprint && target.fingerprint !== fingerprint) {
+      let inspectedWorkspace = false
+      if (
+        (w?.kind === 'managed' || w?.kind === 'root') &&
+        (!target || !target.fingerprint) &&
+        availability === 'available'
+      ) {
+        try {
+          await this.r.workspaces.bound(w)
+          inspectedWorkspace = true
+          target = this.r.core.db
+            .prepare(
+              'SELECT * FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
+            )
+            .get(w.workspace_id) as unknown as Target | undefined
+        } catch {
+          availability = 'unavailable'
+        }
+      }
+      if (
+        target &&
+        !target.fingerprint &&
+        fingerprint &&
+        availability === 'available' &&
+        ((kind !== 'managed' && kind !== 'root') || inspectedWorkspace)
+      ) {
         this.r.core.db
-          .prepare('UPDATE repository_targets SET active=0 WHERE worktree_id=?')
-          .run(target.worktree_id)
-        target = undefined
+          .prepare('UPDATE repository_targets SET fingerprint=? WHERE worktree_id=?')
+          .run(fingerprint, target.worktree_id)
+        target.fingerprint = fingerprint
+      }
+      if (target && fingerprint && target.fingerprint !== fingerprint) {
+        if (kind === 'external' && target.fingerprint.startsWith('v2:')) {
+          // A replacement at the same path must receive a fresh authority ID.
+          this.r.core.db
+            .prepare('UPDATE repository_targets SET active=0 WHERE worktree_id=?')
+            .run(target.worktree_id)
+          target = undefined
+        } else availability = 'unavailable'
       }
       if (!target) {
         if (kind === 'external' && !config.external_read) continue
+        // An uninspected workspace has an unknown pin, never a trusted new identity.
+        if ((kind === 'managed' || kind === 'root') && !inspectedWorkspace) fingerprint = ''
         target = {
           worktree_id: randomUUID(),
           project_id: project.project_id,
@@ -1516,12 +1754,15 @@ export class RepositoryService {
           if (record.locked)
             throw new ChannelError('resource_busy', 'resource_busy: Git worktree lock', {
               holder: 'git_lock',
+              reason: 'git_worktree_locked',
+              holders: [{ worktree_id: target.worktree_id, path: target.path }],
             })
-          if (
-            this.r.targets.leasedPath(target.path) ||
-            (target.workspace_id && this.r.workspaces.leased(target.workspace_id))
-          )
-            throw new ChannelError('resource_busy')
+          this.r.assertPathIdle(target.path)
+          if (target.workspace_id && this.r.workspaces.leased(target.workspace_id))
+            throw this.r.workspaces.busy(
+              this.r.workspaces.get(target.workspace_id),
+              'workspace_leased'
+            )
           const gitDir = await this.r.git.text(target.path, { kind: 'directory' })
           const gitDirIdentity = pathIdentity(gitDir)
           const backlink = join(gitDir, 'gitdir')
@@ -1832,7 +2073,9 @@ export class RepositoryService {
       const gitdir = await this.r.git.text(target.path, { kind: 'directory' })
       monitor = this.monitors.get(target.worktree_id)
       if (!monitor) {
-        while (this.monitors.size >= 8) {
+        // A workspace with several repositories and linked worktrees should not
+        // reopen native watches and rescan indexes on every panel refresh.
+        while (this.monitors.size >= 32) {
           const id = this.monitors.keys().next().value!
           this.dropMonitor(id)
         }
@@ -1845,8 +2088,10 @@ export class RepositoryService {
           this.r.watchers.watch
         )
         this.monitors.set(target.worktree_id, monitor)
+        this.monitorStarts++
       }
     }
+    monitor.retryWatches()
     monitor.touched = Date.now()
     this.monitors.delete(target.worktree_id)
     this.monitors.set(target.worktree_id, monitor)
@@ -3578,6 +3823,9 @@ export class RepositoryService {
             changes ? leader()?.schedule?.() : schedule()
           )
           w.on('error', () => {
+            const index = s.watchers.indexOf(w)
+            if (index >= 0) s.watchers.splice(index, 1)
+            w.close()
             if (changes) leader()?.run?.('overflow')
             else run('overflow')
           })

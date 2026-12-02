@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest'
+import { it, expect, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -120,3 +120,72 @@ it.each([false, true])(
     }
   }
 )
+
+it('refuses debugger execution after a child worktree appears but before its workspace is pinned ready', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'abele-delegation-debugger-')),
+    repo = join(dir, 'repo')
+  mkdirSync(repo)
+  const git = (...args: string[]) => {
+    const r = spawnSync('/usr/bin/git', args, { cwd: repo, encoding: 'utf8' })
+    expect(r.status, r.stderr).toBe(0)
+  }
+  git('init', '-b', 'main')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.invalid')
+  writeFileSync(join(repo, 'app.js'), 'console.log(1)\n')
+  git('add', '.')
+  git('commit', '-m', 'fixture')
+  const launch = vi.fn(async () => {
+    throw new Error('fixture_launch')
+  })
+  const core = new NodeCore(join(dir, 'state'), {
+    debuggerEnabled: true,
+    debuggerProfile: () => ({
+      profiles: () => [{ id: 'js-ts-native', version: 'fixture', inspection: 'explicit-only' }],
+      launch,
+    }),
+  })
+  try {
+    const actor = core.authority.authenticate(core.createToken('parent').token)
+    const request = (method: string, p: unknown) =>
+      core.request(
+        actor,
+        method,
+        p,
+        (p as { operation_id?: string }).operation_id ?? crypto.randomUUID()
+      ) as any
+    const project = await request('project.register', { path: repo, trust: 'trusted' })
+    const grant = request('delegation.grant.create', {
+      parent_id: 'parent',
+      project_ids: [project.project_id],
+      allow_fake: true,
+    })
+    const child = await request('delegation.create', {
+      grant_id: grant.grant_id,
+      delegation_key: 'debugger',
+      project_id: project.project_id,
+      title: 'child',
+      provider: 'fake',
+      text: 'initial',
+    })
+    const workspace = core.resources.workspaces.get(child.workspace_id)
+    git('branch', workspace.branch!, workspace.base_commit!)
+    git('worktree', 'add', workspace.path, workspace.branch!)
+    const trees = await request('repository.v1.worktrees', { project_id: project.project_id })
+    expect(trees.entries.some((entry: any) => entry.workspace_id === child.workspace_id)).toBe(true)
+    expect(workspace.state).toBe('provisioning')
+    await expect(
+      request('debugger.v1.start', {
+        operation_id: 'premature-launch',
+        conversation_id: child.session_id,
+        program: 'app.js',
+      })
+    ).rejects.toMatchObject({ code: 'resource_busy' })
+    expect(launch).not.toHaveBeenCalled()
+  } finally {
+    await core.debuggerLaunches.close()
+    await core.resources.stop()
+    core.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

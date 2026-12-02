@@ -412,7 +412,9 @@ it('refreshes deleted directories and unpruned worktrees across restart', async 
   ).rejects.toThrow('not_found')
   rmSync(s.repo, { recursive: true })
   // Rediscovery retires the identity when the root is gone, before validate().
-  await expect(request('repository.v1.observe', { worktree_id })).rejects.toThrow('stale_resource')
+  await expect(request('repository.v1.observe', { worktree_id })).rejects.toMatchObject({
+    code: 'stale_resource',
+  })
 })
 
 it('skips vanished children during ignored scans and fences changed direct listings', async () => {

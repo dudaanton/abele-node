@@ -132,8 +132,11 @@ it('opens symlinked projects and pins linked worktrees to their resolved identit
   ).resolves.toHaveProperty('revision')
   renameSync(join(pool, 'topic'), join(pool, 'old'))
   mkdirSync(join(pool, 'topic'))
-  await expect(client.repository.observe({ worktree_id: entry.worktree_id })).rejects.toThrow(
-    'stale_resource'
+  await expect(client.repository.observe({ worktree_id: entry.worktree_id })).rejects.toMatchObject(
+    {
+      code: 'stale_resource',
+      details: { reason: 'folder_identity_changed' },
+    }
   )
 })
 for (const swap of [false, 'preview', 'repair', 'gate', 'worker', 'backlink'] as const)

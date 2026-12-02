@@ -12,6 +12,7 @@ export class LspConnection {
   readonly child: ChildProcessWithoutNullStreams
   private buffer = Buffer.alloc(0)
   private next = 0
+  private timeouts = 0
   private pending = new Map<number, Pending>()
   private dead = false
   private stopping = false
@@ -107,6 +108,7 @@ export class LspConnection {
       const id = ++this.next
       const cancel = (reason: string) => {
         if (!this.pending.delete(id)) return
+        if (reason === 'lsp_timeout') this.timeouts++
         cleanup()
         try {
           this.notify('$/cancelRequest', { id })
@@ -139,6 +141,9 @@ export class LspConnection {
       p.reject(e)
     }
     this.pending.clear()
+  }
+  resourceStats() {
+    return { pending: this.pending.size, timeouts: this.timeouts }
   }
   kill(signal: NodeJS.Signals = 'SIGKILL') {
     try {

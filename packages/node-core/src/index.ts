@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+export { resourceDiagnostics } from './resource-diagnostics.js'
 import { tailNodeLog, checkLogOwner } from './node-log.js'
 import { ChatCheckpoints } from './chat-checkpoints.js'
 import { ObsidianTools } from './obsidian-tools.js'
@@ -1430,7 +1431,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     }
   }
   acceptInput(actor: AuthorityContext, p: Record<string, unknown>): TurnAdmissionResult {
-    return this.mutate(actor, 'session.send', p) as TurnAdmissionResult
+    return this.mutate(actor, 'session.send', p, false, true) as TurnAdmissionResult
   }
   /** Trusted owner request services only, inside their validated operation transaction.
    * Model/controller adapters must use acceptInput, regardless of installation identity. */
@@ -1506,7 +1507,8 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     actor: AuthorityContext,
     method: string,
     p: Record<string, unknown>,
-    ownerInput = false
+    ownerInput = false,
+    allowProvisioningInput = false
   ): unknown {
     const installationActor = {
       kind: 'installation',
@@ -1652,7 +1654,16 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       )
       if (refusal) return refusal
       const current = this.session(session)
-      this.resources.targets.checkSession(session)
+      const workspace = current.workspace_id
+        ? this.resources.workspaces.get(current.workspace_id)
+        : undefined
+      if (
+        allowProvisioningInput &&
+        workspace?.kind === 'managed' &&
+        workspace.state === 'provisioning'
+      )
+        this.resources.repository.checkWorkspaceIdentity(workspace.project_id)
+      else this.resources.targets.checkSession(session)
       if (current.workspace_id) this.resources.workspaces.assertLease(current.workspace_id, session)
       if (current.provider !== 'fake') {
         if (!current.workspace_id && !this.resources.targets.bound(session))

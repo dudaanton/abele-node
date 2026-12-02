@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 
 export function markAppendOnlyNative(file: string) {
   const stat = statSync(file, { bigint: true })
-  writeFileSync(file + '.checkpoint-safe', `${stat.dev}:${stat.ino}`, { mode: 0o600 })
+  writeFileSync(file + '.checkpoint-safe', `v2:${stat.ino}:${stat.birthtimeNs}`, { mode: 0o600 })
 }
 /** SDK 0.87.0 appends normal entries, but _rewriteFile truncates in place during
  * migration/fork. Replace that one writer before opening any session. Public

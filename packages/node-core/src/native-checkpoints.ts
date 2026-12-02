@@ -62,8 +62,12 @@ export function captureNative(state: Root, session: string, file: string): Nativ
     try {
       const marker = openSync(file + '.checkpoint-safe', constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
-        if (fstatSync(marker).size <= 128)
-          safe = readFileSync(marker, 'utf8') === `${stat.dev}:${stat.ino}`
+        if (fstatSync(marker).size <= 128) {
+          const value = readFileSync(marker, 'utf8')
+          // A legacy marker is authoritative only on the exact current device/inode.
+          safe =
+            value === `v2:${stat.ino}:${stat.birthtimeNs}` || value === `${stat.dev}:${stat.ino}`
+        }
       } finally {
         closeSync(marker)
       }
@@ -78,7 +82,7 @@ export function captureNative(state: Root, session: string, file: string): Nativ
     const last = Buffer.alloc(1)
     if (!size || readSync(fd, last, 0, 1, size - 1) !== 1 || last[0] !== 10)
       throw new ChannelError('invalid_pi_native_state')
-    const ref = { file: `${stat.dev}-${stat.ino}.jsonl`, bytes: size }
+    const ref = { file: `${stat.birthtimeNs}-${stat.ino}.jsonl`, bytes: size }
     const path = referencePath(state, ref)
     let created = false
     try {

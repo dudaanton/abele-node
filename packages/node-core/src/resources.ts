@@ -13,6 +13,7 @@ import { isAbsolute, join, resolve, dirname, basename } from 'node:path'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
   ProjectSchema,
+  SessionSchema,
   WorkspaceSchema,
   JobSchema,
   RESOURCE_MUTATIONS,
@@ -177,6 +178,7 @@ export class WorkspaceService {
   }
   async list(p: Params): Promise<Workspace[]> {
     const project = this.resources.projects.get(String(p.project_id))
+    this.resources.repository.checkWorkspaceIdentity(project.project_id)
     // A successful Git observation distinguishes removed worktrees from an
     // unavailable project. Never infer deletion from a failed command.
     if (project.git_common_dir) {
@@ -227,6 +229,38 @@ export class WorkspaceService {
     return !!this.resources.core.db
       .prepare('SELECT 1 FROM workspace_leases WHERE workspace_id=?')
       .get(id)
+  }
+  holders(workspace: Workspace) {
+    const identity = {
+      workspace_id: workspace.workspace_id,
+      name: workspace.branch ?? basename(workspace.path),
+      path: workspace.path,
+      state: workspace.state,
+    }
+    const sessions = this.resources.core.db
+      .prepare('SELECT session_id FROM workspace_leases WHERE workspace_id=?')
+      .all(workspace.workspace_id) as { session_id: string }[]
+    return sessions.map(({ session_id }) => ({
+      ...identity,
+      session_id,
+      title: this.resources.core.session(session_id).title,
+    }))
+  }
+  busy(workspace: Workspace, reason: string): ChannelError {
+    const holders = this.holders(workspace)
+    return new ChannelError('resource_busy', 'resource_busy', {
+      reason,
+      holders: holders.length
+        ? holders
+        : [
+            {
+              workspace_id: workspace.workspace_id,
+              name: workspace.branch ?? basename(workspace.path),
+              path: workspace.path,
+              state: workspace.state,
+            },
+          ],
+    })
   }
   assertLease(id: string, session: string) {
     if (
@@ -305,11 +339,27 @@ export class WorkspaceService {
       throw new ChannelError('unmanaged_workspace')
     }
   }
-  async bound(workspace: Workspace): Promise<Project> {
-    if (workspace.state !== 'ready' && workspace.state !== 'removing')
-      throw new ChannelError('resource_busy')
+  async bound(workspace: Workspace, allowRemoving = false): Promise<Project> {
+    if (workspace.state !== 'ready' && !(allowRemoving && workspace.state === 'removing'))
+      throw this.busy(workspace, 'workspace_state')
     const project = this.resources.projects.get(workspace.project_id)
+    this.resources.repository.checkWorkspaceIdentity(project.project_id)
+    const needsPin =
+      Boolean(project.repository_path) &&
+      (workspace.kind === 'managed' || workspace.kind === 'root')
+    const pin = needsPin
+      ? (this.resources.core.db
+          .prepare(
+            'SELECT fingerprint FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
+          )
+          .get(workspace.workspace_id) as { fingerprint: string } | undefined)
+      : undefined
+    if (pin?.fingerprint) this.checkIdentity(workspace, allowRemoving)
     await this.resources.projects.available(project)
+    if (workspace.kind === 'root' && project.repository_path) {
+      if (workspace.path !== project.root_path) throw new ChannelError('unmanaged_workspace')
+      if (!pin?.fingerprint) this.resources.repository.pinInspectedWorkspace(workspace)
+    }
     if (workspace.kind === 'managed') {
       this.managed(workspace)
       const record = parseWorktrees(
@@ -330,12 +380,28 @@ export class WorkspaceService {
           'refs/heads/' + workspace.branch
       )
         throw new ChannelError('unmanaged_workspace')
+      // Older ready workspaces may predate target pins. Inspect Git before establishing one.
+      if (!pin?.fingerprint) this.resources.repository.pinInspectedWorkspace(workspace)
     }
+    this.checkIdentity(workspace, allowRemoving)
     return project
   }
+  checkIdentity(workspace: Workspace, allowRemoving = false) {
+    const project = this.resources.projects.get(workspace.project_id)
+    this.resources.repository.checkWorkspaceIdentity(project.project_id)
+    if (!project.repository_path) return
+    const row = this.resources.core.db
+      .prepare(
+        'SELECT worktree_id FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
+      )
+      .get(workspace.workspace_id) as { worktree_id: string } | undefined
+    if (row) this.resources.repository.executionIdentity(row.worktree_id, allowRemoving)
+    else if (workspace.kind === 'managed' || workspace.kind === 'root')
+      throw this.resources.repository.identityRefusal(project)
+  }
   async clean(workspace: Workspace) {
-    await this.bound(workspace)
-    if (this.resources.targets.leasedPath(workspace.path)) throw new ChannelError('resource_busy')
+    await this.bound(workspace, true)
+    this.resources.assertPathIdle(workspace.path)
     if (
       (await this.resources.git.run(workspace.path, { kind: 'status' })).length ||
       (await this.resources.git.run(workspace.path, { kind: 'untracked' })).length
@@ -405,6 +471,7 @@ export class JobReconciler {
   ) {
     const r = this.resources,
       project = r.projects.get(job.project_id)
+    r.repository.checkWorkspaceIdentity(project.project_id)
     await r.projects.available(project)
     r.workspaces.managed(workspace, true)
     let branch: string | undefined
@@ -459,6 +526,7 @@ export class JobReconciler {
     r.workspaces.managed(workspace)
     chmodSync(workspace.path, 0o700)
     r.core.transaction(() => {
+      r.repository.pinInspectedWorkspace(workspace)
       workspace.state = 'ready'
       r.workspaces.save(workspace)
       job.phase = 'worktree_created'
@@ -471,7 +539,8 @@ export class JobReconciler {
       project = r.projects.get(job.project_id)
     await r.projects.available(project)
     r.workspaces.managed(workspace)
-    if (r.workspaces.leased(workspace.workspace_id)) throw new ChannelError('resource_busy')
+    if (r.workspaces.leased(workspace.workspace_id))
+      throw r.workspaces.busy(workspace, 'workspace_leased')
     const record = parseWorktrees(await r.git.run(project.root_path, { kind: 'worktrees' })).find(
       (w) => w.path === workspace.path
     )
@@ -485,6 +554,9 @@ export class JobReconciler {
       boundary('worktree_removed')
     } else if (job.phase !== 'remove_intent') throw new ChannelError('unmanaged_workspace')
     r.core.transaction(() => {
+      r.core.db
+        .prepare('UPDATE repository_targets SET active=0 WHERE workspace_id=?')
+        .run(workspace.workspace_id)
       workspace.state = 'removed'
       r.workspaces.save(workspace)
       job.state = 'succeeded'
@@ -564,6 +636,36 @@ export class JobService {
       this.save(job)
     })
   }
+  assertProjectIdle(project: string) {
+    const holders = this.projectHolders(project)
+    const row = holders[0]
+    if (row)
+      throw new ChannelError('resource_busy', `resource_busy: ${row.kind} job ${row.job_id}`, {
+        ...row,
+        reason: 'workspace_job',
+        holders,
+      })
+  }
+  projectHolders(project: string) {
+    const rows = this.resources.core.db
+      .prepare(
+        "SELECT job_id,workspace_id,json_extract(body,'$.kind') AS kind,state FROM jobs WHERE project_id=? AND state IN ('queued','running') ORDER BY rowid"
+      )
+      .all(project) as {
+      job_id: string
+      workspace_id: string
+      kind: Job['kind']
+      state: Job['state']
+    }[]
+    return rows.map((row) => ({ ...row, holder: 'workspace_job', reason: 'workspace_job' }))
+  }
+  private settleRetired(job: Job) {
+    this.resources.core.transaction(() => {
+      job.state = 'needs_attention'
+      job.error = 'not_found'
+      this.save(job)
+    })
+  }
   drain(): Promise<void> {
     if (this.stopped) return Promise.resolve()
     if (this.active) return this.active
@@ -571,10 +673,24 @@ export class JobService {
       .prepare("SELECT body FROM jobs WHERE state IN ('queued','running') ORDER BY rowid LIMIT 64")
       .all() as { body: string }[]
     const work = async (row: { body: string }) => {
-      const job = JobSchema.parse(JSON.parse(row.body)),
+      const job = JobSchema.parse(JSON.parse(row.body))
+      let project: Project
+      try {
         project = this.resources.projects.get(job.project_id)
+      } catch (error) {
+        if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
+        this.settleRetired(job)
+        return
+      }
       await this.resources.git.serialize(project.git_common_dir ?? project.root_path, async () => {
         if (this.stopped) return
+        try {
+          this.resources.projects.get(job.project_id)
+        } catch (error) {
+          if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
+          this.settleRetired(job)
+          return
+        }
         let crashed = false
         const boundary = (point: 'branch_created' | 'worktree_created' | 'worktree_removed') => {
           try {
@@ -662,20 +778,21 @@ export class ResourceServices {
       : join(dirname(project.root_path), basename(project.root_path) + '.worktrees')
   }
   /** A catalog binding is not execution. Preserve the chat, release idle bindings only. */
-  async releaseWorktree(actor: AuthorityContext, path: string) {
-    const lease = this.core.db
-      .prepare('SELECT session_id FROM execution_target_leases WHERE path=?')
-      .get(path) as { session_id: string } | undefined
-    if (lease)
+  assertPathIdle(path: string) {
+    const holders = (
+      this.core.db
+        .prepare('SELECT session_id,run_id,path FROM execution_target_leases WHERE path=?')
+        .all(path) as { session_id: string; run_id: string; path: string }[]
+    ).map((lease) => ({ ...lease, title: this.core.session(lease.session_id).title }))
+    if (holders.length)
       throw new ChannelError(
         'resource_busy',
-        'resource_busy: execution session ' + this.core.session(lease.session_id).title,
-        {
-          holder: 'execution',
-          session_id: lease.session_id,
-          title: this.core.session(lease.session_id).title,
-        }
+        'resource_busy: execution session ' + holders[0]!.title,
+        { holder: 'execution', ...holders[0], reason: 'execution_leased', holders }
       )
+  }
+  async releaseWorktree(actor: AuthorityContext, path: string) {
+    this.assertPathIdle(path)
     const sessions = (
       this.core.db
         .prepare(
@@ -684,6 +801,7 @@ export class ResourceServices {
         .all() as { session_id: string }[]
     ).filter(({ session_id }) => this.targets.pathForSession(session_id) === path)
     const release: string[] = []
+    const holders: { session_id: string; title: string; path: string }[] = []
     for (const { session_id } of sessions) {
       const last = this.core.db
         .prepare(
@@ -699,17 +817,16 @@ export class ResourceServices {
         this.targets.busy(session_id) ||
         this.core.delegations.isActive(session_id)
       )
-        throw new ChannelError(
-          'resource_busy',
-          'resource_busy: session ' + this.core.session(session_id).title,
-          {
-            holder: 'session',
-            session_id,
-            title: this.core.session(session_id).title,
-          }
-        )
-      release.push(session_id)
+        holders.push({ session_id, title: this.core.session(session_id).title, path })
+      else release.push(session_id)
     }
+    if (holders.length)
+      throw new ChannelError('resource_busy', 'resource_busy: session ' + holders[0]!.title, {
+        holder: 'session',
+        ...holders[0],
+        reason: 'session_busy',
+        holders,
+      })
     for (const session_id of release)
       await this.core.request(actor, 'session.detach', { session_id }, randomUUID())
     await this.lsp.releaseRoot(path)
@@ -784,6 +901,37 @@ export class ResourceServices {
     await this.repository.stop()
     await this.watchers.stop()
     await this.jobs.stop()
+  }
+  /** Retire authority, never the owner's files or historical session records. */
+  private retireIdentity(project: Project) {
+    this.repository.removed(project.project_id)
+    const db = this.core.db
+    db.prepare(
+      'DELETE FROM session_target_switches WHERE session_id IN (SELECT session_id FROM session_execution_targets WHERE project_id=?)'
+    ).run(project.project_id)
+    db.prepare('DELETE FROM session_execution_targets WHERE project_id=?').run(project.project_id)
+    db.prepare('DELETE FROM execution_target_grants WHERE project_id=?').run(project.project_id)
+    for (const row of db
+      .prepare(
+        "SELECT session_id,body FROM sessions WHERE json_extract(body,'$.workspace_id') IN (SELECT workspace_id FROM workspaces WHERE project_id=?)"
+      )
+      .all(project.project_id) as { session_id: string; body: string }[]) {
+      const updated = SessionSchema.parse({ ...JSON.parse(row.body), workspace_id: null })
+      db.prepare('UPDATE sessions SET body=? WHERE session_id=?').run(
+        JSON.stringify(updated),
+        row.session_id
+      )
+      this.core.append(row.session_id, 'session.updated', nodeActor, updated)
+      this.core.append('catalog', 'session.updated', nodeActor, updated)
+    }
+    db.prepare(
+      'DELETE FROM workspace_leases WHERE workspace_id IN (SELECT workspace_id FROM workspaces WHERE project_id=?)'
+    ).run(project.project_id)
+    db.prepare('UPDATE projects SET registered=0,root_path=? WHERE project_id=?').run(
+      'retired:' + project.project_id,
+      project.project_id
+    )
+    this.core.append('catalog', 'project.removed', nodeActor, { project_id: project.project_id })
   }
   /** Read-only preparation; reservation and its provisioning job commit with the caller's receipt. */
   async prepareWorkspace(project_id: string, base_ref: string, branch?: string) {
@@ -953,6 +1101,21 @@ export class ResourceServices {
           let existing = this.core.db
             .prepare('SELECT body,registered FROM projects WHERE root_path=?')
             .get(inspected.root_path) as { body: string; registered: number } | undefined
+          if (existing?.registered) {
+            const previous = ProjectSchema.parse(JSON.parse(existing.body))
+            const changed =
+              this.repository.identityChanged(previous) ||
+              (previous.repository_path !== null &&
+                (previous.repository_path !== inspected.repository_path ||
+                  previous.git_common_dir !== inspected.git_common_dir))
+            if (changed || p.confirm_identity_change) {
+              if (!p.confirm_identity_change) throw this.repository.identityRefusal(previous)
+              this.targets.assertProjectIdle(previous.project_id)
+              this.jobs.assertProjectIdle(previous.project_id)
+              this.retireIdentity(previous)
+              existing = undefined
+            }
+          }
           if (existing && !existing.registered) {
             const previous = ProjectSchema.parse(JSON.parse(existing.body))
             if (!this.repository.sameRegistration(previous, inspected)) {
@@ -993,6 +1156,8 @@ export class ResourceServices {
               )
             }
             this.repository.registered(refreshed, !existing.registered)
+            if (!project.repository_path && refreshed.repository_path)
+              this.repository.pinRootWorkspace(refreshed)
             return refreshed
           }
           const project = ProjectSchema.parse({
@@ -1034,28 +1199,78 @@ export class ResourceServices {
             )
           this.core.append('catalog', 'workspace.changed', nodeActor, workspace)
           this.repository.registered(project)
+          if (project.repository_path) this.repository.pinInspectedWorkspace(workspace)
           return project
         })
       }
       if (method === 'project.remove')
         return this.core.commitOperation(actor, method, p, operation!, () => {
-          this.projects.get(String(p.project_id))
-          this.targets.assertProjectIdle(String(p.project_id))
+          const project = this.projects.get(String(p.project_id))
+          const stale = this.repository.identityChanged(project)
+          const executionHolders = this.targets.projectHolders(String(p.project_id))
+          const jobHolders = this.jobs.projectHolders(String(p.project_id))
           const workspaces = this.core.db
             .prepare('SELECT body FROM workspaces WHERE project_id=?')
             .all(String(p.project_id)) as { body: string }[]
-          if (
-            workspaces.some((row) => {
+          const blockers: Record<string, unknown>[] = [
+            ...executionHolders,
+            ...jobHolders,
+            ...workspaces.flatMap((row) => {
               const w = WorkspaceSchema.parse(JSON.parse(row.body))
-              return (
-                (((w.kind === 'managed' && w.state !== 'removed') ||
-                  this.workspaces.leased(w.workspace_id)) &&
-                  !missingDirectory(w.path)) ||
-                this.targets.leasedPath(w.path)
+              const holders: Record<string, unknown>[] = []
+              if (!stale && !missingDirectory(w.path)) {
+                if (w.kind === 'managed' && w.state !== 'removed')
+                  holders.push({
+                    reason: 'managed_workspaces',
+                    workspace_id: w.workspace_id,
+                    name: w.branch ?? basename(w.path),
+                    path: w.path,
+                    state: w.state,
+                  })
+                holders.push(
+                  ...this.workspaces
+                    .holders(w)
+                    .map((holder) => ({ ...holder, reason: 'workspace_leased' }))
+                )
+              }
+              const leases = this.core.db
+                .prepare(
+                  'SELECT session_id,run_id,path FROM execution_target_leases WHERE path=? AND project_id<>?'
+                )
+                .all(w.path, String(p.project_id)) as {
+                session_id: string
+                run_id: string
+                path: string
+              }[]
+              holders.push(
+                ...leases.map((lease) => ({
+                  ...lease,
+                  reason: 'execution_leased',
+                  title: this.core.session(lease.session_id).title,
+                }))
               )
+              return holders
+            }),
+          ]
+          if (blockers.length) {
+            const first = executionHolders[0] ?? jobHolders[0]
+            const message = first
+              ? 'title' in first
+                ? `resource_busy: execution session ${first.title}`
+                : 'operation_id' in first
+                  ? `resource_busy: worktree deletion ${first.operation_id}`
+                  : `resource_busy: ${first.kind} job ${first.job_id}`
+              : 'resource_busy'
+            throw new ChannelError('resource_busy', message, {
+              ...first,
+              reason: blockers[0]!.reason,
+              holders: blockers,
             })
-          )
-            throw new ChannelError('resource_busy')
+          }
+          if (stale) {
+            this.retireIdentity(project)
+            return { project_id: p.project_id, removed: true }
+          }
           this.repository.removed(String(p.project_id))
           // Unregister, never erase durable provenance/jobs or their retry receipts.
           this.core.db
@@ -1100,7 +1315,13 @@ export class ResourceServices {
           )
             throw new ChannelError(
               'resource_busy',
-              'Only an idle failed create record can be retired'
+              'Only an idle failed create record can be retired',
+              this.workspaces.busy(
+                workspace,
+                this.workspaces.leased(workspace.workspace_id)
+                  ? 'workspace_leased'
+                  : 'workspace_not_retirable'
+              ).details
             )
           // Retire metadata only. This path may belong to a successful sibling
           // record; never release its bindings, run Git or touch its files.
@@ -1117,18 +1338,24 @@ export class ResourceServices {
         if (workspace.kind !== 'managed') throw new ChannelError('unmanaged_workspace')
         await this.releaseWorktree(actor, workspace.path)
         if (workspace.state !== 'ready' || this.workspaces.leased(workspace.workspace_id))
-          throw new ChannelError('resource_busy')
+          throw this.workspaces.busy(
+            workspace,
+            workspace.state !== 'ready' ? 'workspace_state' : 'workspace_leased'
+          )
         return this.git.serialize(project.git_common_dir!, async () => {
           // Repeat receipt and preconditions after waiting for the repository lock.
           const previous = this.core.operationReceipt(actor, method, p, operation)
           if (previous) return previous.result
           const current = this.workspaces.get(workspace.workspace_id)
           if (current.state !== 'ready' || this.workspaces.leased(current.workspace_id))
-            throw new ChannelError('resource_busy')
+            throw this.workspaces.busy(
+              current,
+              current.state !== 'ready' ? 'workspace_state' : 'workspace_leased'
+            )
           await this.workspaces.clean(current)
           return this.core.commitOperation(actor, method, p, operation!, () => {
             if (this.workspaces.leased(current.workspace_id))
-              throw new ChannelError('resource_busy')
+              throw this.workspaces.busy(current, 'workspace_leased')
             current.state = 'removing'
             this.workspaces.save(current, {
               kind: 'installation',

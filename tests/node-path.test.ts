@@ -1,9 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, renameSync, symlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { WatchService } from '../packages/node-core/src/watch-service.js'
 import { WorkspaceChangeBatchSchema } from '../packages/node-protocol/src/index.js'
+import { stableFingerprint } from '../packages/node-core/src/filesystem-identity.js'
 
 const dirs: string[] = [],
   cores: NodeCore[] = []
@@ -12,19 +15,32 @@ function git(cwd: string, ...args: string[]) {
   if (result.status) throw new Error(result.stderr)
   return result.stdout.trim()
 }
-function setup() {
+function setup(directWatch = false) {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/node-path-'))
   dirs.push(dir)
   const folder = join(dir, 'folder')
   mkdirSync(folder)
   const core = new NodeCore(join(dir, 'state'))
+  const handles: EventEmitter[] = []
+  if (directWatch)
+    Object.defineProperty(core.resources, 'watchers', {
+      value: new WatchService({
+        platform: 'linux',
+        native: (_path, _recursive, listener) => {
+          const handle = Object.assign(new EventEmitter(), { ready: true, close() {} })
+          handle.on('change', listener)
+          handles.push(handle)
+          return handle
+        },
+      }),
+    })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let op = 0
   const request = async (method: string, params: unknown = {}, operation?: string) =>
     (await core.request(actor, method, params, operation ?? 'fixture-' + ++op)) as any
-  return { dir, folder, core, actor, request }
+  return { dir, folder, core, actor, request, handles }
 }
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -134,6 +150,45 @@ it('initializes a registered plain folder explicitly and retains project/root ID
   ).toMatchObject({ kind: 'root', workspace_id: root.workspace_id, head: null })
   await expect(s.request('project.git_init', params)).rejects.toThrow('git_required')
 })
+it.each(['node', 'external'] as const)(
+  'pins the root workspace when a plain folder becomes Git (%s)',
+  async (source) => {
+    const s = setup()
+    const project = await s.request('project.register', {
+      path: s.folder,
+      trust: 'untrusted',
+      exact_root: true,
+    })
+    const root = (await s.request('workspace.list', { project_id: project.project_id }))[0]
+    const session = await s.request('session.create', { provider: 'fake', title: 'folder session' })
+    s.core.db
+      .prepare("UPDATE sessions SET body=json_set(body,'$.workspace_id',?) WHERE session_id=?")
+      .run(root.workspace_id, session.session_id)
+    s.core.db
+      .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+      .run(root.workspace_id, session.session_id)
+    if (source === 'node')
+      await s.request('project.git_init', {
+        project_id: project.project_id,
+        initial_branch: 'trunk',
+      })
+    else {
+      git(s.folder, 'init', '-b', 'trunk')
+      await s.request('project.register', { path: s.folder, trust: 'untrusted', exact_root: true })
+    }
+    expect(
+      s.core.db
+        .prepare('SELECT fingerprint FROM repository_targets WHERE workspace_id=? AND active=1')
+        .get(root.workspace_id)
+    ).toMatchObject({
+      fingerprint: stableFingerprint([s.folder, join(s.folder, '.git')]),
+    })
+    expect(() => s.core.checkExecution(s.actor.installation_id, session.session_id)).not.toThrow()
+    await expect(s.core.resources.targets.runtime(session.session_id)).resolves.toMatchObject({
+      path: s.folder,
+    })
+  }
+)
 it('reports opted-in partly/untracked details with stable observed IDs across refresh and restart, changing on content rather than XY', async () => {
   const s = setup()
   git(s.folder, 'init', '-b', 'trunk')
@@ -304,7 +359,7 @@ it('pushes plain folder invalidations on catalog, and stops leases on unwatch', 
 })
 
 it('streams numbered plain folder batches to a watcher that asks for them', async () => {
-  const s = setup()
+  const s = setup(true)
   mkdirSync(join(s.folder, 'src'))
   writeFileSync(join(s.folder, 'src', 'kept.ts'), 'kept')
   expect(s.core.discovery().supported_capabilities).toContain('workspace_changes_v1')
@@ -326,6 +381,7 @@ it('streams numbered plain folder batches to a watcher that asks for them', asyn
   const next = async (change: () => void) => {
     const before = s.core.head('catalog')
     change()
+    s.handles[0]!.emit('change')
     await expect.poll(() => batches(before).length, { timeout: 8000 }).toBeGreaterThan(0)
     const [batch] = batches(before)
     expect(WorkspaceChangeBatchSchema.parse(batch)).toEqual(batch)

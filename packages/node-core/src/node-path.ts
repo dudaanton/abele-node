@@ -582,6 +582,7 @@ export class NodePathService {
               .prepare('UPDATE projects SET body=? WHERE project_id=?')
               .run(JSON.stringify(updated), project.project_id)
             this.r.repository.registered(updated)
+            this.r.repository.pinRootWorkspace(updated)
             this.r.core.db
               .prepare('DELETE FROM node_path_effects WHERE principal_id=? AND operation_id=?')
               .run(actor.installation_id, operation!)

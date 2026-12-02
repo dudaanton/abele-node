@@ -149,6 +149,6 @@ it('refuses a replaced plain root rather than applying its old authority to new 
       path: 'source',
       expected_content_id: hash('contents'),
     })
-  ).rejects.toThrow('stale_resource')
+  ).rejects.toMatchObject({ code: 'stale_resource' })
   expect(readFileSync(join(s.folder, 'source'), 'utf8')).toBe('contents')
 })

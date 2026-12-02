@@ -687,6 +687,12 @@ async function main() {
       return
     }
     case 'doctor': {
+      if (flag('--resources')) {
+        console.log(
+          JSON.stringify(await control(state, { action: 'resources' }), null, json ? undefined : 2)
+        )
+        return
+      }
       const running = readRuntime(state)
       output({
         node: process.version,

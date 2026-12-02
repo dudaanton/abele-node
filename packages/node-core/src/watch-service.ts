@@ -36,6 +36,29 @@ type Options = {
  * request loop owns logical leases only; one child process owns every native handle.
  * Linux retains its existing direct fs.watch lifecycle. */
 export class WatchService {
+  private opens = 0
+  private closes = 0
+  private events = 0
+  private errors = 0
+  private lastErrorKind: string | null = null
+  private backoffUntil = 0
+  resourceStats() {
+    return {
+      entries: this.entries.size,
+      ready_entries: [...this.entries.values()].filter((entry) => entry.ready && !entry.failed)
+        .length,
+      idle_entries: [...this.entries.values()].filter((entry) => entry.leases.size === 0).length,
+      failed_entries: [...this.entries.values()].filter((entry) => entry.failed).length,
+      leases: [...this.entries.values()].reduce((sum, entry) => sum + entry.leases.size, 0),
+      pids: [...this.children].flatMap((child) => (child.pid === undefined ? [] : [child.pid])),
+      opens: this.opens,
+      closes: this.closes,
+      events: this.events,
+      errors: this.errors,
+      last_error_kind: this.lastErrorKind,
+      backoff_ms: Math.max(0, this.backoffUntil - Date.now()),
+    }
+  }
   private owner?: ChildProcess
   private failOwner?: (reason: string) => void
   private readonly children = new Set<ChildProcess>()
@@ -59,9 +82,11 @@ export class WatchService {
     const key = JSON.stringify([path, recursive])
     let entry = this.entries.get(key)
     if (!entry || entry.failed) {
+      if (Date.now() < this.backoffUntil) throw new Error('watch_resource_backoff')
       if (entry) this.owner?.send!({ kind: 'close', id: entry.id })
       entry = { id: ++this.sequence, key, ready: false, failed: false, leases: new Set() }
       this.entries.set(key, entry)
+      this.opens++
       try {
         this.connection().send!({ kind: 'open', id: entry.id, path, recursive })
         const failed = this.failOwner!
@@ -87,12 +112,16 @@ export class WatchService {
         owned.leases.delete(handle)
         handle.removeAllListeners()
         if (owned.leases.size || this.stopped) return
-        owned.idle = setTimeout(() => {
-          if (owned.leases.size || this.entries.get(key) !== owned) return
-          this.entries.delete(key)
-          clearTimeout(owned.startup)
-          this.owner?.send!({ kind: 'close', id: owned.id })
-        }, this.options.idleMs ?? 30000)
+        owned.idle = setTimeout(
+          () => {
+            if (owned.leases.size || this.entries.get(key) !== owned) return
+            this.entries.delete(key)
+            this.closes++
+            clearTimeout(owned.startup)
+            this.owner?.send!({ kind: 'close', id: owned.id })
+          },
+          owned.failed ? 0 : (this.options.idleMs ?? 30000)
+        )
         owned.idle.unref()
       },
     })
@@ -145,6 +174,16 @@ export class WatchService {
     if (child.stderr instanceof Socket) child.stderr.unref()
     child.on('message', (message: any) => {
       if (this.owner !== child || this.stopped) return
+      if (message.kind === 'change') this.events++
+      if (message.kind === 'error') {
+        this.errors++
+        this.lastErrorKind =
+          /\b(EMFILE|ENOSPC|EPERM|EACCES|ENOENT|EINVAL)\b/.exec(String(message.error))?.[1] ??
+          'other'
+        if (this.lastErrorKind === 'EMFILE' || this.lastErrorKind === 'ENOSPC') {
+          this.backoffUntil = Date.now() + 60_000
+        }
+      }
       diagnostic(message)
       if (message.kind === 'started' || message.kind === 'opening') stage = JSON.stringify(message)
       if (message.kind === 'error' && message.id === undefined) {

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import {
   mkdirSync,
@@ -11,6 +12,7 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { WatchService } from '../packages/node-core/src/watch-service.js'
 import { parseWorktrees, GitRunner } from '../packages/node-core/src/git.js'
 import { existsSync } from 'node:fs'
 const dirs: string[] = [],
@@ -23,7 +25,7 @@ const git = (cwd: string, ...args: string[]) => {
   if (r.status) throw new Error(r.stderr)
   return r.stdout.trim()
 }
-async function setup(unborn = false) {
+async function setup(unborn = false, directWatch = false) {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/repository-boundary-'))
   dirs.push(dir)
@@ -40,6 +42,17 @@ async function setup(unborn = false) {
     git(repo, 'commit', '-m', 'fixture')
   }
   const core = new NodeCore(join(dir, 'state'))
+  if (directWatch)
+    Object.defineProperty(core.resources, 'watchers', {
+      value: new WatchService({
+        platform: 'linux',
+        native: (_path, _recursive, listener) => {
+          const handle = Object.assign(new EventEmitter(), { ready: true, close: vi.fn() })
+          handle.on('change', listener)
+          return handle
+        },
+      }),
+    })
   cores.push(core)
   Object.defineProperty(core.resources.git, 'executable', { value: gitExecutable })
   const actor = core.authority.authenticate(core.createToken('fixture').token)
@@ -410,9 +423,13 @@ it('invalidates replaced directory identities and prevents authority from surviv
   writeFileSync(join(linked, '.git'), gitfile)
   const replaced = (await catalog()).entries.find((e: any) => e.kind === 'external')
   expect(replaced.worktree_id).not.toBe(old.worktree_id)
-  await expect(s.request('repository.v1.resolve', { ...p, ref: 'HEAD' })).rejects.toThrow(
-    'stale_resource'
-  )
+  expect(replaced.availability).toBe('available')
+  expect(
+    (await s.request('project.register', { path: s.repo, trust: 'untrusted' })).project_id
+  ).toBe(s.project.project_id)
+  await expect(s.request('repository.v1.resolve', { ...p, ref: 'HEAD' })).rejects.toMatchObject({
+    code: 'stale_resource',
+  })
 })
 it('rechecks publication when revocation happens during an otherwise successful repository read', async () => {
   const s = await setup(),
@@ -437,7 +454,7 @@ it('rechecks publication when revocation happens during an otherwise successful 
   ).rejects.toThrow('unauthorized')
 })
 it('renews an explicit watcher lease and reports overflow and disappearing worktrees before stopping it', async () => {
-  const s = await setup(),
+  const s = await setup(false, true),
     linked = join(s.dir, 'linked')
   git(s.repo, 'worktree', 'add', '-b', 'side', linked)
   await s.request('project.repository_settings', {
@@ -472,6 +489,7 @@ it('renews an explicit watcher lease and reports overflow and disappearing workt
   )
   const before = s.core.head('catalog')
   renameSync(linked, join(s.dir, 'moved'))
+  subscription.run('filesystem')
   await wait(() => s.core.read('catalog', before).some((e) => e.type === 'repository.invalidated'))
   await wait(() => repository.subscriptions.size === 0)
 }, 15000)

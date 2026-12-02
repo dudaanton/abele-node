@@ -58,8 +58,24 @@ const ENV =
 export class ManagerService {
   private active = new Map<
     string,
-    { done: Promise<void>; stop: (reason: string) => void; owner: AuthorityContext }
+    { done: Promise<void>; stop: (reason: string) => void; owner: AuthorityContext; pid?: number }
   >()
+  private completed = 0
+  private timeouts = 0
+  private cancellations = 0
+  private outputBytes = 0
+  resourceStats() {
+    return {
+      active: this.active.size,
+      children: [...this.active.entries()].flatMap(([run_id, active]) =>
+        active.pid === undefined ? [] : [{ run_id, pid: active.pid }]
+      ),
+      completed: this.completed,
+      timeouts: this.timeouts,
+      cancellations: this.cancellations,
+      output_bytes: this.outputBytes,
+    }
+  }
   private closed = false
   private stopping = false
   constructor(
@@ -180,7 +196,7 @@ export class ManagerService {
   private cwdFingerprint(path: string) {
     const stat = statSync(path)
     if (!stat.isDirectory()) throw new ChannelError('unsafe_path')
-    return `${stat.dev}:${stat.ino}`
+    return JSON.stringify([realpathSync(path), stat.ino, stat.birthtimeMs])
   }
   private cwd(root: string, cwd?: string) {
     let path: string
@@ -694,6 +710,10 @@ export class ManagerService {
     let stopped: string | undefined
     let child: ChildProcess | undefined
     const stop = (reason: string) => {
+      if (!stopped) {
+        if (reason === 'timed_out') this.timeouts++
+        if (reason === 'cancelled') this.cancellations++
+      }
       stopped = reason
       if (child?.pid) {
         try {
@@ -744,6 +764,8 @@ export class ManagerService {
             run,
             (c) => {
               child = c
+              const active = this.active.get(run.run_id)
+              if (active) active.pid = c.pid
               if (stopped) stop(stopped)
             },
             () => stopped,
@@ -773,6 +795,7 @@ export class ManagerService {
             this.event(run)
           }
         } finally {
+          this.completed++
           this.active.delete(run.run_id)
         }
       }
@@ -809,6 +832,7 @@ export class ManagerService {
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
     const output = (stream: 'stdout' | 'stderr', text: string) => {
       if (this.closed || !text) return
+      this.outputBytes += Buffer.byteLength(text)
       const bytes = Buffer.from(run[stream] + text)
       if (bytes.length > cap) {
         run[(stream + '_truncated') as 'stdout_truncated' | 'stderr_truncated'] = true

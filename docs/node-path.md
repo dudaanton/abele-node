@@ -28,6 +28,49 @@ creation does not register or trust the folder. `register({path, trust,
 exact_root:true}, operationId)` preserves the selected folder and does not grant
 access to an enclosing repository.
 
+### Folder identity recovery
+
+Persisted folder identities use canonical paths, inodes and birth times, so new
+registrations survive mount device renumbering. Legacy identities migrate once
+at startup only if **each path's current device and inode match exactly**.
+Failed migrations are recorded and are never retried automatically. A device
+change before upgrading therefore requires owner confirmation.
+Discovery also preserves any mismatched target pin, including a newer `v2:`
+pin, and marks that worktree unavailable until the owner confirms recovery.
+
+The channel error for a changed folder identity is:
+
+```json
+{
+  "code": "stale_resource",
+  "message": "Folder identity changed; re-add the folder and confirm its new identity.",
+  "details": {
+    "reason": "folder_identity_changed",
+    "project_id": "old-project-id",
+    "path": "/absolute/folder/path",
+    "recovery": "confirm_re_registration"
+  }
+}
+```
+
+Match `error.details.reason` to offer recovery. Show the owner the path and ask
+them to confirm that the folder currently on disk is the one they intend to use.
+Only after confirmation, call
+`client.nodePath.register({path, trust, confirm_identity_change:true}, operationId)`.
+Keep that operation ID for retries. This creates a **new project ID** and root
+workspace, retires the old registration, revokes its execution and editing grants,
+and detaches old session bindings. Trust and repository permissions are not copied
+from the retired project. Refresh the catalogue and explicitly attach any sessions
+the owner wants to continue using. Existing files and worktrees remain on disk.
+
+`project.remove` also unregisters a stale folder with managed worktrees or idle
+attached sessions without deleting their files. Re-adding after that removal
+creates a fresh registration. Active execution and unresolved worktree deletion
+reservations still return `resource_busy`; recovery never bypasses those fences.
+Queued or running workspace create/remove jobs also return `resource_busy`, with
+`details: {holder: "workspace_job", job_id, kind, state}`. Wait for the job to
+settle before confirming recovery or removing the stale registration.
+
 `gitInit({project_id, initial_branch}, operationId)` explicitly initializes an
 unbound plain root. It preserves project/workspace IDs, creates no commit, and
 disables templates, hooks and global Git customization. An inherited/incompatible

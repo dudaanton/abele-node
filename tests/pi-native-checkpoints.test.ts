@@ -1,5 +1,13 @@
 import { expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, appendFileSync, statSync, rmSync } from 'node:fs'
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  appendFileSync,
+  statSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
@@ -22,6 +30,12 @@ it('preserves checkpoint prefixes across appends, in-place SDK rewrites, reopen 
     materializeNativeState(manager)
     const file = manager.getSessionFile()!
     markAppendOnlyNative(file)
+    expect(readFileSync(file + '.checkpoint-safe', 'utf8')).toMatch(/^v2:\d+:\d+$/)
+    // A legacy marker is authoritative only on the exact current device/inode.
+    const old = statSync(file, { bigint: true })
+    writeFileSync(file + '.checkpoint-safe', `${old.dev + 7n}:${old.ino}`)
+    expect(typeof captureNative(dir, session, file)).toBe('string')
+    writeFileSync(file + '.checkpoint-safe', `${old.dev}:${old.ino}`)
     manager.appendCustomEntry('fixture', { text: 'before' })
     const original = readFileSync(file, 'utf8')
     const checkpoint = captureNative(dir, session, file)
