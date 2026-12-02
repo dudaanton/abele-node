@@ -9,10 +9,16 @@ import {
   renameSync,
   symlinkSync,
   existsSync,
+  readdirSync,
 } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { WatchService } from '../packages/node-core/src/watch-service.js'
+
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return { ...fs, readdirSync: vi.fn(fs.readdirSync) }
+})
 
 const dirs: string[] = [],
   cores: NodeCore[] = []
@@ -283,6 +289,184 @@ it('waits for the first real status scan before publishing a working observation
   )
 })
 
+it.each([false, true])(
+  'lists persistent tracked deletions (include_ignored=%s)',
+  async (include_ignored) => {
+    const s = await setup()
+    mkdirSync(join(s.repo, 'parent/deleted'), { recursive: true })
+    writeFileSync(join(s.repo, 'parent/deleted/file'), 'tracked')
+    writeFileSync(join(s.repo, 'parent/retained'), 'retained')
+    git(s.repo, 'add', 'parent')
+    git(s.repo, 'commit', '-m', 'tracked directory')
+    const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
+    rmSync(join(s.repo, 'parent/deleted'), { recursive: true })
+    rmSync(s.linked, { recursive: true })
+    expect(git(s.repo, 'status', '--porcelain')).toContain('D parent/deleted/file')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { revision } = await s.request('repository.v1.observe', {
+        worktree_id,
+        include_ignored,
+      })
+      const root = await s.request('repository.v1.tree', { worktree_id, revision })
+      expect(root.entries).toContainEqual(expect.objectContaining({ path: 'parent' }))
+      const parent = await s.request('repository.v1.tree', {
+        worktree_id,
+        revision,
+        path: 'parent',
+      })
+      expect(parent.entries.map((e: any) => e.path)).toEqual(['parent/retained'])
+      await expect(
+        s.request('repository.v1.tree', {
+          worktree_id,
+          revision,
+          path: 'parent/deleted',
+        })
+      ).rejects.toThrow('not_found')
+      expect(
+        (await s.request('repository.v1.status', { worktree_id, revision })).entries
+      ).toContainEqual(expect.objectContaining({ path: 'parent/deleted/file', worktree: 'D' }))
+    }
+  }
+)
+
+it('ignores persistently missing Git directory rows without retrying', async () => {
+  const s = await setup()
+  mkdirSync(join(s.repo, 'parent'))
+  const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
+  const run = s.core.resources.git.run.bind(s.core.resources.git)
+  vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (...args) => {
+    const result = await run(...args)
+    if (args[1].kind === 'visible.directories' && args[1].path === '')
+      return Buffer.concat([result, Buffer.from('parent/deleted/\0')])
+    return result
+  })
+  const { revision } = await s.request('repository.v1.observe', { worktree_id })
+  expect((await s.request('repository.v1.tree', { worktree_id, revision })).entries).toContainEqual(
+    expect.objectContaining({ path: 'parent' })
+  )
+})
+
+it('skips directories removed after Git enumerates them', async () => {
+  const s = await setup()
+  const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
+  mkdirSync(join(s.repo, 'vanished'))
+  mkdirSync(join(s.repo, 'retained'))
+  const run = s.core.resources.git.run.bind(s.core.resources.git)
+  let removed = false
+  vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (...args) => {
+    const result = await run(...args)
+    if (args[1].kind === 'visible.directories' && !removed) {
+      removed = true
+      rmSync(join(s.repo, 'vanished'), { recursive: true })
+    }
+    return result
+  })
+  const { revision } = await s.request('repository.v1.observe', { worktree_id })
+  expect(removed).toBe(true)
+  const tree = await s.request('repository.v1.tree', { worktree_id, revision })
+  expect(tree.entries).toContainEqual(expect.objectContaining({ path: 'retained' }))
+  expect(tree.entries.some((e: any) => e.path === 'vanished')).toBe(false)
+})
+
+it('refreshes deleted directories and unpruned worktrees across restart', async () => {
+  const s = await setup()
+  await s.request('project.repository_settings', {
+    project_id: s.project.project_id,
+    external_read: true,
+  })
+  const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
+  mkdirSync(join(s.repo, 'removed'))
+  writeFileSync(join(s.repo, 'removed/file'), 'tracked before restart')
+  git(s.repo, 'add', 'removed')
+  git(s.repo, 'commit', '-m', 'tracked restart fixture')
+  mkdirSync(join(s.linked, 'node_modules'))
+  const { revision } = await s.request('repository.v1.observe', { worktree_id })
+  expect((await s.request('repository.v1.tree', { worktree_id, revision })).entries).toContainEqual(
+    expect.objectContaining({ path: 'removed' })
+  )
+  rmSync(join(s.repo, 'removed'), { recursive: true })
+  rmSync(s.linked, { recursive: true })
+  await s.core.resources.stop()
+  s.core.close()
+  cores.splice(cores.indexOf(s.core), 1)
+  const core = new NodeCore(join(s.dir, 'state'))
+  Object.defineProperty(core.resources.git, 'executable', { value: gitExecutable })
+  cores.push(core)
+  const actor = core.authority.authenticate(core.createToken('restarted').token)
+  const request = async (method: string, params: unknown) =>
+    (await core.request(actor, method, params)) as any
+  const catalog = await request('repository.v1.worktrees', { project_id: s.project.project_id })
+  expect(catalog.entries.find((e: any) => e.kind === 'external').availability).toBe('missing')
+  const fresh = await request('repository.v1.observe', { worktree_id })
+  const tree = await request('repository.v1.tree', { worktree_id, revision: fresh.revision })
+  expect(tree.entries.map((e: any) => e.path)).toEqual(['.gitignore', 'sample.txt'])
+  expect(
+    (await request('repository.v1.status', { worktree_id, revision: fresh.revision })).entries
+  ).toContainEqual(expect.objectContaining({ path: 'removed/file', worktree: 'D' }))
+  await expect(
+    request('repository.v1.tree', {
+      worktree_id,
+      revision: fresh.revision,
+      path: 'removed',
+    })
+  ).rejects.toThrow('not_found')
+  rmSync(s.repo, { recursive: true })
+  // Rediscovery retires the identity when the root is gone, before validate().
+  await expect(request('repository.v1.observe', { worktree_id })).rejects.toThrow('stale_resource')
+})
+
+it('skips vanished children during ignored scans and fences changed direct listings', async () => {
+  const s = await setup()
+  const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
+  mkdirSync(join(s.repo, 'vanished'))
+  mkdirSync(join(s.repo, 'retained'))
+  const { readdirSync: read } = await vi.importActual<typeof import('node:fs')>('node:fs')
+  let remove = join(s.repo, 'vanished')
+  vi.mocked(readdirSync).mockImplementation(((...args: Parameters<typeof readdirSync>) => {
+    const result = read(...args)
+    if (args[0] === s.repo && remove) {
+      rmSync(remove, { recursive: true })
+      remove = ''
+    }
+    return result
+  }) as typeof readdirSync)
+  const observed = await s.request('repository.v1.observe', { worktree_id, include_ignored: true })
+  const tree = await s.request('repository.v1.tree', { worktree_id, revision: observed.revision })
+  expect(tree.entries.some((e: any) => e.path === 'vanished')).toBe(false)
+  expect(tree.entries).toContainEqual(expect.objectContaining({ path: 'retained' }))
+
+  mkdirSync(join(s.repo, 'node_modules'))
+  writeFileSync(join(s.repo, 'node_modules/vanished'), 'dependency')
+  const dependency = await s.request('repository.v1.observe', {
+    worktree_id,
+    include_ignored: true,
+  })
+  vi.mocked(readdirSync).mockImplementation(((...args: Parameters<typeof readdirSync>) => {
+    const result = read(...args)
+    if (args[0] === join(s.repo, 'node_modules'))
+      rmSync(join(s.repo, 'node_modules/vanished'), { force: true })
+    return result
+  }) as typeof readdirSync)
+  // The child is skipped, but the changed parent still invalidates the revision.
+  await expect(
+    s.request('repository.v1.tree', {
+      worktree_id,
+      revision: dependency.revision,
+      path: 'node_modules',
+    })
+  ).rejects.toThrow('stale_revision')
+  const fresh = await s.request('repository.v1.observe', { worktree_id, include_ignored: true })
+  expect(
+    (
+      await s.request('repository.v1.tree', {
+        worktree_id,
+        revision: fresh.revision,
+        path: 'node_modules',
+      })
+    ).entries
+  ).toEqual([])
+})
+
 it('lists nested empty directories without ignored directories or symlink traversal', async () => {
   const s = await setup()
   const worktree_id = (await s.catalog()).entries.find((e: any) => e.kind === 'root').worktree_id
@@ -303,6 +487,7 @@ it('lists nested empty directories without ignored directories or symlink traver
 })
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.mocked(readdirSync).mockReset()
   for (const core of cores.splice(0)) {
     await core.resources.stop()
     core.close()

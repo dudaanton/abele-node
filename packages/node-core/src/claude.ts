@@ -141,9 +141,17 @@ export class ProviderSessions {
   /** At boot: take over long-lived processes an earlier node left running, clean up the rest.
    * When the node stops and leaves them running (`keepLive`), their records are kept as they are. */
   async reconcile(options: { keepLive?: boolean } = {}) {
-    const rows = this.core.db.prepare("SELECT * FROM provider_runs WHERE state='active'").all() as {
+    // Older/interrupted settlement can leave an execution fence on a terminal run.
+    // Reconfirm OS cleanup before releasing it, just as for an active orphan.
+    const rows = this.core.db
+      .prepare(
+        `SELECT * FROM provider_runs WHERE state='active'
+      OR run_id IN (SELECT run_id FROM execution_target_leases)`
+      )
+      .all() as {
       run_id: string
       session_id: string
+      state: string
       processes: string
       ipc_path: string | null
       live: string | null
@@ -151,19 +159,22 @@ export class ProviderSessions {
       stream_offset: number
     }[]
     for (const row of rows) {
-      if (row.live && options.keepLive) continue
-      if (this.live.adoptable(row) && !this.stopping && (await this.live.adopt(row))) continue
+      const active = row.state === 'active'
+      if (active && row.live && options.keepLive) continue
+      if (active && this.live.adoptable(row) && !this.stopping && (await this.live.adopt(row)))
+        continue
       const adapter = this.adapterFor(this.core.session(row.session_id).provider)
       if (!adapter) throw new Error('provider_reconciliation_required')
       this.core.debuggerControl.settleRun(row.run_id)
       await adapter.reconcile(JSON.parse(row.processes), row.ipc_path ?? undefined)
       this.core.transaction(() => {
-        this.core.db
-          .prepare("UPDATE provider_runs SET state='unknown' WHERE run_id=?")
-          .run(row.run_id)
+        if (active)
+          this.core.db
+            .prepare("UPDATE provider_runs SET state='unknown' WHERE run_id=?")
+            .run(row.run_id)
         this.core.resources.targets.settle(row.session_id, row.run_id)
         // A long-lived process did not survive the node: say so where its chat is read.
-        if (row.live || this.live.handles(row.session_id)) this.live.lost(row)
+        if (active && (row.live || this.live.handles(row.session_id))) this.live.lost(row)
       })
     }
   }

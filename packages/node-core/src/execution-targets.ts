@@ -207,6 +207,39 @@ export class ExecutionTargetService {
         .get(project)
     )
   }
+  assertProjectIdle(project: string) {
+    if (!this.projectBusy(project)) return
+    const lease = this.r.core.db
+      .prepare(
+        `SELECT session_id,run_id FROM execution_target_leases WHERE project_id=?
+        UNION ALL SELECT r.session_id,r.run_id FROM provider_runs r
+        JOIN workspace_leases l ON l.session_id=r.session_id
+        JOIN workspaces w ON w.workspace_id=l.workspace_id
+        WHERE w.project_id=? AND r.state='active' LIMIT 1`
+      )
+      .get(project, project) as { session_id: string; run_id: string } | undefined
+    if (lease) {
+      const title = this.r.core.session(lease.session_id).title
+      throw new ChannelError('resource_busy', `resource_busy: execution session ${title}`, {
+        holder: 'execution',
+        ...lease,
+        title,
+      })
+    }
+    const reservation = this.r.core.db
+      .prepare(
+        'SELECT worktree_id,operation_id FROM execution_target_reservations WHERE project_id=? LIMIT 1'
+      )
+      .get(project) as { worktree_id: string; operation_id: string }
+    throw new ChannelError(
+      'resource_busy',
+      `resource_busy: worktree deletion ${reservation.operation_id}`,
+      {
+        holder: 'deletion',
+        ...reservation,
+      }
+    )
+  }
   busy(session: string, queued = true) {
     return (
       !!this.r.core.db
@@ -477,7 +510,7 @@ export class ExecutionTargetService {
     if (method === 'project.trust') {
       const result = core.commitOperation(actor, method, p, operation, () => {
         const project = this.r.projects.get(String(p.project_id))
-        if (this.projectBusy(project.project_id)) throw new ChannelError('resource_busy')
+        this.assertProjectIdle(project.project_id)
         const updated = ProjectSchema.parse({
           ...project,
           trust: p.trust,

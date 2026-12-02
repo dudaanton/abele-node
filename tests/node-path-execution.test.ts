@@ -1,12 +1,98 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { GitRunner } from '../packages/node-core/src/git.js'
 import type { ProviderAdapter } from '../packages/node-core/src/providers.js'
 import type { TurnContext, ProviderEventSink } from '@abele/provider-contract'
 const dirs: string[] = [],
   cores: NodeCore[] = []
+// Avoid macOS's xcrun shim requiring a cache outside the test sandbox.
+const gitExecutable = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+  ? '/Library/Developer/CommandLineTools/usr/bin/git'
+  : '/usr/bin/git'
+it.each(['active', 'settled', 'unknown'])(
+  'releases persisted %s run fences after restart',
+  async (state) => {
+    const s = await setup()
+    await s.request('project.trust', { project_id: s.project.project_id, trust: 'trusted' })
+    await s.request('project.execution', {
+      project_id: s.project.project_id,
+      target: s.target,
+      enabled: true,
+    })
+    const session = await s.request('session.create', { provider: 'claude', target: s.target })
+    const binding = s.core.resources.targets.bound(session.session_id)!
+    if (state === 'active') {
+      await s.request('session.send', {
+        session_id: session.session_id,
+        text: 'survive reboot',
+        observed_seq: s.core.head(session.session_id),
+      })
+      await s.core.execution.drain()
+      expect(s.provider.turns).toHaveLength(1)
+    } else {
+      // Legacy/inconsistent settlement state must also be recoverable.
+      s.core.transaction(() => {
+        s.core.db
+          .prepare('INSERT INTO provider_runs(run_id,session_id,state) VALUES(?,?,?)')
+          .run('crashed-run', session.session_id, state)
+        expect(s.core.resources.targets.lease(binding, session.session_id, 'crashed-run')).toBe(
+          true
+        )
+      })
+    }
+    await expect(
+      s.request('project.trust', {
+        project_id: s.project.project_id,
+        trust: 'untrusted',
+      })
+    ).rejects.toMatchObject({
+      code: 'resource_busy',
+      message: expect.stringContaining(session.title),
+    })
+    await s.core.resources.stop()
+    // Simulate a crash: skip execution.stop(), which would settle the run.
+    s.core.close()
+    cores.splice(cores.indexOf(s.core), 1)
+    const core = new NodeCore(join(s.dir, 'state'), {
+      claude: s.provider.fake,
+      git: new GitRunner(15000, 512 * 1024, gitExecutable),
+    })
+    cores.push(core)
+    await core.resources.ready
+    const cleanup = vi
+      .spyOn(s.provider.fake, 'reconcile')
+      .mockRejectedValueOnce(new Error('process_cleanup_unconfirmed'))
+    await expect(core.execution.reconcile()).rejects.toThrow('process_cleanup_unconfirmed')
+    expect(core.resources.targets.projectBusy(s.project.project_id)).toBe(true)
+    await core.execution.reconcile()
+    expect(cleanup).toHaveBeenCalledTimes(2)
+    cleanup.mockRestore()
+    expect(core.resources.targets.projectBusy(s.project.project_id)).toBe(false)
+    expect(core.resources.targets.leasedPath(s.folder)).toBe(false)
+    await core.request(
+      s.actor,
+      'project.trust',
+      {
+        project_id: s.project.project_id,
+        trust: 'untrusted',
+      },
+      'restart-trust'
+    )
+    expect(
+      await core.request(
+        s.actor,
+        'project.remove',
+        {
+          project_id: s.project.project_id,
+        },
+        'restart-remove'
+      )
+    ).toMatchObject({ removed: true })
+  }
+)
 interface Turn {
   context: TurnContext
   sink: ProviderEventSink
@@ -57,7 +143,7 @@ async function setup(gitRepository = false) {
   const folder = join(dir, 'folder')
   mkdirSync(folder)
   const git = (...args: string[]) => {
-    const p = spawnSync('/usr/bin/git', args, { cwd: folder, encoding: 'utf8' })
+    const p = spawnSync(gitExecutable, args, { cwd: folder, encoding: 'utf8' })
     if (p.status) throw new Error(p.stderr)
   }
   if (gitRepository) {
@@ -69,7 +155,10 @@ async function setup(gitRepository = false) {
     git('commit', '-m', 'initial')
   }
   const provider = adapter(),
-    core = new NodeCore(join(dir, 'state'), { claude: provider.fake })
+    core = new NodeCore(join(dir, 'state'), {
+      claude: provider.fake,
+      git: new GitRunner(15000, 512 * 1024, gitExecutable),
+    })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let op = 0

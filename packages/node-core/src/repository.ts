@@ -77,6 +77,18 @@ const metadata = (path: string) => {
   const s = lstatSync(path)
   return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`
 }
+// Directory enumeration and Git visibility checks are separate reads. A child
+// can disappear between them; never turn that into failure of the repository.
+// Keep root failures and every non-missing error (including unsafe_path) intact.
+const existingEntry = <T>(path: string, read: () => T): T | undefined => {
+  try {
+    return read()
+  } catch (error) {
+    if (path && ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+      return undefined
+    throw error
+  }
+}
 const safePath = (path: string) =>
   !path.startsWith('/') &&
   !path.includes('\0') &&
@@ -1882,6 +1894,12 @@ export class RepositoryService {
       return this.workingState(target, includeIgnored, retries, scope)
     }
     let truncated = false
+    let vanished = false
+    const readEntry = <T>(path: string, read: () => T) => {
+      const value = existingEntry(path, read)
+      if (value === undefined) vanished = true
+      return value
+    }
     const readStatus = async () => {
       const rows = this.parseStatus(await this.r.git.run(target.path, { kind: 'status' }))
       if (!includeIgnored) return rows
@@ -1971,8 +1989,12 @@ export class RepositoryService {
           truncated = true
           break
         }
-        const full = this.checkedWorkingPath(target, path)
-        const stat = lstatSync(full)
+        const found = readEntry(path === scope ? '' : path, () => {
+          const full = this.checkedWorkingPath(target, path)
+          return { full, stat: lstatSync(full) }
+        })
+        if (!found) continue
+        const { full, stat } = found
         if (!stat.isDirectory()) {
           if (path && !paths.has(path)) paths.set(path, { kind: 'file', oid: null })
           continue
@@ -1986,11 +2008,18 @@ export class RepositoryService {
         }
         if (path) paths.set(path, { kind: 'directory', oid: null })
         if (path !== scope && heavy.has(path.split('/').at(-1)!)) continue
-        const entries = readdirSync(full, { withFileTypes: true })
+        const entries = readEntry(path === scope ? '' : path, () =>
+          readdirSync(full, { withFileTypes: true })
+        )
+        if (!entries) {
+          paths.delete(path)
+          continue
+        }
+        const selected = entries
           .filter((entry) => safePath(entry.name))
           .sort((a, b) => a.name.localeCompare(b.name))
         if (entries.length > 4096) truncated = true
-        for (const entry of entries.slice(0, 4096)) {
+        for (const entry of selected.slice(0, 4096)) {
           const child = path ? path + '/' + entry.name : entry.name
           const size = Buffer.byteLength(child)
           if (paths.size >= 20000 || pathBytes + size > 256 * 1024) {
@@ -2015,8 +2044,11 @@ export class RepositoryService {
     while (pendingDirectories.length) {
       const parent = pendingDirectories.shift()!
       if (parent && pathMetadata(join(target.path, parent, '.git')) !== null) continue
-      this.checked(target, parent)
-      const entries = readdirSync(this.checked(target, parent), { withFileTypes: true })
+      const found = readEntry(parent, () =>
+        readdirSync(this.checked(target, parent), { withFileTypes: true })
+      )
+      if (!found) continue
+      const entries = found
         .filter((entry) => entry.isDirectory() && safePath(entry.name))
         .map((entry) => entry.name)
       if (entries.length > 4096) throw new ChannelError('scan_limit')
@@ -2035,14 +2067,23 @@ export class RepositoryService {
           continue
         if (path.split('/').length > 32 || directories.size >= 4096)
           throw new ChannelError('scan_limit')
-        const full = this.checked(target, path)
-        if (!lstatSync(full).isDirectory()) continue
+        // Git can report index-derived descendants that were never present in
+        // this directory read. Only an entry we actually saw can have raced us.
+        const read = entries.includes(name.slice(0, -1)) ? readEntry : existingEntry
+        const stat = read(path, () => lstatSync(this.checked(target, path)))
+        if (!stat?.isDirectory()) continue
         directories.add(path)
         paths.set(path, { kind: 'directory', oid: null })
         pendingDirectories.push(path)
       }
     }
     if (paths.size > 250000) throw new ChannelError('scan_limit')
+    // Rebuild membership and dependency stamps together after a vanished child,
+    // rather than pinning a mixed snapshot until the next explicit refresh.
+    if (vanished) {
+      if (retries) return this.workingState(target, includeIgnored, retries - 1, scope)
+      throw new ChannelError('stale_revision')
+    }
     const files: TreeEntry[] = [],
       stamps = new Map<string, string | null>(),
       byPath = new Map<string, TreeEntry>(),
@@ -3695,13 +3736,16 @@ export class RepositoryService {
             else {
               const o = await this.observation(actor, target, revision!, directIgnored)
               const path = String(p.path ?? '')
+              // Clients remember expanded directories after their contents are
+              // deleted. Absence is a normal lookup result, not an unsafe path.
+              if (existingEntry(path, () => this.checked(target, path)) === undefined)
+                throw new ChannelError('not_found')
               if (
                 path &&
                 o.snapshot.byPath.get(path)?.kind !== 'directory' &&
                 (!o.includeIgnored || o.snapshot.byPath.has(path))
               )
                 throw new ChannelError('unsafe_path')
-              this.checked(target, path)
               if (o.snapshot.stamps.has(path)) this.checkObservedPath(target, o.snapshot, path)
               entries = o.snapshot.children.get(path) ?? []
               if (o.snapshot.truncated)
@@ -3726,9 +3770,10 @@ export class RepositoryService {
                     omissions.push('directory byte limit; narrow the observed path')
                   return false
                 })
-                entries = selected.map((entry) => {
+                entries = selected.flatMap((entry) => {
                   const child = path + '/' + entry.name
-                  const stat = lstatSync(join(full, entry.name))
+                  const stat = existingEntry(child, () => lstatSync(join(full, entry.name)))
+                  if (!stat) return []
                   const row: TreeEntry = {
                     path: child,
                     name: entry.name,
@@ -3746,7 +3791,7 @@ export class RepositoryService {
                     row,
                     `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.mode}`
                   )
-                  return row
+                  return [row]
                 })
                 this.directTreeParents.set(entries, { path, stamp: parentStamp })
               }

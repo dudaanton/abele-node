@@ -909,7 +909,7 @@ export class ResourceServices {
       if (method === 'project.claude_permissions' || method === 'project.codex_permissions')
         return this.core.commitOperation(actor, method, p, operation!, () => {
           const project = this.projects.get(String(p.project_id))
-          if (this.targets.projectBusy(project.project_id)) throw new ChannelError('resource_busy')
+          this.targets.assertProjectIdle(project.project_id)
           if (
             this.core.db
               .prepare(
@@ -1040,8 +1040,7 @@ export class ResourceServices {
       if (method === 'project.remove')
         return this.core.commitOperation(actor, method, p, operation!, () => {
           this.projects.get(String(p.project_id))
-          if (this.targets.projectBusy(String(p.project_id)))
-            throw new ChannelError('resource_busy')
+          this.targets.assertProjectIdle(String(p.project_id))
           const workspaces = this.core.db
             .prepare('SELECT body FROM workspaces WHERE project_id=?')
             .all(String(p.project_id)) as { body: string }[]
