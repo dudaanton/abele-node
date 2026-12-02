@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { WorktreeEntrySchema } from '../packages/node-protocol/src/repository.js'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -218,6 +220,116 @@ const legacyPin = (paths: (string | null)[]) =>
       )
     )
     .digest('hex')
+
+// Freeze the identity constraint shipped in 0.4.83, independently of today's schema.
+const releasedEntry = WorktreeEntrySchema.extend({
+  identity: z
+    .object({
+      canonical_path: z.string().max(4096),
+      fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    })
+    .strict()
+    .optional(),
+})
+
+it('serves released fingerprints and accepts echoed pins without accepting another folder', async () => {
+  const s = await reviewFixture()
+  await s.stop(s.first.core)
+  const { core, request } = s.open()
+  const page = await request('repository.v1.worktrees', s.params)
+  for (const entry of page.entries) releasedEntry.parse(entry)
+  const root = page.entries.find((entry: any) => entry.kind === 'root')
+  const session = await request('session.create', { provider: 'fake', title: 'wire pin' })
+  core.db
+    .prepare("UPDATE sessions SET body=json_set(body,'$.workspace_id',?) WHERE session_id=?")
+    .run(root.workspace_id, session.session_id)
+  const displayed = await request('session.worktree.get', {
+    session_id: session.session_id,
+    include_incarnation: true,
+  })
+  expect(displayed.incarnation).toMatch(/^[a-f0-9]{64}$/)
+  const expected = { target: displayed.target, incarnation: root.identity.fingerprint }
+  expect(core.resources.targets.refusal(session.session_id, expected)).toBeUndefined()
+  expect(
+    core.resources.targets.refusal(session.session_id, {
+      ...expected,
+      incarnation: 'v2:' + expected.incarnation,
+    })
+  ).toBeUndefined()
+  const other = page.entries.find((entry: any) => entry.kind === 'external')
+  expect(
+    core.resources.targets.refusal(session.session_id, {
+      ...expected,
+      incarnation: other.identity.fingerprint,
+    })
+  ).toMatchObject({ code: 'target_changed' })
+  expect(
+    core.resources.targets.refusal(session.session_id, {
+      ...expected,
+      incarnation: legacyPin([s.repo, join(s.repo, '.git')]),
+    })
+  ).toMatchObject({ code: 'target_changed' })
+  expect(
+    core.db
+      .prepare('SELECT fingerprint FROM repository_targets WHERE worktree_id=?')
+      .get(root.worktree_id)
+  ).toMatchObject({ fingerprint: 'v2:' + expected.incarnation })
+})
+
+it('round trips a plain-folder fingerprint and preserves replacement refusals', async () => {
+  const dir = mkdtempSync(resolve('.scratch/plain-wire-'))
+  dirs.push(dir)
+  const folder = join(dir, 'folder')
+  mkdirSync(folder)
+  const core = new NodeCore(join(dir, 'state'))
+  cores.push(core)
+  const actor = core.authority.authenticate(core.createToken('owner').token)
+  const project = (await core.request(
+    actor,
+    'project.register',
+    {
+      path: folder,
+      trust: 'untrusted',
+      exact_root: true,
+    },
+    'register'
+  )) as any
+  const workspace = (await core.request(actor, 'workspace.list', {
+    project_id: project.project_id,
+  })) as any[]
+  const session = (await core.request(
+    actor,
+    'session.create',
+    {
+      provider: 'fake',
+      title: 'plain wire',
+    },
+    'session'
+  )) as any
+  core.db
+    .prepare("UPDATE sessions SET body=json_set(body,'$.workspace_id',?) WHERE session_id=?")
+    .run(workspace[0].workspace_id, session.session_id)
+  core.db
+    .prepare('INSERT INTO workspace_leases VALUES(?,?)')
+    .run(workspace[0].workspace_id, session.session_id)
+  const expected = core.resources.targets.currentTarget(session.session_id)!
+  expect(expected.incarnation).toMatch(/^[a-f0-9]{64}$/)
+  expect(core.resources.targets.refusal(session.session_id, expected)).toBeUndefined()
+  expect(
+    core.resources.targets.refusal(session.session_id, {
+      ...expected,
+      incarnation: 'v2:' + expected.incarnation,
+    })
+  ).toBeUndefined()
+  renameSync(folder, folder + '-old')
+  mkdirSync(folder)
+  expect(core.resources.targets.refusal(session.session_id, expected)).toMatchObject({
+    code: 'target_changed',
+  })
+  expect(() => core.checkExecution(actor.installation_id, session.session_id)).toThrowError(
+    expect.objectContaining({ code: 'stale_resource' })
+  )
+})
 
 async function reviewFixture(symlinkGit = false) {
   const dir = mkdtempSync(resolve('.scratch/review-identity-'))
@@ -999,7 +1111,8 @@ it('fills an unknown worktree pin after the original missing path returns', asyn
     availability: 'available',
     identity: {
       canonical_path: other,
-      fingerprint: stableFingerprint([other, join(other, '.git')]),
+      // Catalogue identities use the released 64-hex wire representation.
+      fingerprint: stableFingerprint([other, join(other, '.git')]).slice(3),
     },
   })
   expect(

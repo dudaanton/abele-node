@@ -3,6 +3,11 @@ import { lstatSync, realpathSync } from 'node:fs'
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
+/** Released clients accept only the digest. Keep version tags in durable storage.
+ * This is serialization, never a legacy dev:ino migration or a filesystem lookup.
+ */
+export const wireFingerprint = (pin: string) => (/^v2:[a-f0-9]{64}$/.test(pin) ? pin.slice(3) : pin)
+
 /** Durable pins must survive mount renumbering. Birth time also guards inode reuse. */
 export const stableStamp = (path: string) => {
   const stat = lstatSync(path)

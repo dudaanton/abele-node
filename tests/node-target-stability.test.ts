@@ -91,7 +91,8 @@ it('provides canonical path and pinned identity only when requested, and never r
   const entry = detailed.entries[0]!
   expect(entry.identity).toEqual({
     canonical_path: s.repo,
-    fingerprint: expect.stringMatching(/^v2:[a-f0-9]{64}$/),
+    // Released clients require the digest without the storage version tag.
+    fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
   })
   await s.first.stop()
   renameSync(s.repo, join(s.dir, 'old-repo'))

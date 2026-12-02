@@ -13,6 +13,27 @@ import {
 import { canonical, type NodeCore } from './index.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { OwnerGit } from './git-owner.js'
+import { wireFingerprint } from './filesystem-identity.js'
+
+function wireManagerInput(input: NonNullable<Prompt['input']>) {
+  const result = { ...input }
+  for (const key of ['target_fingerprint', 'source_fingerprint', 'cwd_fingerprint']) {
+    const value = result[key]
+    if (typeof value !== 'string') continue
+    const pin = wireFingerprint(value)
+    result[key] = /^[a-f0-9]{64}$/.test(pin)
+      ? pin
+      : createHash('sha256').update(value).digest('hex')
+  }
+  return result
+}
+
+/** Approval digests remain opaque and unchanged when replaying older prompts. */
+export function wireManagerPrompt(prompt: Prompt): Prompt {
+  return prompt?.input && ['command.v1.run', 'git.v1.integrate'].includes(prompt.tool_name ?? '')
+    ? { ...prompt, input: wireManagerInput(prompt.input) }
+    : prompt
+}
 
 type Params = CommandRunRequest | GitIntegrateRequest
 interface CommandContext {
@@ -402,7 +423,7 @@ export class ManagerService {
       .prepare('SELECT body FROM command_context_prompts WHERE prompt_id=?')
       .get(run.prompt_id) as { body: string } | undefined
     if (!row) throw new ChannelError('not_found', 'Missing command approval')
-    return PromptSchema.parse(JSON.parse(row.body))
+    return wireManagerPrompt(PromptSchema.parse(JSON.parse(row.body)))
   }
   private resolveRunPrompt(
     run: Run,

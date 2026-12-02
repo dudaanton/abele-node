@@ -12,7 +12,7 @@ import {
 } from '@abele/node-protocol'
 import { canonical } from './index.js'
 import type { ResourceServices } from './resources.js'
-import { stableFingerprint, stableStamp } from './filesystem-identity.js'
+import { stableFingerprint, stableStamp, wireFingerprint } from './filesystem-identity.js'
 export interface ResolvedExecutionTarget {
   project_id: string
   target: ExecutionTarget
@@ -169,7 +169,7 @@ export class ExecutionTargetService {
   /** Synchronous snapshot: admission calls this under the turn/receipt write transaction. */
   currentTarget(session: string): ExpectedExecutionTarget | null {
     const binding = this.bound(session)
-    if (binding) return { target: binding.target, incarnation: binding.generation }
+    if (binding) return { target: binding.target, incarnation: wireFingerprint(binding.generation) }
     const current = this.r.core.session(session)
     if (!current.workspace_id) return null
     const workspace = this.r.workspaces.get(current.workspace_id)
@@ -177,7 +177,7 @@ export class ExecutionTargetService {
     if (!project.repository_path) {
       return {
         target: { kind: 'workspace', workspace_id: workspace.workspace_id },
-        incarnation: identity(workspace.path),
+        incarnation: wireFingerprint(identity(workspace.path)),
       }
     }
     const row = this.r.core.db
@@ -186,13 +186,19 @@ export class ExecutionTargetService {
       )
       .get(workspace.workspace_id) as { worktree_id: string; fingerprint: string } | undefined
     return row
-      ? { target: { kind: 'worktree', worktree_id: row.worktree_id }, incarnation: row.fingerprint }
+      ? {
+          target: { kind: 'worktree', worktree_id: row.worktree_id },
+          incarnation: wireFingerprint(row.fingerprint),
+        }
       : null
   }
   refusal(session: string, expected?: ExpectedExecutionTarget): TargetChangedRefusal | undefined {
     if (expected === undefined) return undefined
     const current_target = this.currentTarget(session)
-    if (canonical(current_target) !== canonical(expected))
+    if (
+      canonical(current_target) !==
+      canonical({ ...expected, incarnation: wireFingerprint(expected.incarnation) })
+    )
       return { code: 'target_changed', current_target }
     return undefined
   }

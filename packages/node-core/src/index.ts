@@ -72,7 +72,7 @@ export { LiveSessions, DEFAULT_CONTINUATION, type LiveOptions } from './live-ses
 export { acquireUpdateLock } from './update-lock.js'
 import { ResourceServices } from './resources.js'
 import type { GitRunner } from './git.js'
-import { ManagerService } from './manager.js'
+import { ManagerService, wireManagerPrompt } from './manager.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { DelegationService } from './delegation.js'
 export { DelegationService, DelegationMailbox, WorkerReporter } from './delegation.js'
@@ -736,6 +736,8 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     return result
   }
   append(stream: string, type: string, actor: JournalEvent['actor'], data: unknown) {
+    if (type.startsWith('prompt.') || type === 'command.bypass')
+      data = wireManagerPrompt(data as Prompt)
     // The node's own inputs (a continuation after compaction) stay derived on replay, like its
     // other events: the journal's session updates come from people and providers only.
     const input =
@@ -801,7 +803,12 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       .all(stream, after, limit) as Row[]
     let bytes = 0
     return rows
-      .map((r) => NodeEventSchema.parse(JSON.parse(String(r.body))))
+      .map((r) => {
+        const event = NodeEventSchema.parse(JSON.parse(String(r.body)))
+        if (event.type.startsWith('prompt.') || event.type === 'command.bypass')
+          event.data = wireManagerPrompt(event.data as Prompt)
+        return event
+      })
       .filter((e) => {
         bytes += Buffer.byteLength(JSON.stringify(e)) + 1
         return bytes <= Math.min(LIMITS.page_bytes, LIMITS.record_bytes - 1024)
@@ -1039,7 +1046,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     const row = this.db.prepare('SELECT body FROM prompts WHERE prompt_id=?').get(id) as
       Row | undefined
     if (!row) throw new ChannelError('not_found')
-    return PromptSchema.parse(JSON.parse(String(row.body)))
+    return wireManagerPrompt(PromptSchema.parse(JSON.parse(String(row.body))))
   }
   /** Bounded historical page; internal recovery uses pendingPrompts instead. */
   prompts(
@@ -1055,7 +1062,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         `SELECT body FROM prompts WHERE session_id=? AND prompt_id>?${options.state ? " AND json_extract(body,'$.state')=?" : ''} ORDER BY prompt_id LIMIT ?`
       )
       .all(session, options.after_id ?? '', ...(options.state ? [options.state] : []), limit)
-    return rows.map((r) => PromptSchema.parse(JSON.parse(String(r.body))))
+    return rows.map((r) => wireManagerPrompt(PromptSchema.parse(JSON.parse(String(r.body)))))
   }
   pendingPromptCount(session: string) {
     return Number(
@@ -1246,11 +1253,21 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
   ): { result: unknown } | undefined {
     this.authority.check(actor, 'mutate')
     if (!operation || operation.length > 128) throw new ChannelError('operation_id_required')
-    return this.storedOperationReceipt(
+    const previous = this.storedOperationReceipt(
       actor.installation_id,
       operation,
       digest(canonical({ method, params }))
     )
+    if (previous && method === 'prompt.answer')
+      previous.result = wireManagerPrompt(previous.result as Prompt)
+    if (
+      previous &&
+      (method.startsWith('command.context.v1.') || method.startsWith('integration.context.v1.'))
+    ) {
+      const view = previous.result as { approval?: Prompt }
+      if (view?.approval) previous.result = { ...view, approval: wireManagerPrompt(view.approval) }
+    }
+    return previous
   }
   private pendingOperations(principal: string, operation: string): Row[] {
     return this.db
@@ -1400,7 +1417,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         const page: Prompt[] = []
         let bytes = 2
         for (const row of rows) {
-          const prompt = PromptSchema.parse(JSON.parse(String(row.body)))
+          const prompt = wireManagerPrompt(PromptSchema.parse(JSON.parse(String(row.body))))
           const size = Buffer.byteLength(JSON.stringify(prompt)) + 1
           if (bytes + size > LIMITS.record_bytes - 1024) break
           bytes += size
@@ -1717,7 +1734,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         throw new ChannelError('stale_revision')
       if (prompt.state === 'expired' || prompt.state === 'invalidated')
         throw new ChannelError('prompt_expired')
-      if (prompt.state === 'resolved') return prompt
+      if (prompt.state === 'resolved') return wireManagerPrompt(prompt)
       if (prompt.expires_at <= Date.now()) throw new ChannelError('prompt_expired')
       if (prompt.kind === 'questionnaire') {
         if (p.value !== undefined || (p.choice === 'deny' && p.answers !== undefined))
@@ -1926,7 +1943,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       this.obsidianTools.questionnaireAnsweredInTransaction(result)
       return this.prompt(result.prompt_id)
     }
-    return result
+    return wireManagerPrompt(result)
   }
   workspaceProvisioning(session_id: string) {
     const session = this.session(session_id)

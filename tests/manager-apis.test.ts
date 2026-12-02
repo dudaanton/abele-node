@@ -55,6 +55,105 @@ async function integrationFixture(allowBypass = false) {
     )
   return { ...f, context, binding, params, status, decide }
 }
+it('publishes only released 64-hex fingerprints in manager approval responses and events', async () => {
+  const f = await integrationFixture()
+  const run = await f.request(
+    'integration.context.v1.prepare',
+    { ...f.params, permission_mode: 'ask' },
+    'wire-approval'
+  )
+  const check = (input: Record<string, unknown>) => {
+    for (const field of ['target_fingerprint', 'source_fingerprint', 'cwd_fingerprint'])
+      expect(input[field], field).toMatch(/^[a-f0-9]{64}$/)
+  }
+  check(run.approval.input)
+  const stored = JSON.parse(
+    (
+      f.core.db
+        .prepare('SELECT body FROM command_context_prompts WHERE prompt_id=?')
+        .get(run.approval.prompt_id) as { body: string }
+    ).body
+  )
+  expect(stored.input.target_fingerprint).toBe('v2:' + run.approval.input.target_fingerprint)
+  expect(stored.action_digest).toBe(run.approval.action_digest)
+  const events = f.core.read(f.context.stream_id, 0, 256).filter((e) => e.type === 'prompt.opened')
+  expect(events).toHaveLength(1)
+  check((events[0]!.data as any).input)
+  // Persisted 0.4.84 approvals and journal entries must also serialize compatibly.
+  const old = structuredClone(run.approval)
+  old.input.target_fingerprint = 'v2:' + old.input.target_fingerprint
+  old.input.source_fingerprint = 'v2:' + old.input.source_fingerprint
+  old.input.cwd_fingerprint = 'historical directory stamp'
+  f.core.db
+    .prepare('UPDATE command_context_prompts SET body=? WHERE prompt_id=?')
+    .run(JSON.stringify(old), old.prompt_id)
+  const event = { ...events[0]!, data: old }
+  f.core.db
+    .prepare('UPDATE events SET body=? WHERE stream_id=? AND seq=?')
+    .run(JSON.stringify(event), f.context.stream_id, event.seq)
+  const status = await f.status(run)
+  check(status.approval.input)
+  expect(status.approval.action_digest).toBe(old.action_digest)
+  check(
+    (f.core.read(f.context.stream_id, 0, 256).find((e) => e.type === 'prompt.opened')!.data as any)
+      .input
+  )
+  expect(
+    f.core.db
+      .prepare('SELECT body FROM command_context_prompts WHERE prompt_id=?')
+      .get(old.prompt_id)
+  ).toMatchObject({ body: JSON.stringify(old) })
+  const oldReceipt = JSON.stringify({ ...run, approval: old })
+  f.core.db
+    .prepare('UPDATE operations SET receipt=? WHERE operation_id=?')
+    .run(oldReceipt, 'wire-approval')
+  const replay = await f.request(
+    'integration.context.v1.prepare',
+    {
+      ...f.params,
+      permission_mode: 'ask',
+    },
+    'wire-approval'
+  )
+  check(replay.approval.input)
+  expect(replay.approval.action_digest).toBe(old.action_digest)
+  expect(
+    f.core.db.prepare('SELECT receipt FROM operations WHERE operation_id=?').get('wire-approval')
+  ).toMatchObject({ receipt: oldReceipt })
+  const command = await f.request('command.v1.run', { ...f.base, command: 'echo pending' })
+  const prompt = f.core.prompt(command.prompt_id)
+  const answer = {
+    session_id: f.session.session_id,
+    prompt_id: prompt.prompt_id,
+    run_id: prompt.run_id,
+    revision: prompt.revision,
+    action_digest: prompt.action_digest,
+    choice: 'deny',
+  }
+  for (let i = 0; i < 2; i++) {
+    const reply = await f.request('prompt.answer', answer)
+    expect(reply.input.target_fingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect(reply.input.cwd_fingerprint).toMatch(/^[a-f0-9]{64}$/)
+  }
+  const listed = await f.request('prompt.list', { session_id: f.session.session_id })
+  expect(
+    listed.find((p: any) => p.prompt_id === prompt.prompt_id).input.target_fingerprint
+  ).toMatch(/^[a-f0-9]{64}$/)
+  const resolved = await f.request('prompt.answer', answer, 'wire-answer')
+  const oldAnswer = structuredClone(resolved)
+  oldAnswer.input.target_fingerprint = 'v2:' + oldAnswer.input.target_fingerprint
+  oldAnswer.input.cwd_fingerprint = 'historical directory stamp'
+  const answerReceipt = JSON.stringify(oldAnswer)
+  f.core.db
+    .prepare('UPDATE operations SET receipt=? WHERE operation_id=?')
+    .run(answerReceipt, 'wire-answer')
+  const answerReplay = await f.request('prompt.answer', answer, 'wire-answer')
+  expect(answerReplay.input.target_fingerprint).toMatch(/^[a-f0-9]{64}$/)
+  expect(answerReplay.input.cwd_fingerprint).toMatch(/^[a-f0-9]{64}$/)
+  expect(
+    f.core.db.prepare('SELECT receipt FROM operations WHERE operation_id=?').get('wire-answer')
+  ).toMatchObject({ receipt: answerReceipt })
+})
 it.each([
   { allowBypass: false, requested: 'ask', effective: 'ask' },
   { allowBypass: true, requested: 'ask', effective: 'ask' },

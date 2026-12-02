@@ -41,7 +41,7 @@ export const WorktreeEntrySchema = z
         fingerprint: z
           .string()
           .max(16 * 1024 * 1024)
-          .regex(/^v2:[a-f0-9]{64}$/),
+          .regex(/^(?:v2:)?[a-f0-9]{64}$/),
       })
       .strict()
       .optional(),

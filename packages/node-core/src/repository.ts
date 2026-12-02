@@ -38,7 +38,12 @@ import type { WatchHandle } from './watch-service.js'
 import { debuglog } from 'node:util'
 import { ChangeStreams, baselineOf } from './repository-changes.js'
 import { decodeGit, parseWorktrees as parseGitWorktrees, type GitCommand } from './git.js'
-import { stableStamp, stableFingerprint, matchesLegacyFingerprint } from './filesystem-identity.js'
+import {
+  stableStamp,
+  stableFingerprint,
+  matchesLegacyFingerprint,
+  wireFingerprint,
+} from './filesystem-identity.js'
 
 const watchDebug = debuglog('abele-repository-watch')
 
@@ -1411,7 +1416,12 @@ export class RepositoryService {
         kind,
         path_label: basename(record.path),
         ...(p.include_identity && availability === 'available'
-          ? { identity: { canonical_path: target.path, fingerprint: target.fingerprint } }
+          ? {
+              identity: {
+                canonical_path: target.path,
+                fingerprint: wireFingerprint(target.fingerprint),
+              },
+            }
           : {}),
         branch: record.branch,
         detached: record.detached,
