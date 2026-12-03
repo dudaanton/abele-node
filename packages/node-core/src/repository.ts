@@ -1300,9 +1300,22 @@ export class RepositoryService {
     const known = this.r.core.db.prepare(
       "SELECT body FROM workspaces WHERE project_id=? AND json_extract(body,'$.path')=? AND state!='removed' ORDER BY (state='ready') DESC, rowid ASC LIMIT 1"
     )
+    // Only records already present before this Git scan may be retired by its snapshot.
+    const workspaceCandidates = this.r.workspaces.reconciliationCandidates(project.project_id)
+    const targetCandidates = new Set(
+      (
+        this.r.core.db
+          .prepare('SELECT worktree_id FROM repository_targets WHERE project_id=? AND active=1')
+          .all(project.project_id) as { worktree_id: string }[]
+      ).map((row) => row.worktree_id)
+    )
     const records = parseWorktrees(await this.r.git.run(project.root_path, { kind: 'worktrees' }))
     if (records.length > 1024) throw new ChannelError('scan_limit')
-    this.r.workspaces.reconcile(project.project_id, new Set(records.map((r) => r.path)))
+    this.r.workspaces.reconcile(
+      project.project_id,
+      new Set(records.map((r) => r.path)),
+      workspaceCandidates
+    )
     const entries: WorktreeEntry[] = []
     let dirtyChecks = 0
     const seen = new Set<string>()
@@ -1454,7 +1467,7 @@ export class RepositoryService {
       .prepare('SELECT * FROM repository_targets WHERE project_id=? AND active=1')
       .all(project.project_id) as unknown as Target[]
     for (const t of old)
-      if (!seen.has(t.path))
+      if (targetCandidates.has(t.worktree_id) && !seen.has(t.path))
         this.r.core.db
           .prepare('UPDATE repository_targets SET active=0 WHERE worktree_id=?')
           .run(t.worktree_id)

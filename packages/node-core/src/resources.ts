@@ -183,10 +183,11 @@ export class WorkspaceService {
     // unavailable project. Never infer deletion from a failed command.
     if (project.git_common_dir) {
       await this.resources.projects.available(project)
+      const candidates = this.reconciliationCandidates(project.project_id)
       const records = parseWorktrees(
         await this.resources.git.run(project.root_path, { kind: 'worktrees' })
       )
-      this.reconcile(project.project_id, new Set(records.map((r) => r.path)))
+      this.reconcile(project.project_id, new Set(records.map((r) => r.path)), candidates)
     }
     return boundedPage(
       (
@@ -200,13 +201,26 @@ export class WorkspaceService {
       ).map((r) => WorkspaceSchema.parse(JSON.parse(r.body)))
     )
   }
-  reconcile(project_id: string, paths: Set<string>) {
+  reconciliationCandidates(project_id: string): Set<string> {
+    return new Set(
+      (
+        this.resources.core.db
+          .prepare("SELECT workspace_id FROM workspaces WHERE project_id=? AND state='ready'")
+          .all(project_id) as { workspace_id: string }[]
+      ).map((row) => row.workspace_id)
+    )
+  }
+  reconcile(project_id: string, paths: Set<string>, candidates: Set<string>) {
     this.resources.core.transaction(() => {
       for (const row of this.resources.core.db
         .prepare("SELECT body FROM workspaces WHERE project_id=? AND state='ready'")
         .all(project_id) as { body: string }[]) {
         const workspace = WorkspaceSchema.parse(JSON.parse(row.body))
-        if (workspace.kind === 'managed' && !paths.has(workspace.path)) {
+        if (
+          workspace.kind === 'managed' &&
+          candidates.has(workspace.workspace_id) &&
+          !paths.has(workspace.path)
+        ) {
           this.save({ ...workspace, state: 'removed' })
           this.resources.core.db
             .prepare('DELETE FROM workspace_leases WHERE workspace_id=?')
