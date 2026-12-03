@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { GitRunner, NodeCore } from '../packages/node-core/src/index.js'
+import { readyWatchService } from './helpers/ready-watch-service.js'
 
 // Shared macOS CI took up to 83s for the 75k case and over 10s for cleanup.
 // These are capacity/correctness tests, not benchmarks: allow >2x that worst case
@@ -20,7 +21,11 @@ function git(cwd: string, ...args: string[]) {
   if (r.status) throw new Error(r.stderr)
   return r.stdout.trim()
 }
-async function setup(count = 8, gitRunner: GitRunner | null = new GitRunner(capacityGitTimeout)) {
+async function setup(
+  count = 8,
+  gitRunner: GitRunner | null = new GitRunner(capacityGitTimeout),
+  nativeWatch = false
+) {
   const dir = mkdtempSync(resolve('.scratch/repository-perf-'))
   const repo = join(dir, 'repo')
   mkdirSync(join(repo, 'deep'), { recursive: true })
@@ -61,6 +66,9 @@ async function setup(count = 8, gitRunner: GitRunner | null = new GitRunner(capa
     git(repo, 'commit', '-m', 'fixture')
   }
   const core = new NodeCore(join(dir, 'state'), { git: gitRunner ?? undefined })
+  // Cache/capacity assertions exercise reliable hints; native delivery is tested below.
+  if (!nativeWatch)
+    Object.defineProperty(core.resources, 'watchers', { value: readyWatchService() })
   fixtures.push({ dir, core })
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let op = 0
@@ -383,7 +391,7 @@ it('reconciles fresh observations when a tracked edit precedes filesystem delive
 it(
   'rejects same-path edits immediately and unrelated nested edits after filesystem delivery',
   async () => {
-    const s = await setup()
+    const s = await setup(8, undefined, true)
     const p = { worktree_id: s.worktree_id, revision: await s.observe() }
     writeFileSync(join(s.repo, 'deep/f00000.txt'), 'edited\n')
     await expect(

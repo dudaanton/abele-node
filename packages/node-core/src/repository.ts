@@ -141,6 +141,7 @@ interface WorkingSnapshot {
   status: Status[]
   fingerprint: string
   signature: string
+  reliableAtCapture: boolean
   monitor: WorktreeMonitor
   byPath: Map<string, TreeEntry>
   children: Map<string, TreeEntry[]>
@@ -2451,6 +2452,7 @@ export class RepositoryService {
       files,
       status,
       signature,
+      reliableAtCapture: monitor.reliable,
       monitor,
       byPath,
       children,
@@ -2485,6 +2487,7 @@ export class RepositoryService {
       // The fingerprint leaves out the hint counter, so the rescan that proved nothing visible
       // changed also re-arms the reused snapshot: its signature and capture time are this scan's.
       cached.signature = snapshot.signature
+      cached.reliableAtCapture = snapshot.reliableAtCapture
       cached.started = snapshot.started
       this.restoreBaseline(monitor, cached)
       return cached
@@ -2636,11 +2639,14 @@ export class RepositoryService {
     if (o.snapshot.monitor.closed) throw new ChannelError('stale_revision')
     // Reliable hints still fence the observation. Exact ignored reads only skip
     // the full-scan fallback when watchers are broken; they fence path metadata below.
-    if (o.snapshot.monitor.reliable) {
+    // A snapshot captured before watcher readiness has no reliable hint history.
+    // Startup alone moves the signature; validate disk state before adopting the
+    // reliable fast path, just as while the watcher was still starting.
+    if (o.snapshot.monitor.reliable && o.snapshot.reliableAtCapture) {
       if (o.snapshot.monitor.signature(o.includeIgnored) !== o.snapshot.signature)
         throw new ChannelError('stale_revision')
     } else if (
-      !directIgnored &&
+      (!directIgnored || o.snapshot.monitor.reliable) &&
       (await this.workingState(target, o.includeIgnored, 2, o.snapshot.scope)).fingerprint !==
         o.fingerprint
     )

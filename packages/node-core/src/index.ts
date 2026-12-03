@@ -1258,7 +1258,12 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       operation,
       digest(canonical({ method, params }))
     )
-    if (previous && method === 'prompt.answer')
+    if (
+      previous &&
+      ['prompt.answer', 'command.context.v1.execute', 'integration.context.v1.execute'].includes(
+        method
+      )
+    )
       previous.result = wireManagerPrompt(previous.result as Prompt)
     if (
       previous &&

@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { readyWatchService } from './helpers/ready-watch-service.js'
 const dirs: string[] = [],
   cores: NodeCore[] = []
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -20,7 +21,7 @@ const git = (cwd: string, ...args: string[]) => {
   if (r.status) throw new Error(r.stderr)
   return r.stdout.trim()
 }
-async function setup() {
+async function setup(fakeWatch = false) {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/repository-stage5-'))
   dirs.push(dir)
@@ -35,6 +36,7 @@ async function setup() {
   git(repo, 'commit', '-m', 'fixture')
   git(repo, 'worktree', 'add', '-b', 'side', linked)
   const core = new NodeCore(join(dir, 'state'))
+  if (fakeWatch) Object.defineProperty(core.resources, 'watchers', { value: readyWatchService() })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let operation = 0
@@ -344,16 +346,17 @@ it('isolates object caches by repository and invalidates authority generations',
   expect(run.mock.calls.filter(([, c]) => c.kind === 'blob')).toHaveLength(3)
 })
 it('coalesces rapid hints and reconciles index, HEAD, refs and catalogue changes', async () => {
-  const s = await setup(),
+  const s = await setup(true),
     repository = s.core.resources.repository as any
   const watched = await s.request('repository.v1.watch', { worktree_id: s.external })
-  const subscription = repository.subscriptions.get(watched.subscription_id)
+  expect(repository.subscriptions.has(watched.subscription_id)).toBe(true)
+  const monitor = repository.monitors.get(s.external)
   const invalidations = (after: number) =>
     s.core.read('catalog', after).filter((e) => e.type === 'repository.invalidated')
   let before = s.core.head('catalog')
   // A hint is announced only when something visible changed; twenty of them, one announcement.
   writeFileSync(join(s.linked, 'file'), 'coalesced\n')
-  for (let i = 0; i < 20; i++) subscription.watchers[0].emit('change', 'change', 'file')
+  for (let i = 0; i < 20; i++) monitor.changed(s.linked, 'file')
   await wait(() => invalidations(before).length > 0)
   await new Promise((r) => setTimeout(r, 200))
   expect(invalidations(before)).toHaveLength(1)
@@ -413,7 +416,7 @@ it('cannot leak watcher handles when authority is revoked during subscription se
   expect(repository.subscriptions.size).toBe(0)
 })
 it('does not lose overflow arriving during an in-flight reconciliation', async () => {
-  const s = await setup(),
+  const s = await setup(true),
     repository = s.core.resources.repository as any
   const watched = await s.request('repository.v1.watch', { worktree_id: s.root })
   const subscription = repository.subscriptions.get(watched.subscription_id)

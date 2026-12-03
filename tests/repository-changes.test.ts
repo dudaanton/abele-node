@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import { closeRepositoryFixtures } from './helpers/close-repository-fixtures.js'
+import { readyWatchService } from './helpers/ready-watch-service.js'
 import { watch } from 'node:fs'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -32,7 +33,7 @@ const git = (cwd: string, ...args: string[]) => {
   if (r.status) throw new Error(r.stderr)
   return r.stdout.trim()
 }
-async function setup(directWatch = false) {
+async function setup(directWatch: boolean | 'ready' = false) {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/repository-changes-'))
   dirs.push(dir)
@@ -48,8 +49,10 @@ async function setup(directWatch = false) {
   git(repo, 'commit', '-m', 'fixture')
   git(repo, 'worktree', 'add', '-b', 'side', linked)
   const core = new NodeCore(join(dir, 'state'))
-  // Only fake native-handle assertions bypass the platform's real owner.
-  if (directWatch)
+  // Injected-handle and lease-capacity tests control backend readiness.
+  if (directWatch === 'ready')
+    Object.defineProperty(core.resources, 'watchers', { value: readyWatchService() })
+  else if (directWatch)
     Object.defineProperty(core.resources, 'watchers', {
       value: new WatchService({ platform: 'linux' }),
     })
@@ -249,7 +252,7 @@ it('releases a subscription watcher when its native handle fails', async () => {
 })
 
 it('replaces 50 legacy renewals without stealing an explicit lease', async () => {
-  const s = await setup(),
+  const s = await setup('ready'),
     repository = s.core.resources.repository as any
   let modern = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
   modern = await s.request('repository.v1.watch', {
@@ -489,7 +492,7 @@ it('rechecks a held renewal after expiry, unwatch or a competing replacement', a
 }, 60000)
 
 it('bounds old-client leases and replaces only the explicit lease at capacity without leaks', async () => {
-  const s = await setup(),
+  const s = await setup('ready'),
     repository = s.core.resources.repository as any
   let lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
   for (let i = 1; i < 16; i++) await s.request('repository.v1.watch', { worktree_id: s.root })

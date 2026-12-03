@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { readyWatchService } from './helpers/ready-watch-service.js'
 
 // A watched worktree announces a change only when what a reader can see of it changed: an
 // index rewritten by another tool's `git status`, an ignored file, or an editor's temporary
@@ -14,7 +15,7 @@ const git = (cwd: string, ...args: string[]) => {
   if (r.status) throw new Error(r.stderr)
   return r.stdout.trim()
 }
-async function setup() {
+async function setup(fakeWatch = false) {
   mkdirSync('.scratch', { recursive: true })
   const dir = mkdtempSync(resolve('.scratch/repository-quiet-watch-'))
   dirs.push(dir)
@@ -29,6 +30,7 @@ async function setup() {
   git(repo, 'add', '.')
   git(repo, 'commit', '-m', 'fixture')
   const core = new NodeCore(join(dir, 'state'))
+  if (fakeWatch) Object.defineProperty(core.resources, 'watchers', { value: readyWatchService() })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let operation = 0
@@ -84,7 +86,7 @@ it('announces nothing when only invisible files change, and still announces a re
 }, 30000)
 
 it('keeps visible trees readable while an ignored recording is continuously appended', async () => {
-  const s = await setup()
+  const s = await setup(true)
   const runs = join(s.repo, '.abele/runs'),
     run = join(runs, 'recording')
   mkdirSync(run, { recursive: true })
@@ -93,7 +95,7 @@ it('keeps visible trees readable while an ignored recording is continuously appe
   writeFileSync(timeline, '{}\n')
   await s.request('repository.v1.observe', { worktree_id: s.root })
   const monitor = (s.core.resources.repository as any).monitors.get(s.root)
-  monitor.reliable = true
+  expect(monitor.reliable).toBe(true)
   const original = s.core.resources.git.run.bind(s.core.resources.git)
   let writes = 0
   const spy = vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (...args) => {

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
@@ -154,6 +155,57 @@ it('publishes only released 64-hex fingerprints in manager approval responses an
     f.core.db.prepare('SELECT receipt FROM operations WHERE operation_id=?').get('wire-answer')
   ).toMatchObject({ receipt: answerReceipt })
 })
+it.each(['command', 'integration'] as const)(
+  'normalizes historical %s context execution receipts without rewriting them',
+  async (kind) => {
+    const f = await integrationFixture()
+    const context =
+      kind === 'integration'
+        ? f.context
+        : await f.request('command.context.v1.create', {
+            parent_chat_id: 'receipt-chat',
+            project_id: f.project.project_id,
+          })
+    const binding = { context_id: context.context_id, parent_chat_id: context.parent_chat_id }
+    const prefix = `${kind}.context.v1.`
+    const run = await f.request(prefix + 'prepare', {
+      ...(kind === 'integration' ? f.params : { argv: [process.execPath, '--version'] }),
+      ...binding,
+      permission_mode: 'ask',
+    })
+    const answer = {
+      ...binding,
+      run_id: run.run_id,
+      action_digest: run.approval.action_digest,
+      choice: 'deny',
+    }
+    const resolved = await f.request(prefix + 'execute', answer, 'historical-execute')
+    const old = structuredClone(resolved)
+    old.input.target_fingerprint = 'v2:' + old.input.target_fingerprint
+    if (kind === 'integration') old.input.source_fingerprint = 'v2:' + old.input.source_fingerprint
+    old.input.cwd_fingerprint = 'historical directory stamp'
+    const receipt = JSON.stringify(old)
+    f.core.db
+      .prepare('UPDATE operations SET receipt=? WHERE operation_id=?')
+      .run(receipt, 'historical-execute')
+    const replay = await f.request(prefix + 'execute', answer, 'historical-execute')
+    expect(replay).toEqual({
+      ...resolved,
+      input: {
+        ...resolved.input,
+        cwd_fingerprint: createHash('sha256').update(old.input.cwd_fingerprint).digest('hex'),
+      },
+    })
+    expect(
+      f.core.db
+        .prepare('SELECT receipt FROM operations WHERE operation_id=?')
+        .get('historical-execute')
+    ).toMatchObject({ receipt })
+    expect(await f.request(prefix + 'status', { ...binding, run_id: run.run_id })).toMatchObject({
+      state: 'denied',
+    })
+  }
+)
 it.each([
   { allowBypass: false, requested: 'ask', effective: 'ask' },
   { allowBypass: true, requested: 'ask', effective: 'ask' },
