@@ -583,6 +583,7 @@ export async function startLiveSession(
       sink.event({ type: 'claude.raw', data: { channel: 'stderr', base64: m.base64 } })
     else if (m?.kind === 'exit') {
       exit = { code: m.code ?? null, signal: m.signal ?? null }
+      reason ??= m.reason
       if (m.code !== 0) reason ??= m.reason ?? 'process_exited'
       try {
         decoder.end()

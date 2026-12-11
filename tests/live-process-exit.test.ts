@@ -17,7 +17,7 @@ async function fixture(idleMs?: number) {
   let starts = 0
   const stops: string[] = []
   const dir = mkdtempSync(resolve('.scratch/live-process-exit-'))
-  let finish!: (result: { reason: string; failure_reason?: string }) => void
+  let finish!: (result: { reason: string; failure_reason?: string; signal?: string | null }) => void
   const adapter: ProviderAdapter = {
     available: true,
     liveAvailable: true,
@@ -38,9 +38,11 @@ async function fixture(idleMs?: number) {
     startSession: async (_context, sink) => {
       events = sink
       starts++
-      const done = new Promise<{ reason: string; failure_reason?: string }>((resolve) => {
-        finish = resolve
-      })
+      const done = new Promise<{ reason: string; failure_reason?: string; signal?: string | null }>(
+        (resolve) => {
+          finish = resolve
+        }
+      )
       const session: LiveSession = {
         done,
         send: (input) => {
@@ -114,6 +116,57 @@ it('reports node-side termination on turn.completed while preserving the interru
   })
   expect(() => LiveEventPayloads['turn.completed'].parse(f.completed())).not.toThrow()
   expect(f.core.ownerStopRefusal(f.session.session_id)).toBeNull()
+})
+
+it('journals the signal that terminated a provider', async () => {
+  const f = await fixture()
+  f.finish({ reason: 'process_exited', signal: 'SIGTERM' })
+  await Promise.resolve()
+  const event = f.core
+    .read(f.session.session_id, 0)
+    .filter((e) => e.type === 'session.process')
+    .at(-1)!
+  expect(event.data).toMatchObject({ exit_code: null, signal: 'SIGTERM' })
+  expect(() => LiveEventPayloads['session.process'].parse(event.data)).not.toThrow()
+})
+
+it('queues an unwritten input when the idle provider exits during checkpoint capture', async () => {
+  const f = await fixture()
+  f.complete()
+  let release!: () => void
+  const capture = vi.spyOn(f.core.chatCheckpoints, 'capture').mockImplementation(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve
+      })
+  )
+  const sent = await f.request('session.send', {
+    session_id: f.session.session_id,
+    text: 'next',
+    observed_seq: f.core.head(f.session.session_id),
+  })
+  const draining = f.core.execution.drain()
+  try {
+    await vi.waitFor(() => expect(capture).toHaveBeenCalled())
+    f.finish({ reason: 'process_exited', signal: 'SIGTERM' })
+    await Promise.resolve()
+    expect(
+      f.core.db.prepare('SELECT state,run_id FROM inputs WHERE input_id=?').get(sent.input_id)
+    ).toMatchObject({ state: 'queued', run_id: null })
+  } finally {
+    release()
+    await draining
+    capture.mockRestore()
+  }
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5001)
+  await f.core.execution.drain()
+  expect(f.starts()).toBe(2)
+  expect(
+    f.core.db.prepare('SELECT state FROM inputs WHERE input_id=?').get(sent.input_id)
+  ).toMatchObject({ state: 'delivered' })
+  expect(
+    f.core.read(f.session.session_id, 0).filter((e) => e.type === 'input.delivery_unknown')
+  ).toEqual([])
 })
 
 it('identifies an owner stop explicitly on the terminal turn event', async () => {

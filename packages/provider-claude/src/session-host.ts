@@ -30,6 +30,7 @@ let childEvidence: ProcessIdentity | undefined
 let timer: ReturnType<typeof setInterval> | undefined
 let orphan: ReturnType<typeof setTimeout> | undefined
 let stopping = false
+let stopReason: string | undefined
 let attached: Socket | undefined
 // Output not acknowledged yet, by absolute byte offset since the CLI started.
 let base = 0
@@ -37,14 +38,15 @@ let produced = 0
 const chunks: Buffer[] = []
 let buffered = 0
 let paused = false
-let exited: { code: number | null; signal: string | null } | undefined
+let exited: { code: number | null; signal: string | null; reason?: string } | undefined
 // CLI requests that wait for an answer on stdin (permission questions), by request id.
 const outstanding = new Map<string, string>()
 let tail = ''
 
-async function stop(code = 1) {
+async function stop(code = 1, reason?: string) {
   if (stopping) return
   stopping = true
+  stopReason = reason
   if (timer) clearInterval(timer)
   if (orphan) clearTimeout(orphan)
   if (child?.pid && childEvidence) {
@@ -207,6 +209,7 @@ function start() {
       }
       inventory = self ? [self, childEvidence] : [childEvidence]
       announce({ kind: 'spawned', evidence: childEvidence })
+      let unavailableSince: number | undefined
       timer = setInterval(() => {
         try {
           const actual = identity(child!.pid!)
@@ -219,9 +222,18 @@ function start() {
           const map = new Map(inventory.map((p) => [p.pid, p]))
           for (const p of actual ? descendants(child!.pid!) : []) map.set(p.pid, p)
           inventory = [...map.values()]
+          unavailableSince = undefined
           send({ kind: 'inventory', evidence: inventory })
-        } catch {
-          void stop()
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : 'process_inventory_failed'
+          // A ps snapshot can race an exiting descendant or fail transiently.
+          // Keep the last proven inventory and retry; uncertainty is never proof
+          // of absence. Persistent failures still fence the process with cleanup.
+          if (['process_probe_unavailable', 'process_inventory_unavailable'].includes(reason)) {
+            unavailableSince ??= Date.now()
+            if (Date.now() - unavailableSince < 3000) return
+          }
+          void stop(1, reason)
         }
       }, 500)
     })
@@ -248,8 +260,8 @@ function start() {
       if (stderrBytes <= 65536) send({ kind: 'stderr', base64: data.toString('base64') })
     })
     child.once('close', (code, signal) => {
-      exited = { code, signal }
-      send({ kind: 'exit', code, signal, offset: produced })
+      exited = { code, signal, ...(stopReason ? { reason: stopReason } : {}) }
+      send({ kind: 'exit', ...exited, offset: produced })
       if (base >= produced && attached) void stop(0)
       else if (!attached) detachedWait()
     })

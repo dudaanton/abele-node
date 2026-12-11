@@ -158,6 +158,7 @@ export const LiveEventPayloads = {
       native_session_id: z.string().max(256).nullable().optional(),
       reason: z.string().max(256).nullable().optional(),
       exit_code: z.number().multipleOf(1).nullable().optional(),
+      signal: z.string().max(64).nullable().optional(),
       lost_tasks: z.array(BackgroundTaskSchema).max(256).optional(),
     })
     .strict(),

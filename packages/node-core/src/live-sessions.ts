@@ -66,6 +66,8 @@ export interface LiveOptions {
   retryMs?: number
 }
 interface Slot {
+  /** Dispatch reserved in the journal, but still waiting for its checkpoint. */
+  unwritten?: Set<string>
   cleanupPending?: boolean
   cleaning?: Promise<void>
   session_id: string
@@ -713,6 +715,8 @@ export class LiveSessions {
       return true
     })
     if (!ready) return
+    const unwritten = (slot.unwritten ??= new Set())
+    unwritten.add(input_id)
     try {
       if (slot.state === 'idle' && !slot.turn)
         await this.core.chatCheckpoints.capture(slot.session_id, input_id)
@@ -722,6 +726,7 @@ export class LiveSessions {
         .get(input_id)
       if (current?.state !== 'dispatching') return
       this.core.checkExecution(String(input.principal_id), slot.session_id, body.expected_target)
+      unwritten.delete(input_id)
       slot.live!.send({ input_id, content: this.content(input) })
     } catch {
       // Never written: the next process takes it.
@@ -737,6 +742,8 @@ export class LiveSessions {
           this.core.ownerStopRefusal(slot.session_id) ? 'cancelled' : 'queued'
         )
       })
+    } finally {
+      unwritten.delete(input_id)
     }
   }
   private async start(first: Input) {
@@ -950,13 +957,25 @@ export class LiveSessions {
       // In-flight inputs: the process is gone, whether they took effect is unknown.
       for (const input of this.core.db
         .prepare("SELECT * FROM inputs WHERE run_id=? AND state IN ('dispatching','delivered')")
-        .all(run_id) as Input[])
+        .all(run_id) as Input[]) {
+        if (input.state === 'dispatching' && slot.unwritten?.has(String(input.input_id))) {
+          this.core.db
+            .prepare('UPDATE inputs SET run_id=NULL WHERE input_id=?')
+            .run(String(input.input_id))
+          input.run_id = null
+          this.core.transition(
+            input,
+            slot.stopReason === 'stopped_by_owner' ? 'cancelled' : 'queued'
+          )
+          continue
+        }
         this.core.transition(
           input,
           slot.stopReason === 'stopped_by_owner' && input.state === 'delivered'
             ? 'interrupted'
             : 'delivery_unknown'
         )
+      }
       if (slot.turn)
         this.core.append(session_id, 'turn.completed', actor, {
           run_id,
@@ -975,6 +994,7 @@ export class LiveSessions {
         state: 'exited',
         reason,
         exit_code: result.exit_code ?? null,
+        ...(result.signal ? { signal: result.signal } : {}),
         ...(slot.tasks.length ? { lost_tasks: slot.tasks } : {}),
       })
       if (!unconfirmed) {
