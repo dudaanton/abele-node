@@ -19,13 +19,34 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { ClaudeStreamDecoder, ClaudeEventMapper, type ClaudeEvent } from './stream.js'
 import {
   ProcessSupervisor,
+  observe,
   systemProcessProbe,
   type ProcessIdentity,
   type ProcessProbe,
 } from './supervisor.js'
 export { ClaudeStreamDecoder, ClaudeEventMapper, ProcessSupervisor }
 export type { ProcessIdentity, ProcessProbe, ClaudeEvent }
-export { systemProcessProbe, descendants } from './supervisor.js'
+export { systemProcessProbe, descendants, observe, compareIn } from './supervisor.js'
+export { ProcessSnapshot, ProcessSnapshots, processSnapshots } from './snapshot.js'
+export {
+  RunScopes,
+  carriesMarker,
+  cleanupMarkedRun,
+  markedProcesses,
+  newRunMarker,
+} from './run-marker.js'
+export {
+  sameProcess,
+  unchanged,
+  groupGone,
+  stillOwned,
+  startFingerprint,
+  inheritedFingerprint,
+  recordProcess,
+  recordedProcess,
+  type RecordedProcess,
+  PS_ENVIRONMENT,
+} from './evidence.js'
 export { createRunIpc, cleanupRunIpc, isRunIpc, verifyRunIpc, HOST_PROTOCOL } from './ipc.js'
 /** Holds one long-lived stdio process so it outlives the daemon; other providers use it too. */
 export const SESSION_HOST = fileURLToPath(new URL('./session-host.js', import.meta.url))
@@ -862,7 +883,11 @@ export class ClaudeProviderAdapter {
         serverClosed ??= new Promise<void>((resolve) => server.close(() => resolve()))
         await serverClosed
         try {
-          if (worker.pid && !processEvidence.has(worker.pid) && this.probe.identity(worker.pid))
+          if (
+            worker.pid &&
+            !processEvidence.has(worker.pid) &&
+            (await observe(this.probe)).identity(worker.pid)
+          )
             throw new Error('worker_identity_unconfirmed')
           await ProcessSupervisor.cleanup([...processEvidence.values()], 500, this.probe)
           cleanupConfirmed = true

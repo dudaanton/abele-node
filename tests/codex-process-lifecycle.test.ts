@@ -96,10 +96,12 @@ it('keeps a detached child in the persisted inventory after its root exits', () 
   expect(persist).toHaveBeenLastCalledWith([detached])
 })
 
-it('still fences a changed root and strict pre-signal identity checks', () => {
+it('still fences a changed root while sampling, and a cleanup leaves the replacement alone', async () => {
+  vi.useFakeTimers()
+  const persist = vi.fn()
   const inventory = new CodexProcessInventory(
     'a'.repeat(64),
-    () => {},
+    persist,
     {
       identity: (pid) => ({ pid, group: root.group, fingerprint: 'replacement' }),
       groupMembers: () => [],
@@ -108,7 +110,12 @@ it('still fences a changed root and strict pre-signal identity checks', () => {
   )
   inventory.add([root, child])
   expect(() => inventory.sample(root)).toThrow('process_identity_changed')
-  expect(() => inventory.refresh()).toThrow('process_identity_changed')
+  const kill = vi.spyOn(process, 'kill').mockImplementation(() => true)
+  const cleanup = inventory.cleanup()
+  await vi.runAllTimersAsync()
+  await cleanup
+  expect(kill).not.toHaveBeenCalled()
+  expect(persist).toHaveBeenLastCalledWith([])
 })
 
 it('keeps the persisted inventory intact when a later probe fails during refresh', () => {

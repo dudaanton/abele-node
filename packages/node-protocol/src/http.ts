@@ -25,6 +25,11 @@ const sendId = z
   .string()
   .max(16 * 1024 * 1024)
   .regex(/^s[0-9a-z]{6,40}$/)
+/** What was read, as `with_revision` answers it. Opaque to the client. */
+const revision = z
+  .string()
+  .max(64)
+  .regex(/^[0-9a-f]{64}$/)
 
 export const HTTP_VERSION = 1 as const
 export const HTTP_V1_CAPABILITY = {
@@ -32,6 +37,7 @@ export const HTTP_V1_CAPABILITY = {
   destination_owner: true,
   transport_status: true,
   send_cancel: true,
+  save_revision: true,
   status: 'supported' as const,
   evidence:
     'requests-as-files; environments; send-and-poll; history-on-node; keys-per-send-never-written; optional-into-recording; owner-only',
@@ -115,6 +121,8 @@ export const HttpEnvironmentSchema = z
       .array(z.string().max(16 * 1024 * 1024))
       .max(65536)
       .optional(),
+    /** Answered only when asked for with `with_revision`. */
+    revision: revision.optional(),
   })
   .strict()
 export type HttpEnvironmentDoc = z.infer<typeof HttpEnvironmentSchema>
@@ -205,7 +213,9 @@ const project = { project_id: id }
 export const HttpMethodSchemas = {
   'http.v1.destination': z.object({ ...project, url: z.string().url().max(8192) }).strict(),
   'http.v1.list': z.object(project).strict(),
-  'http.v1.request.get': z.object({ ...project, id: requestId }).strict(),
+  'http.v1.request.get': z
+    .object({ ...project, id: requestId, with_revision: z.boolean().optional() })
+    .strict(),
   /** Writes the request at `id`; `from` moves it there from another path (a rename). */
   'http.v1.request.save': z
     .object({
@@ -215,13 +225,24 @@ export const HttpMethodSchemas = {
       from: requestId.optional(),
       /** Refuses to write over a request already there. */
       create: z.boolean().optional(),
+      /** Refuses with `http_conflict` when the file (`from`, for a move) is no longer the one read. */
+      revision: revision.optional(),
+      with_revision: z.boolean().optional(),
     })
     .strict(),
   'http.v1.request.delete': z.object({ ...project, id: requestId }).strict(),
   'http.v1.collection.create': z.object({ ...project, name: collection.min(1) }).strict(),
-  'http.v1.env.get': z.object({ ...project, name: envName }).strict(),
+  'http.v1.env.get': z
+    .object({ ...project, name: envName, with_revision: z.boolean().optional() })
+    .strict(),
   'http.v1.env.save': z
-    .object({ ...project, environment: HttpEnvironmentSchema.omit({ local: true }) })
+    .object({
+      ...project,
+      environment: HttpEnvironmentSchema.omit({ local: true, revision: true }),
+      /** Refuses with `http_conflict` when either of its files is no longer the one read. */
+      revision: revision.optional(),
+      with_revision: z.boolean().optional(),
+    })
     .strict(),
   'http.v1.env.delete': z.object({ ...project, name: envName }).strict(),
   /** Sends one request as the plugin made it: variables put in, keys given by value for this send

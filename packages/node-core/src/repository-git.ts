@@ -1,5 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { accessSync, constants, existsSync, lstatSync, realpathSync, unlinkSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  unlinkSync,
+  type Stats,
+} from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
@@ -11,8 +19,10 @@ import {
 import type { ResourceServices } from './resources.js'
 import type { RepositoryTarget } from './repository.js'
 import { canonical } from './index.js'
+import { pathMetadata } from './worktree-monitor.js'
 import { OwnerGit, stripCredentials } from './git-owner.js'
 import { createBranch, fetchRemote } from './repository-git-refs.js'
+import { Shutdown } from './shutdown.js'
 
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
 type Params = Record<string, unknown>
@@ -28,6 +38,11 @@ export const fail = (code: GitFailureCode, output = ''): Failure => ({
   code,
   message: GIT_WRITE_ERROR_MESSAGES[code] ?? code,
   output: output.slice(-4096),
+})
+/** A failure this node explains in its own words. */
+const refusal = (code: GitFailureCode, message: string): Failure => ({
+  ...fail(code, message),
+  message: message.slice(0, 512),
 })
 export const AUTH =
   /Authentication failed|Permission denied|could not read (Username|Password)|terminal prompts disabled|Invalid username or password|The requested URL returned error: 40[13]|Repository not found|access denied/i
@@ -106,6 +121,23 @@ export class RepositoryGitService {
           .run(row.principal_id, row.operation_id)
       })
   }
+  private writes = new Set<Promise<unknown>>()
+  private stopping = false
+  /**
+   * Start no more writes. Those that run have until 0.8 of the shutdown to end by themselves, and
+   * then git ends with everything it started: it is a group of its own, which would outlive the
+   * node and write behind the back of the next one. Resolves when every write has its outcome.
+   */
+  async stop(shutdown = new Shutdown()) {
+    if (!this.stopping) {
+      this.stopping = true
+      setTimeout(
+        () => this.owner.interrupt(Math.min(this.owner.graceMs, shutdown.left(0.92))),
+        shutdown.left(0.8)
+      ).unref()
+    }
+    await Promise.allSettled([...this.writes])
+  }
   handles(method: string) {
     return method.startsWith('repository.v1.git.')
   }
@@ -121,7 +153,7 @@ export class RepositoryGitService {
     if (previous) return previous.result
     const target = await this.r.repository.writableTarget(actor, String(p.worktree_id))
     // One write at a time per worktree; a retry waits for the effect it repeats.
-    return this.r.git.serialize('git-write:' + target.path, async () => {
+    const write = this.r.git.serialize('git-write:' + target.path, async () => {
       const previous = core.operationReceipt(actor, method, p, operation)
       if (previous) return previous.result
       const pending = core.db
@@ -134,8 +166,10 @@ export class RepositoryGitService {
           throw new ChannelError('idempotency_mismatch')
         return this.finish(actor, method, p, operation, target, { state: 'outcome_unknown' })
       }
+      if (this.stopping) throw new ChannelError('resource_busy')
       let started = false
       const effect = async () => {
+        if (this.stopping) throw new ChannelError('resource_busy')
         this.r.repository.checkWritable(actor, target.worktree_id)
         const reserved = core.reserveOperation(actor, method, p, operation, () => {
           core.db
@@ -156,6 +190,12 @@ export class RepositoryGitService {
       }
       return this.finish(actor, method, p, operation, target, result)
     })
+    this.writes.add(write)
+    try {
+      return await write
+    } finally {
+      this.writes.delete(write)
+    }
   }
   private finish(
     actor: AuthorityContext,
@@ -189,11 +229,11 @@ export class RepositoryGitService {
       case 'repository.v1.git.stage':
         return this.stage(p, target, effect)
       case 'repository.v1.git.unstage':
-        return this.unstage(p, target, effect)
+        return this.unstage(actor, p, target, effect)
       case 'repository.v1.git.discard':
         return this.discard(actor, p, target, effect)
       case 'repository.v1.git.commit':
-        return this.commit(p, target, effect)
+        return this.commit(actor, p, target, effect)
       case 'repository.v1.git.update':
         return this.update(actor, p, target, effect)
       case 'repository.v1.git.continue':
@@ -334,9 +374,25 @@ export class RepositoryGitService {
     )
     return r.code === 0 ? { state: 'applied', head } : fail('git_failed', r.output)
   }
-  private async unstage(p: Params, target: RepositoryTarget, effect: () => Promise<void>) {
+  /** The staged changes this write takes, if the client says which observation showed them. */
+  private async expectStaged(actor: AuthorityContext, p: Params, target: RepositoryTarget) {
+    if (p.expected_observation_id !== undefined)
+      await this.r.repository.checkObservedStaged(
+        actor,
+        target,
+        String(p.expected_observation_id),
+        p.paths as string[] | undefined
+      )
+  }
+  private async unstage(
+    actor: AuthorityContext,
+    p: Params,
+    target: RepositoryTarget,
+    effect: () => Promise<void>
+  ) {
     const head = await this.expectHead(target, p.expected_head)
     const paths = p.all ? ['.'] : (p.paths as string[])
+    await this.expectStaged(actor, p, target)
     await effect()
     const r = await this.git(
       target,
@@ -347,20 +403,46 @@ export class RepositoryGitService {
     )
     return r.code === 0 ? { state: 'applied', head } : fail('git_failed', r.output)
   }
-  /** Delete an untracked regular file or link without following links on the way to it. */
-  private removeUntracked(target: RepositoryTarget, path: string) {
-    let full = target.path
-    for (const part of path.split('/').slice(0, -1)) {
-      full = join(full, part)
-      const s = lstatSync(full)
-      if (s.isSymbolicLink() || !s.isDirectory()) throw new ChannelError('unsafe_path')
+  /**
+   * The untracked or newly added regular file or link to delete, without following links on the
+   * way to it; null when it is already gone. Anything else is refused.
+   */
+  private removable(target: RepositoryTarget, path: string) {
+    const file = join(target.path, path)
+    try {
+      let full = target.path
+      for (const part of path.split('/').slice(0, -1)) {
+        full = join(full, part)
+        const s = lstatSync(full)
+        if (s.isSymbolicLink() || !s.isDirectory()) throw new ChannelError('unsafe_path')
+      }
+      if (realpathSync(dirname(file)) !== dirname(file)) throw new ChannelError('unsafe_path')
+      const s = lstatSync(file)
+      if (!s.isFile() && !s.isSymbolicLink()) throw new ChannelError('unsafe_path')
+      return file
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw e
     }
-    if (realpathSync(dirname(join(target.path, path))) !== dirname(join(target.path, path)))
-      throw new ChannelError('unsafe_path')
-    const file = join(target.path, path),
-      s = lstatSync(file)
-    if (!s.isFile() && !s.isSymbolicLink()) throw new ChannelError('unsafe_path')
-    unlinkSync(file)
+  }
+  /**
+   * What stands where git would put a file back: the path itself, or a parent that is no longer
+   * a folder. Git replaces either without a word, a folder with everything in it.
+   */
+  private occupant(target: RepositoryTarget, path: string) {
+    const parts = path.split('/')
+    for (let i = 1; i <= parts.length; i++) {
+      const at = parts.slice(0, i).join('/')
+      let s: Stats
+      try {
+        s = lstatSync(join(target.path, at))
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null
+        throw e
+      }
+      if (i === parts.length || !s.isDirectory()) return { path: at, stats: s }
+    }
+    return null
   }
   private async discard(
     actor: AuthorityContext,
@@ -369,7 +451,7 @@ export class RepositoryGitService {
     effect: () => Promise<void>
   ) {
     if (p.confirmed !== true) throw new ChannelError('confirmation_required')
-    const rows = await this.r.repository.observedChanges(
+    const { head, rows, entries } = await this.r.repository.observedChanges(
       actor,
       target,
       String(p.expected_observation_id),
@@ -385,7 +467,12 @@ export class RepositoryGitService {
       )
     )
       return fail('conflicted')
-    const head = await this.r.repository.headOf(target)
+    const refuse = (output: string) => refusal('git_failed', output)
+    const twice = rows.find((row, i) => rows.findIndex((r) => r.path === row.path) !== i)
+    if (twice)
+      return refuse(
+        `${twice.path} was removed from the index but is still on disk. Unstage the removal first.`
+      )
     const untracked = rows.filter((r) => r.index === '?').map((r) => r.path)
     const tracked = rows.filter((r) => r.index !== '?' && r.index !== '!')
     // Paths the index added: with staged changes discarded they leave the index and the disk.
@@ -395,28 +482,98 @@ export class RepositoryGitService {
     const restore = p.include_staged
       ? tracked.filter((r) => !added.includes(r.path)).map((r) => r.path)
       : tracked.filter((r) => r.worktree !== ' ').map((r) => r.path)
+    // Every path is checked before the first one changes.
+    for (const path of [...added, ...untracked]) this.removable(target, path)
+    if (tracked.some((r) => r.worktree === 'R'))
+      return refuse('This rename is only partly staged. Stage it or undo it in a terminal.')
+    for (const row of tracked) {
+      if (!restore.includes(row.path)) continue
+      const found = this.occupant(target, row.path)
+      // The row describes the file itself, or a submodule folder, which git leaves alone.
+      const shown =
+        found?.path === row.path &&
+        (found.stats.isDirectory()
+          ? row.index === 'M' && row.worktree === ' '
+          : row.index !== 'D' && row.worktree !== 'D')
+      if (found && !shown)
+        return refuse(`Restoring ${row.path} would replace ${found.path}, which is not part of it.`)
+    }
+    // A staged rename is a new path and a missing one: undoing it also brings the old one back.
+    const originals = tracked.flatMap((r) =>
+      p.include_staged && r.index === 'R' && r.original_path
+        ? [{ path: r.original_path, renamed: r.path }]
+        : []
+    )
+    for (const { path, renamed } of originals) {
+      const found = this.occupant(target, path)
+      if (!found || (found.path === path && untracked.includes(path))) continue
+      // A case-only rename on a filesystem that ignores case: both names are the same file.
+      const own = this.removable(target, renamed)
+      const stats = own && lstatSync(own)
+      if (stats && stats.dev === found.stats.dev && stats.ino === found.stats.ino) continue
+      return refuse(`${renamed} was renamed from ${path}, but ${found.path} is in the way there.`)
+    }
+    // Restoring many files takes time: what is deleted after it must still be what was shown.
+    const deleted = [...added, ...untracked]
+    const stamps = deleted.map((path) => pathMetadata(join(target.path, path)))
+    const edited = () =>
+      deleted.find((path, i) => pathMetadata(join(target.path, path)) !== stamps[i])
+    const meanwhile = (path: string) =>
+      refuse(`${path} changed while the others were being discarded, so it was kept.`)
     await effect()
     if (restore.length) {
       const r = await this.git(
         target,
         p.include_staged
-          ? ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...restore]
+          ? ['restore', `--source=${head}`, '--staged', '--worktree', '--', ...restore]
           : ['restore', '--worktree', '--', ...restore],
         { timeoutMs: 60000 }
       )
       if (r.code !== 0) return fail('git_failed', r.output)
     }
+    // Another client may have staged one of them, which leaves the file itself as it was.
+    const staged = await this.r.repository.indexEntries(target, deleted)
+    const restaged = deleted.find((path) => staged.get(path)!.join() !== entries.get(path)!.join())
+    if (restaged) return meanwhile(restaged)
     if (added.length) {
-      const r = await this.git(target, ['rm', '--cached', '--quiet', '--', ...added])
+      const changed = edited()
+      if (changed) return meanwhile(changed)
+      // Without -f git refuses a file edited after it was staged; both versions were confirmed.
+      const r = await this.git(target, ['rm', '--cached', '-f', '--quiet', '--', ...added])
       if (r.code !== 0) return fail('git_failed', r.output)
-      for (const path of added)
-        try {
-          this.removeUntracked(target, path)
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
-        }
+      const left = await this.r.repository.indexEntries(target, deleted)
+      const again = deleted.find((path) => left.get(path)!.length)
+      if (again) return meanwhile(again)
     }
-    for (const path of untracked) this.removeUntracked(target, path)
+    const changed = edited()
+    if (changed) return meanwhile(changed)
+    for (const path of deleted) {
+      const file = this.removable(target, path)
+      if (file) unlinkSync(file)
+    }
+    if (originals.length) {
+      // Everything accepted at an old path is gone by now. What stands there appeared since.
+      for (const { path, renamed } of originals) {
+        const found = this.occupant(target, path)
+        if (found)
+          return refuse(
+            `${renamed} is gone, but ${path} was not brought back: ${found.path} appeared there meanwhile.`
+          )
+      }
+      const r = await this.git(
+        target,
+        [
+          'restore',
+          `--source=${head}`,
+          '--staged',
+          '--worktree',
+          '--',
+          ...originals.map((o) => o.path),
+        ],
+        { timeoutMs: 60000 }
+      )
+      if (r.code !== 0) return fail('git_failed', r.output)
+    }
     return {
       state: 'applied',
       head,
@@ -427,7 +584,62 @@ export class RepositoryGitService {
         .map((r) => r.path),
     }
   }
-  private async commit(p: Params, target: RepositoryTarget, effect: () => Promise<void>) {
+  /**
+   * An ignored file an update would replace. Git refuses to write over an untracked file but
+   * takes an ignored one for disposable, and rebase has no option against it. Looked at: what
+   * `base` adds to `head`, and what the commits replayed on it add on the way.
+   */
+  private async ignoredInTheWay(target: RepositoryTarget, head: string | null, base: string) {
+    const names = async (args: string[]) => {
+      const r = await this.git(target, args, {
+        probe: true,
+        timeoutMs: 60000,
+        outputBytes: 64 * 1024 * 1024,
+      })
+      if (r.code !== 0) throw new ChannelError('git_failed')
+      return r.stdout.toString('utf8').split('\0').filter(Boolean)
+    }
+    const adds = ['--name-only', '--no-renames', '--diff-filter=A', '-z']
+    const written = head
+      ? [
+          ...(await names(['diff-tree', '-r', ...adds, head, base, '--'])),
+          ...(await names(['log', '--format=', ...adds, `${base}..${head}`, '--'])),
+        ]
+      : await names(['ls-tree', '-r', '--name-only', '-z', base])
+    const present = new Set<string>()
+    for (const path of written) {
+      const found = this.occupant(target, path)
+      if (found) present.add(found.path)
+    }
+    const paths = [...present]
+    const ignored = ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--']
+    for (let i = 0; i < paths.length; i += 500) {
+      const [found] = await names([...ignored, ...paths.slice(i, i + 500)])
+      if (found) return found
+    }
+    return null
+  }
+  /**
+   * Whether a rebase of `head` onto `base` has nothing to do, as git decides it: the branch
+   * already stands on `base` with no merge on the way, and is not replayed from another commit.
+   */
+  private async upToDate(
+    target: RepositoryTarget,
+    head: string,
+    base: string,
+    forkPoint: string | null
+  ) {
+    if (forkPoint && forkPoint !== base) return false
+    if ((await this.text(target, ['merge-base', head, base])) !== base) return false
+    const merges = ['rev-list', '--min-parents=2', '--max-count=1', `${base}..${head}`, '--']
+    return (await this.text(target, merges)) === ''
+  }
+  private async commit(
+    actor: AuthorityContext,
+    p: Params,
+    target: RepositoryTarget,
+    effect: () => Promise<void>
+  ) {
     const parent = await this.expectHead(target, p.expected_head)
     if (await this.operation(target)) return fail('operation_in_progress')
     if ((await this.conflicted(target)).length) return fail('conflicted')
@@ -440,6 +652,7 @@ export class RepositoryGitService {
     if (staged.code !== 1) return fail('git_failed', staged.output)
     const author = await this.author(target)
     if (!author) return fail('identity_missing')
+    await this.expectStaged(actor, p, target)
     await effect()
     const r = await this.git(target, ['commit', '--file=-'], {
       stdin: String(p.message),
@@ -459,7 +672,8 @@ export class RepositoryGitService {
   ) {
     const previous = await this.expectHead(target, p.expected_head)
     if (await this.operation(target)) return fail('operation_in_progress')
-    if (!(await this.branch(target))) return fail('detached_head')
+    const branch = await this.branch(target)
+    if (!branch) return fail('detached_head')
     const dirty = await this.git(
       target,
       ['status', '--porcelain', '-z', '--untracked-files=no', '--ignore-submodules=all'],
@@ -538,7 +752,35 @@ export class RepositoryGitService {
           full + '^{commit}',
         ])
       if (!baseCommit || !COMMIT.test(baseCommit)) return fail('base_not_found')
+      const upToDate =
+        previous !== null && (await this.upToDate(target, previous, baseCommit, forkPoint))
+      const ignored = upToDate ? null : await this.ignoredInTheWay(target, previous, baseCommit)
+      if (ignored)
+        return refusal(
+          'update_failed',
+          `Updating would replace ${ignored}, an ignored file git keeps no copy of. Move it away first.`
+        )
+      // A fetch may take a minute, and a rebase rewrites whatever is checked out by then.
+      if (
+        (await this.branch(target)) !== branch ||
+        (await this.r.repository.headOf(target)) !== previous
+      )
+        return refusal(
+          'update_failed',
+          'The branch or its commit changed during the fetch, so nothing was rebased. Refresh and try again.'
+        )
       const strategy = previous ? 'rebase' : 'fast-forward'
+      // Not left to git: a setting that makes it replay anyway would replace what was not checked.
+      if (upToDate)
+        return {
+          state: 'updated',
+          strategy,
+          previous_head: previous,
+          head: previous,
+          base_ref: full,
+          base_commit: baseCommit,
+          changed: false,
+        }
       const r = await this.git(
         target,
         previous

@@ -112,7 +112,7 @@ export interface SendResult {
 }
 
 const TEXTUAL =
-  /^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded|[a-z.+-]*\+(json|xml))|$)/i
+  /^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded|(x-)?(ndjson|yaml)|[\w.+-]*\+(json|xml|yaml))|$)/i
 
 function where(error: unknown): { code?: string; message: string } {
   let e: any = error

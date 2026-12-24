@@ -34,7 +34,10 @@ interface Turn {
   abort: AbortController
   announced: boolean
   compacted: boolean
+  /** It was asked to end, or will be as soon as it has an id. It takes no more input. */
   interrupt: boolean
+  /** Codex was sent the request to end it. */
+  asked: boolean
 }
 const plain = (content: LiveInput['content']) =>
   typeof content === 'string'
@@ -71,6 +74,16 @@ export async function startCodexLiveSession(
   let skills: Skill[] = []
   let stopReason: string | undefined
   const queue: LiveInput[] = []
+  /** The input on its way into the running turn; only Codex can tell whether it was taken. */
+  let steering: { input: LiveInput; stopped: boolean } | undefined
+  const unsent = (inputs: LiveInput[]) => {
+    if (inputs.length) emit(LIVE.unsent, { input_ids: inputs.map((i) => i.input_id) })
+  }
+  /** The owner stopped: what still waits here is never sent. */
+  const dropWaiting = () => {
+    if (steering) steering.stopped = true
+    unsent(queue.splice(0))
+  }
   const scope = createProcessScope(paths.state, context.run_id)
   sink.ipc?.(scope.directory)
   // The current turn's evidence, for answering its approval requests.
@@ -93,7 +106,7 @@ export async function startCodexLiveSession(
     isolated: paths.isolated,
     configArgs: launchOverrides(paths),
     streamLimit: Number.POSITIVE_INFINITY,
-    processes: (p) => sink.processes(p),
+    processes: (p) => sink.processes(p, true),
     probe: options.probe,
     notification: (msg) => notification(msg),
     serverRequest: (msg, signal) => {
@@ -112,7 +125,8 @@ export async function startCodexLiveSession(
     mapper: current,
     ask: (action, signal) =>
       sink.permission({ ...action, ttl_ms: action.ttl_ms ?? context.permission_ttl_ms }, signal),
-    cancel: () => interrupt(),
+    // The question ends its turn; nobody stopped what waits behind it.
+    cancel: () => interruptTurn(),
   })
   const done = peer.lost.then(async (reason) => {
     try {
@@ -158,7 +172,9 @@ export async function startCodexLiveSession(
       emit(LIVE.turnStarted, { trigger: turn.trigger })
       for (const input_id of turn.inputs) emit(LIVE.delivered, { input_id })
     }
-    if (turn.interrupt) void interrupt()
+    if (turn.interrupt) {
+      if (!turn.asked) void interruptTurn()
+    }
     // Inputs that arrived before the turn had an id are steered into it now.
     else if (queue.length) pump()
   }
@@ -213,6 +229,7 @@ export async function startCodexLiveSession(
       announced: false,
       compacted: false,
       interrupt: false,
+      asked: false,
     }
     return turn
   }
@@ -230,10 +247,12 @@ export async function startCodexLiveSession(
     if (!thread || stopReason || peer.signal.aborted || !queue.length) return
     if (turn) {
       // Steering needs the turn's id; until it is known the input waits.
-      if (!turn.id || turn.trigger === 'compact') return
+      if (!turn.id || turn.interrupt || turn.trigger === 'compact') return
       const next = queue[0]!
       if (COMPACT.test(plain(next.content))) return
       const active = turn
+      queue.shift()
+      const sent = (steering = { input: next, stopped: false })
       try {
         await peer.request(
           'turn/steer',
@@ -243,14 +262,19 @@ export async function startCodexLiveSession(
             input: input(next.content),
           },
           () => {
-            queue.shift()
             active.inputs.push(next.input_id)
             emit(LIVE.delivered, { input_id: next.input_id })
           }
         )
-      } catch {
-        // The turn ended first: the input starts the next one.
+      } catch (error) {
+        // The turn ended first: the input starts the next one, unless the owner stopped it.
+        // Without an answer from Codex nobody knows, and the node keeps it as unknown.
+        if (!sent.stopped) queue.unshift(next)
+        else if (error instanceof Error && error.message.startsWith('codex_rpc_error:'))
+          unsent([next])
         return
+      } finally {
+        steering = undefined
       }
       return pump()
     }
@@ -297,22 +321,31 @@ export async function startCodexLiveSession(
     }
     emit(LIVE.commands, { commands: commandList(skills) })
   }
+  async function interruptTurn() {
+    if (peer.signal.aborted || !turn) return
+    const active = turn
+    active.interrupt = true
+    active.abort.abort()
+    if (!active.id) return
+    active.asked = true
+    await request('turn/interrupt', { threadId: thread, turnId: active.id }).catch(() => {})
+  }
   async function interrupt() {
-    if (!turn || peer.signal.aborted) return
-    turn.abort.abort()
-    if (!turn.id) {
-      turn.interrupt = true
-      return
-    }
-    await request('turn/interrupt', { threadId: thread, turnId: turn.id }).catch(() => {})
+    if (peer.signal.aborted) return
+    dropWaiting()
+    await interruptTurn()
   }
   const stop = async (reason?: string) => {
     stopReason ??= reason ?? 'stopped'
+    if (stopReason === 'stopped_by_owner') dropWaiting()
     turn?.abort.abort()
     await peer.close().catch(() => {})
     await done
   }
+  const aborted = () => void stop('codex_start_aborted').catch(() => {})
+  context.signal?.addEventListener('abort', aborted, { once: true })
   try {
+    if (context.signal?.aborted) throw new Error('codex_start_aborted')
     const opened = await openCodexThread(request, () => peer.initialized(), {
       paths,
       model,
@@ -342,6 +375,8 @@ export async function startCodexLiveSession(
     throw error instanceof Error && /^codex_/.test(error.message)
       ? error
       : new Error('codex_start_failed')
+  } finally {
+    context.signal?.removeEventListener('abort', aborted)
   }
   return {
     done,

@@ -133,6 +133,48 @@ it('queues edits fairly with reads and serializes edits', async () => {
   expect(service.active).toBe(0)
 })
 
+it('lets reads and other repositories pass an edit that waits for its own repository', async () => {
+  const s = setup(),
+    service = s.service as any
+  const order: string[] = []
+  const edit = (name: string, repository: string, slot?: boolean) => {
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => (finish = resolve))
+    const done = service.editJob(
+      async () => {
+        order.push(name)
+        await held
+      },
+      repository,
+      slot
+    )
+    done.catch(() => {})
+    return { finish, done }
+  }
+  // A long deletion takes none of the slots that reads share.
+  const deletion = edit('delete', 'a', false)
+  const saves = [edit('save1', 'a'), edit('save2', 'a')]
+  const reads = Array.from({ length: 4 }, (_, i) => s.read(i))
+  await vi.waitFor(() => expect(s.started).toEqual([0, 1, 2, 3]))
+  const other = edit('other', 'b'),
+    late = s.read(4)
+  s.finish.shift()!()
+  await vi.waitFor(() => expect(order).toEqual(['delete', 'other']))
+  s.finish.shift()!()
+  await vi.waitFor(() => expect(s.started).toEqual([0, 1, 2, 3, 4]))
+  expect(service.active).toBe(4)
+  other.finish()
+  deletion.finish()
+  await vi.waitFor(() => expect(order).toEqual(['delete', 'other', 'save1']))
+  saves[0]!.finish()
+  await vi.waitFor(() => expect(order).toEqual(['delete', 'other', 'save1', 'save2']))
+  saves[1]!.finish()
+  s.finish.splice(0).forEach((finish) => finish())
+  await Promise.all([...reads, late, other.done, deletion.done, ...saves.map((e) => e.done)])
+  expect(service.active).toBe(0)
+  expect(service.readers).toHaveLength(0)
+})
+
 it('expires queued edits without late execution and accepts a fresh edit', async () => {
   const s = setup(),
     service = s.service as any

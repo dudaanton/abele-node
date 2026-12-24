@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { Answer, ProviderAction } from '@abele/provider-contract'
 import { CodexEventMapper, opaqueId } from './mapper.js'
-import { ServerRequestRejected, type RpcMessage } from './rpc.js'
+import { ServerRequestRejected, forgetOldest, type RpcMessage } from './rpc.js'
 const canonical = (v: any): string =>
   Array.isArray(v)
     ? '[' + v.map(canonical).join(',') + ']'
@@ -54,7 +54,9 @@ interface BridgeOptions {
   cancel(): Promise<void>
 }
 export class CodexApprovalBridge {
+  /** Answered lately: a session asks more over its life than can be remembered. */
   private claimed = new Set<string>()
+  private open = new Set<string>()
   constructor(private options: BridgeOptions) {}
   private evidence(msg: RpcMessage) {
     const p = msg.params
@@ -81,11 +83,26 @@ export class CodexApprovalBridge {
     if (!command && !patch && msg.method !== 'item/tool/requestUserInput')
       throw new ServerRequestRejected(-32601, 'codex_request_unsupported')
     const key = `${typeof msg.id}:${msg.id}`
-    if (!evidence || signal.aborted || this.claimed.has(key) || this.claimed.size >= 4096) {
+    if (!evidence || signal.aborted || this.claimed.has(key)) {
       if (command || patch) return { decision: 'decline' }
       throw new ServerRequestRejected(-32000, 'codex_interaction_cancelled')
     }
+    if (this.claimed.size >= 4096) forgetOldest(this.claimed, this.open)
     this.claimed.add(key)
+    this.open.add(key)
+    try {
+      return await this.decide(evidence, p, command, patch, signal)
+    } finally {
+      this.open.delete(key)
+    }
+  }
+  private async decide(
+    evidence: Record<string, unknown>,
+    p: any,
+    command: boolean,
+    patch: boolean,
+    signal: AbortSignal
+  ): Promise<unknown> {
     if (!command && !patch) return this.questions(p, evidence, signal)
     const decline = { decision: 'decline' }
     const item = this.options.mapper.item(p.itemId)

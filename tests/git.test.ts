@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { GitRunner } from '../packages/node-core/src/git.js'
 
@@ -41,6 +41,58 @@ it('bounds stdout/stderr and kills timed-out processes before resolving', async 
   await expect(
     new GitRunner(30, 1024, hang.executable).run(hang.dir, { kind: 'status' })
   ).rejects.toThrow('git_timeout')
+})
+it('gives a checkout its own deadline and lets a stopped one clean up after itself', async () => {
+  const slow = program(`
+    import fs from 'node:fs'
+    if (!process.argv.includes('worktree')) process.exit(1)
+    process.on('SIGTERM', () => { fs.rmSync('unfinished'); process.exit(143) })
+    fs.writeFileSync('unfinished', '')
+    setTimeout(() => { fs.writeFileSync('finished', ''); process.exit(0) }, 5000)`)
+  const add = { kind: 'worktree.add', branch: 'topic', path: '/unused' } as const
+  const limits = [3000, 1024, slow.executable, 1024] as const
+  const runner = new GitRunner(...limits)
+  await runner.bounded(4000, () => runner.run(slow.dir, add))
+  expect(existsSync(join(slow.dir, 'finished'))).toBe(true)
+  rmSync(join(slow.dir, 'finished'))
+  await expect(new GitRunner(...limits, 2000).run(slow.dir, add)).rejects.toThrow('git_timeout')
+  expect(existsSync(join(slow.dir, 'finished'))).toBe(false)
+  expect(existsSync(join(slow.dir, 'unfinished'))).toBe(false)
+})
+it.each([
+  ['stops with it', ''],
+  ['ignores the request to stop', "trap '' TERM;"],
+])('stops the process that writes a checkout too, one that %s', async (_name, ignore) => {
+  // Git itself exits at once; the child it left would go on writing files.
+  const { dir, executable } = program('')
+  writeFileSync(
+    executable,
+    `#!/bin/sh\ncase " $* " in *" worktree add "*) ;; *) exit 1;; esac\n(${ignore} : > started; sleep 6; : > late) &\ntrap 'exit 143' TERM\nwait\n`
+  )
+  const runner = new GitRunner(15000, 1024, executable, 1024, 60000, 500)
+  const adding = runner.run(dir, { kind: 'worktree.add', branch: 'topic', path: '/unused' })
+  const stopped = expect(adding).rejects.toThrow('git_interrupted')
+  while (!existsSync(join(dir, 'started'))) await new Promise((r) => setTimeout(r, 10))
+  runner.interruptCheckouts()
+  await stopped
+  // Whoever waited for the checkout to end continues only when nothing writes there any more.
+  expect(existsSync(join(dir, 'late'))).toBe(false)
+  await new Promise((r) => setTimeout(r, 6500))
+  expect(existsSync(join(dir, 'late'))).toBe(false)
+})
+it('does not start a checkout when the shutdown came during its last check', async () => {
+  const { dir, executable } = program(`
+    import fs from 'node:fs'
+    if (!process.argv.includes('worktree')) process.exit(1)
+    fs.writeFileSync('started', '')`)
+  const runner = new GitRunner(15000, 1024, executable)
+  await expect(
+    runner.run(dir, { kind: 'worktree.add', branch: 'topic', path: '/unused' }, async () => {
+      await new Promise((r) => setTimeout(r, 20))
+      runner.interruptCheckouts()
+    })
+  ).rejects.toThrow('git_interrupted')
+  expect(existsSync(join(dir, 'started'))).toBe(false)
 })
 it('pins short submodule diffs and disables lazy fetch in every invocation', async () => {
   const fixture = program(

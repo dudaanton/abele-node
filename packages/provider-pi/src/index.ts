@@ -7,6 +7,9 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import {
   ProcessSupervisor,
+  observe,
+  sameProcess,
+  unchanged,
   systemProcessProbe,
   type ProcessProbe,
   type ProcessIdentity,
@@ -350,7 +353,11 @@ export class PiProviderAdapter {
           reason ??= 'debugger_settlement_failed'
         }
         try {
-          if (worker.pid && !evidence.has(worker.pid) && this.probe.identity(worker.pid))
+          if (
+            worker.pid &&
+            !evidence.has(worker.pid) &&
+            (await observe(this.probe)).identity(worker.pid)
+          )
             throw new Error('worker_identity_unconfirmed')
           await this.reconcile([...evidence.values()])
           cleanupConfirmed = true
@@ -488,8 +495,7 @@ export class PiProviderAdapter {
           )
             throw new Error('invalid_process_claim')
           const actual = this.probe.identity(p.pid)
-          if (!actual || actual.group !== p.group || actual.fingerprint !== p.fingerprint)
-            throw new Error('invalid_process_claim')
+          if (!actual || !unchanged(p, actual)) throw new Error('invalid_process_claim')
           evidence.set(p.pid, p)
           sink.processes([p]) // transaction commits before the child may launch a shell
           send({ kind: 'registered', id: m.id, confirmed: true })
@@ -498,7 +504,7 @@ export class PiProviderAdapter {
             known = evidence.get(p.pid)
           if (
             !known ||
-            known.fingerprint !== p.fingerprint ||
+            sameProcess(known, p) !== 'same' ||
             known.group !== p.group ||
             p.pid !== p.group ||
             p.pid === worker.pid

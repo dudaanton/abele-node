@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { systemProcessProbe } from '@abele/provider-claude'
+import { observe, processSnapshots, systemProcessProbe } from '@abele/provider-claude'
 import { CodexProcessInventory, CODEX_PROCESS_MARKER, newProcessMarker } from './processes.js'
 import type { ProcessProbe, ProcessIdentity } from '@abele/provider-contract'
 import type { CodexExecutable } from './discovery.js'
@@ -94,6 +94,11 @@ export class JsonlDecoder {
     if (this.pending) throw new Error('codex_truncated_frame')
   }
 }
+/** Makes room among remembered ids; one that is still open is never forgotten. */
+export function forgetOldest(ids: Set<string>, open: { has(id: string): boolean }) {
+  for (const id of ids) if (!open.has(id)) return ids.delete(id)
+  return false
+}
 export interface RpcOptions {
   executable: CodexExecutable
   cwd: string
@@ -138,7 +143,10 @@ export class RpcPeer {
   private resolveLost!: (reason: string) => void
   private exited: Promise<void>
   private cleanup?: Promise<void>
+  /** A session without a total: only what is open at once is bounded. */
+  private longLived: boolean
   private constructor(private options: RpcOptions) {
+    this.longLived = options.streamLimit === Number.POSITIVE_INFINITY
     this.probe = options.probe ?? systemProcessProbe
     this.timers = options.timers ?? systemDeadlineTimers
     const marker = options.marker ?? newProcessMarker()
@@ -185,7 +193,9 @@ export class RpcPeer {
     const decoder = new JsonlDecoder(undefined, options.streamLimit)
     let stderrBytes = 0
     this.child.stderr.on('data', (b) => {
-      if ((stderrBytes += b.length) > 1024 * 1024) this.fail('codex_diagnostic_limit')
+      // Discarded either way; only a run with a total budget counts it.
+      if (!this.longLived && (stderrBytes += b.length) > 1024 * 1024)
+        this.fail('codex_diagnostic_limit')
     })
     this.child.stdout.on('data', (b) => {
       try {
@@ -211,17 +221,24 @@ export class RpcPeer {
     try {
       for (let i = 0; i < 20 && !peer.evidence.length && !peer.reason; i++) {
         if (peer.child.pid) {
-          const identity = peer.probe.identity(peer.child.pid)
+          const identity = (await observe(peer.probe)).identity(peer.child.pid)
           if (identity && identity.group === peer.child.pid) peer.evidence = [identity]
         }
         if (!peer.evidence.length) await new Promise((r) => setTimeout(r, 10))
       }
       if (!peer.evidence.length) throw new Error('codex_process_identity_unconfirmed')
       peer.inventory.add(peer.evidence)
-      let inventoryFailures = 0
-      peer.sampler = setInterval(() => {
+      let inventoryFailures = 0,
+        sampling = false
+      const sample = async () => {
+        if (sampling) return
+        sampling = true
         try {
-          peer.inventory.sample(peer.evidence[0]!)
+          // The shared snapshot sets the pace of all sessions; it never blocks this process.
+          const view =
+            peer.probe === systemProcessProbe ? await processSnapshots.next() : peer.probe
+          if (peer.reason) return
+          peer.inventory.sample(peer.evidence[0]!, view)
           inventoryFailures = 0
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
@@ -235,8 +252,11 @@ export class RpcPeer {
           ].includes(reason)
           if (!transient || ++inventoryFailures >= 3)
             peer.fail(`codex_process_inventory_unavailable:${reason}`.slice(0, 256))
+        } finally {
+          sampling = false
         }
-      }, 500)
+      }
+      peer.sampler = setInterval(() => void sample(), 500)
       if (peer.reason) throw new Error(peer.reason)
       return peer
     } catch (error) {
@@ -264,11 +284,19 @@ export class RpcPeer {
     if (msg.method) {
       if (msg.id !== undefined) {
         const key = `${typeof msg.id}:${msg.id}`
-        if (this.seen.has(key) || this.seen.size >= 4096 || this.activeRequests.size >= 32)
+        if (this.longLived && this.seen.size >= 4096 && !this.seen.has(key))
+          forgetOldest(this.seen, this.activeRequests)
+        if (
+          this.seen.has(key) ||
+          this.activeRequests.has(key) ||
+          this.seen.size >= 4096 ||
+          this.activeRequests.size >= 32
+        )
           throw new Error('codex_duplicate_or_excess_requests')
         this.seen.add(key)
         const requestAbort = new AbortController()
         this.activeRequests.set(key, requestAbort)
+        const open = () => this.activeRequests.get(key) === requestAbort
         void (async () => {
           try {
             if (!this.options.serverRequest)
@@ -278,15 +306,10 @@ export class RpcPeer {
                 msg,
                 AbortSignal.any([this.signal, requestAbort.signal])
               )
-              if (!this.signal.aborted && this.activeRequests.has(key))
-                await this.write({ id: msg.id, result })
+              if (!this.signal.aborted && open()) await this.write({ id: msg.id, result })
             }
           } catch (error) {
-            if (
-              error instanceof ServerRequestRejected &&
-              !this.signal.aborted &&
-              this.activeRequests.has(key)
-            ) {
+            if (error instanceof ServerRequestRejected && !this.signal.aborted && open()) {
               try {
                 await this.write({ id: msg.id, error: { code: error.code } })
               } catch {
@@ -295,7 +318,7 @@ export class RpcPeer {
             } else if (!(error instanceof ServerRequestRejected))
               this.fail('codex_server_request_failed')
           } finally {
-            this.activeRequests.delete(key)
+            if (open()) this.activeRequests.delete(key)
           }
         })()
       } else {
@@ -365,16 +388,19 @@ export class RpcPeer {
     if (this.cleanup) return this.cleanup
     this.fail('codex_stopped')
     this.cleanup = (async () => {
+      const view = await observe(this.probe)
       if (!this.evidence.length && this.child.pid) {
-        const identity = this.probe.identity(this.child.pid)
+        const identity = view.identity(this.child.pid)
         if (identity) this.evidence = [identity]
       }
-      if (!this.evidence.length && this.child.pid && this.probe.identity(this.child.pid))
-        throw new Error('process_cleanup_unconfirmed')
-      if (this.evidence.length) {
-        this.inventory.add(this.evidence)
-        this.inventory.sample(this.evidence[0]!)
-      }
+      if (this.evidence.length)
+        try {
+          this.inventory.add(this.evidence)
+          this.inventory.sample(this.evidence[0]!, view)
+        } catch (error) {
+          // The cleanup leaves a reused PID alone and still ends everything else.
+          if (!(error instanceof Error) || error.message !== 'process_identity_changed') throw error
+        }
       await this.inventory.cleanup()
       await Promise.race([
         this.exited,

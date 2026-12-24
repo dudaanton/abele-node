@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync, unlinkSync, writeFileSync, mkdirSync, rmdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { processReplaced, processStart } from './process-identity.js'
+
+/** Dispatch asks many times a second and the OS answer costs a process on macOS. Only a proven
+ * owner is remembered, briefly; its exit is still seen at once. */
+const PROVEN_MS = 1000
+let proven: { file: string; record: string; at: number } | undefined
 
 /** Admission fence, not a second database owner or a daemon-stop mechanism. */
 export function updateInProgress(state: string, admissionHeld = false): boolean {
@@ -9,19 +15,31 @@ export function updateInProgress(state: string, admissionHeld = false): boolean 
     const identity = lstatSync(file)
     if (!identity.isFile()) return true // Never follow a symlink or adopt an unknown fence.
     const record = readFileSync(file, 'utf8')
-    let pid: unknown
+    let pid: unknown, start: unknown
     try {
-      pid = (JSON.parse(record) as { pid?: unknown } | null)?.pid
+      const owner = JSON.parse(record) as { pid?: unknown; start_identity?: unknown } | null
+      pid = owner?.pid
+      start = owner?.start_identity
     } catch {
       return true
     }
     if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1) return true
+    let gone = false
     try {
       process.kill(pid, 0)
-      return true
     } catch (error) {
       // EPERM and every other unverifiable result are not proof of a dead owner.
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return true
+      gone = (error as NodeJS.ErrnoException).code === 'ESRCH'
+    }
+    if (!gone) {
+      const now = performance.now()
+      if (proven?.file === file && proven.record === record && now - proven.at < PROVEN_MS)
+        return true
+      if (!processReplaced(pid, start)) {
+        proven = { file, record, at: now }
+        return true
+      }
+      // Another process has the PID now: the updater itself is gone.
     }
     if (!admissionHeld) {
       const releaseAdmission = tryRunAdmission(state)
@@ -67,7 +85,8 @@ export function acquireUpdateLock(state: string): () => void {
       `Provider dispatch admission is busy: ${join(state, '.run-admission')}. Retry after dispatch completes; inspect an interrupted owner's lock before removing it.`
     )
   const file = join(state, 'update.lock')
-  const record = JSON.stringify({ pid: process.pid, id: randomUUID() }) + '\n'
+  const start_identity = processStart(process.pid)
+  const record = JSON.stringify({ pid: process.pid, id: randomUUID(), start_identity }) + '\n'
   try {
     if (updateInProgress(state, true))
       throw Object.assign(new Error('update_lock_owned'), { code: 'EEXIST' })

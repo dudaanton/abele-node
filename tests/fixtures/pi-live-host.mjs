@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const delay = (ms) => new Promise((r) => setTimeout(r, ms))
-export async function createHost(config, ask, signal, emit) {
+export async function createHost(config, ask, signal, emit, hooks) {
   const id = config.native_session_id ?? randomUUID()
   const file = config.native_session_file ?? join(config.sessionDir, id + '.jsonl')
   if (!existsSync(file)) writeFileSync(file, JSON.stringify({ type: 'session', id }) + '\n')
@@ -73,6 +73,11 @@ export async function createHost(config, ask, signal, emit) {
                 signal
               )
           reply(answer.choice === 'allow' && answer.delivered() ? 'allowed' : 'denied')
+        } else if (text === 'shell') {
+          const { exitCode } = await hooks
+            .bashOperations()
+            .exec('exit 3', config.cwd, { onData() {}, signal })
+          reply('exit ' + exitCode)
         } else reply('reply:' + text)
         if (aborted) throw new Error('pi_aborted')
         return { subtype: 'success', is_error: false }

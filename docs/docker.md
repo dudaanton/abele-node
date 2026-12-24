@@ -26,7 +26,7 @@ docker compose -f docker-compose.example.yml exec abele-node \
 ```
 
 The example builds locally and names the image
-`ghcr.io/dudaanton/abele-node:0.4.88`. Once a release exists, use
+`ghcr.io/dudaanton/abele-node:0.4.89`. Once a release exists, use
 `docker compose -f docker-compose.example.yml pull` and `up -d --no-build`
 to use the registry image instead. Prefer version tags (or a release image digest)
 over `latest` for upgrades. Tag pushes matching `vX.Y.Z` publish both Linux amd64
@@ -98,7 +98,10 @@ that mounted directory; host-created worktree `.git` pointers may refer to host-
 absolute paths. Submodules and linked worktrees can need additional Git common
 metadata mounts. Keep repository and managed-worktree paths stable across upgrades;
 Git worktree metadata and the node's durable provenance refer to absolute paths.
-Do not share a live state volume with a native daemon or a second container.
+Do not share a live state volume with a native daemon or a second container. A second container
+on the same named volume of one host is refused with `already_running` until the first has stopped,
+so a replacement that starts early only has to be started again. Network filesystems and folders
+shared between macOS and a container do not carry this protection reliably.
 
 ## Enroll and inspect
 
@@ -134,7 +137,7 @@ provider installation. Build your own derived image; do not redistribute the
 provider binary without permission:
 
 ```dockerfile
-FROM ghcr.io/dudaanton/abele-node:0.4.88
+FROM ghcr.io/dudaanton/abele-node:0.4.89
 # ./provider/claude must be a compatible Linux binary, not a macOS executable.
 COPY --chown=node:node --chmod=0555 provider/claude /opt/provider/claude
 ENV ABELE_CLAUDE_PATH=/opt/provider/claude

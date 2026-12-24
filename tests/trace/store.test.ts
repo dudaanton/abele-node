@@ -152,6 +152,25 @@ describe('a run on disk', () => {
     expect(store.list().map((r) => r.id)).toEqual([second.id])
   })
 
+  it('keeps the name given to a run while it records or is being closed', async () => {
+    const store = new TraceStore(scratch())
+    const run = store.create({ session: 's', started, points: [] })
+    run.append({ kind: 'probe', label: 'one', at: 1, values: [] })
+    store.rename(run.id, 'Early')
+    run.updatePoints([{ breakpoint_id: 'b', file: 'a.ts', line: 1, take: ['v'] }])
+    expect(store.read(run.id).run).toMatchObject({ name: 'Early', state: 'recording' })
+    const closing = run.closeAsync('done', 5)
+    // Between the writes of closing, whenever that is.
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => setImmediate(resolve))
+      store.rename(run.id, `Late ${i}`)
+    }
+    await closing
+    expect(store.read(run.id).run).toMatchObject({ name: 'Late 4', state: 'done', steps: 1 })
+    store.rename(run.id, 'After')
+    expect(store.read(run.id).run).toMatchObject({ name: 'After', state: 'done', steps: 1 })
+  })
+
   it('refuses names that would leave its folder', () => {
     const store = new TraceStore(scratch())
     expect(() => store.read('../etc')).toThrow(/trace_run_not_found/)

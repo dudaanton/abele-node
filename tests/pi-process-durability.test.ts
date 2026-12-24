@@ -6,7 +6,12 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { NodeCore } from '@abele/node-core'
 import { PiProviderAdapter } from '@abele/provider-pi'
-import { ProcessSupervisor, systemProcessProbe, type ProcessIdentity } from '@abele/provider-claude'
+import {
+  ProcessSupervisor,
+  recordedProcess,
+  systemProcessProbe,
+  type ProcessIdentity,
+} from '@abele/provider-claude'
 import {
   processScenarioDeadline,
   waitForProcessCondition,
@@ -69,7 +74,7 @@ it.each(['healthy', 'evidence-save', 'absence-check', 'record-removal', 'release
     const processes = () =>
       JSON.parse(
         String(core.db.prepare('SELECT processes FROM provider_runs').get()?.processes ?? '[]')
-      ) as ProcessIdentity[]
+      ).map(recordedProcess) as ProcessIdentity[]
     let run: Awaited<ReturnType<typeof adapter.startTurn>> | undefined
     const realStart = adapter.startTurn.bind(adapter)
     adapter.startTurn = async (turn, sink) => {

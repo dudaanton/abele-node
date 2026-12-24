@@ -10,7 +10,13 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createRunIpc, cleanupRunIpc, isRunIpc, verifyRunIpc, HOST_PROTOCOL } from './ipc.js'
 import { ClaudeStreamDecoder, ClaudeEventMapper } from './stream.js'
 import { ClaudeContext } from './context.js'
-import { ProcessSupervisor, type ProcessIdentity, type ProcessProbe } from './supervisor.js'
+import { recordedProcess, type RecordedProcess } from './evidence.js'
+import {
+  ProcessSupervisor,
+  observe,
+  type ProcessIdentity,
+  type ProcessProbe,
+} from './supervisor.js'
 import type {
   LiveInput,
   LiveSession,
@@ -452,7 +458,10 @@ export async function startLiveSession(
       refreshContext()
     }
   }
-  const persist = (list: ProcessIdentity[]) => {
+  let recorded = ''
+  /** `complete`: the host's whole inventory, which replaces what was known before. */
+  const persist = (records: RecordedProcess[], complete = false) => {
+    const list = records.map(recordedProcess)
     for (const p of list) {
       if (
         !Number.isSafeInteger(p.pid) ||
@@ -462,9 +471,13 @@ export async function startLiveSession(
         p.group < 2
       )
         throw new Error('invalid_worker_evidence')
-      evidence.set(p.pid, p)
     }
-    sink.processes(list)
+    const current = JSON.stringify(list)
+    if (complete && current === recorded) return
+    if (complete) evidence.clear()
+    for (const p of list) evidence.set(p.pid, p)
+    sink.processes(list, complete)
+    recorded = complete ? current : ''
   }
   let resolveDone!: (v: {
     reason?: string
@@ -494,7 +507,7 @@ export async function startLiveSession(
       }
       let confirmed = false
       try {
-        if (hostPid && !evidence.has(hostPid) && launch.probe.identity(hostPid))
+        if (hostPid && !evidence.has(hostPid) && (await observe(launch.probe)).identity(hostPid))
           throw new Error('worker_identity_unconfirmed')
         await ProcessSupervisor.cleanup([...evidence.values()], 500, launch.probe)
         cleanupRunIpc(dir)
@@ -559,7 +572,7 @@ export async function startLiveSession(
   }
   const onHost = (m: any) => {
     if (m?.kind === 'attached' && m.version === HOST_PROTOCOL && Array.isArray(m.inventory)) {
-      persist(m.inventory)
+      persist(m.inventory, true)
       if (m.child && Number.isSafeInteger(m.child.pid)) childPid = m.child.pid
       started = true
       for (const line of backlog.splice(0)) hostSend({ kind: 'write', line })
@@ -571,7 +584,7 @@ export async function startLiveSession(
             if (r?.type === 'control_request') handle(r)
           }
       resolveStarted()
-    } else if (m?.kind === 'inventory' && Array.isArray(m.evidence)) persist(m.evidence)
+    } else if (m?.kind === 'inventory' && Array.isArray(m.evidence)) persist(m.evidence, true)
     else if (
       m?.kind === 'stdout' &&
       Number.isSafeInteger(m.offset) &&

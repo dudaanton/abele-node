@@ -19,12 +19,21 @@ import type {
   ProviderEvent as ClaudeEvent,
   ProviderAction as PiAction,
 } from '@abele/provider-contract'
+import { recordProcess, recordedProcess } from '@abele/provider-claude'
 import { canonical, type NodeCore } from './index.js'
 import { missingPiDependencies } from './pi-diagnostics.js'
 import type { ProviderAdapter } from './providers.js'
+import { Shutdown } from './shutdown.js'
 import { updateInProgress, tryRunAdmission } from './update-lock.js'
 import { DebuggerRunBinding } from './debugger/run.js'
 import { RunTargetTools } from './run-target-tools.js'
+import {
+  CleanupUnconfirmed,
+  cleanupFailed,
+  cleanupReason,
+  newCleanupRetry,
+  type CleanupRetry,
+} from './cleanup-retry.js'
 import { LiveSessions, type LiveOptions } from './live-sessions.js'
 
 type Input = Record<string, string | number | null>
@@ -38,6 +47,7 @@ type ActiveRun = {
   debugger?: DebuggerToolBridge
   cleaning?: Promise<void>
   terminal?: boolean
+  retry?: CleanupRetry
 }
 /** The durable queue is the only input owner. External process effects are never inside SQL transactions. */
 export class ProviderSessions {
@@ -139,8 +149,13 @@ export class ProviderSessions {
     )
   }
   /** At boot: take over long-lived processes an earlier node left running, clean up the rest.
-   * When the node stops and leaves them running (`keepLive`), their records are kept as they are. */
-  async reconcile(options: { keepLive?: boolean } = {}) {
+   * When the node stops and leaves them running (`keepLive`), their records are kept as they are.
+   * `quarantine`: a run that cannot be cleaned up keeps its own target busy and is retried by the
+   * drain, instead of failing the boot for every other session. `unconfirmed`: such runs are
+   * collected there with their records kept, and those already in it are not tried again. */
+  async reconcile(
+    options: { keepLive?: boolean; quarantine?: boolean; unconfirmed?: Set<string> } = {}
+  ) {
     // Older/interrupted settlement can leave an execution fence on a terminal run.
     // Reconfirm OS cleanup before releasing it, just as for an active orphan.
     const rows = this.core.db
@@ -160,13 +175,27 @@ export class ProviderSessions {
     }[]
     for (const row of rows) {
       const active = row.state === 'active'
+      if (options.unconfirmed?.has(row.run_id)) continue
       if (active && row.live && options.keepLive) continue
-      if (active && this.live.adoptable(row) && !this.stopping && (await this.live.adopt(row)))
+      try {
+        if (active && this.live.adoptable(row) && !this.stopping && (await this.live.adopt(row)))
+          continue
+        const adapter = this.adapterFor(this.core.session(row.session_id).provider)
+        if (!adapter) throw new Error('provider_reconciliation_required')
+        this.core.debuggerControl.settleRun(row.run_id)
+        await adapter.reconcile(
+          JSON.parse(row.processes).map(recordedProcess),
+          row.ipc_path ?? undefined
+        )
+      } catch (error) {
+        if (options.unconfirmed) {
+          options.unconfirmed.add(row.run_id)
+          continue
+        }
+        if (!options.quarantine) throw error
+        this.quarantine(row, error)
         continue
-      const adapter = this.adapterFor(this.core.session(row.session_id).provider)
-      if (!adapter) throw new Error('provider_reconciliation_required')
-      this.core.debuggerControl.settleRun(row.run_id)
-      await adapter.reconcile(JSON.parse(row.processes), row.ipc_path ?? undefined)
+      }
       this.core.transaction(() => {
         if (active)
           this.core.db
@@ -178,27 +207,89 @@ export class ProviderSessions {
       })
     }
   }
-  /** `keepLive`: long-lived sessions keep running for the next node to adopt (a restart, an update). */
-  async stop(options: { keepLive?: boolean } = {}) {
+  private quarantine(
+    row: Parameters<LiveSessions['quarantine']>[0] & { state: string },
+    error: unknown
+  ) {
+    const { session_id, run_id } = row
+    this.core.transaction(() => {
+      if (row.live || this.live.handles(session_id)) {
+        if (row.state === 'active') this.live.lost(row)
+        this.live.quarantine(row)
+        this.reportUnconfirmed(session_id, { run_id }, cleanupReason(error))
+      } else {
+        const slot = { run_id, starting: false, terminal: true, retry: newCleanupRetry() }
+        cleanupFailed(slot.retry)
+        this.active.set(session_id, slot)
+        this.reportUnconfirmed(session_id, slot, cleanupReason(error))
+      }
+    })
+  }
+  /** Each reason once: the retries of one cleanup do not fill the chat's journal. */
+  private reportUnconfirmed(
+    session_id: string,
+    slot: Pick<ActiveRun, 'run_id' | 'retry'>,
+    reason: string,
+    timeout_ms?: number
+  ) {
+    if (slot.retry?.reported.has(reason)) return
+    slot.retry?.reported.add(reason)
+    this.core.append(session_id, 'session.error', actor, {
+      run_id: slot.run_id,
+      code: 'process_cleanup_unconfirmed',
+      reason,
+      ...(timeout_ms ? { timeout_ms } : {}),
+      message: timeout_ms
+        ? 'Provider cleanup exceeded the wait limit; this execution target remains busy.'
+        : 'Provider cleanup is unconfirmed; this execution target remains busy.',
+    })
+  }
+  /** `keepLive`: long-lived sessions keep running for the next node to adopt (a restart, an update).
+   * Every session is ended before a cleanup that stays unconfirmed is reported. */
+  async stop({
+    shutdown = new Shutdown(),
+    ...options
+  }: { keepLive?: boolean; shutdown?: Shutdown } = {}) {
     this.stopping = true
-    if (options.keepLive) await this.live.detachAll()
-    else await this.live.stopAll()
-    while (this.active.size) {
-      const ready = [...this.active].filter(([, slot]) => !slot.starting)
-      const attempts = await Promise.allSettled(
-        ready.map(async ([session, slot]) => {
-          await slot.cleaning
-          if (this.active.get(session) === slot) await this.retryCleanup(session, slot)
-        })
+    await shutdown.phase('sessions', 0.72, () =>
+      options.keepLive ? this.live.detachAll(shutdown) : this.live.stopAll(shutdown)
+    )
+    const unconfirmed = new Set(this.live.unconfirmed())
+    // Not a process that stays but a node that cannot write: reported as what it is.
+    let storage: unknown
+    const ended = await shutdown.phase('runs', 0.82, async () => {
+      await this.endRuns(shutdown, unconfirmed, (error) => (storage ??= error))
+      // Durable orphan records are also obligations, never a successful empty-map stop.
+      await this.reconcile({ ...options, unconfirmed })
+    })
+    // Whatever did not answer keeps its record too.
+    if (!ended) for (const slot of this.active.values()) unconfirmed.add(slot.run_id)
+    if (storage) throw storage
+    if (unconfirmed.size) throw new CleanupUnconfirmed([...unconfirmed])
+  }
+  private async endRuns(
+    shutdown: Shutdown,
+    unconfirmed: Set<string>,
+    unwritable: (error: unknown) => void
+  ) {
+    while (shutdown.left(0.82)) {
+      const left = [...this.active].filter(([, slot]) => !unconfirmed.has(slot.run_id))
+      if (!left.length) break
+      await Promise.all(
+        left
+          .filter(([, slot]) => !slot.starting)
+          .map(async ([session, slot]) => {
+            await slot.cleaning
+            if (this.active.get(session) !== slot) return
+            await this.retryCleanup(session, slot).catch((error) => {
+              if (error instanceof ChannelError && error.code === 'storage_unavailable')
+                unwritable(error)
+              unconfirmed.add(slot.run_id)
+            })
+          })
       )
-      const failed = attempts.find(
-        (attempt): attempt is PromiseRejectedResult => attempt.status === 'rejected'
-      )
-      if (failed) throw failed.reason
-      if (this.active.size) await delay(20)
+      if (left.some(([, slot]) => slot.starting)) await delay(20)
     }
-    // Durable orphan records are also obligations, never a successful empty-map stop.
-    await this.reconcile(options)
   }
   private async retryCleanup(session: string, slot: ActiveRun) {
     if (slot.run) {
@@ -211,7 +302,10 @@ export class ProviderSessions {
           .get(slot.run_id) as { processes: string; ipc_path: string | null }
         const adapter = this.adapterFor(this.core.session(session).provider)
         if (!adapter) throw new Error('provider_reconciliation_required')
-        await adapter.reconcile(JSON.parse(row.processes), row.ipc_path ?? undefined)
+        await adapter.reconcile(
+          JSON.parse(row.processes).map(recordedProcess),
+          row.ipc_path ?? undefined
+        )
       }
     } else {
       const row = this.core.db
@@ -220,7 +314,10 @@ export class ProviderSessions {
       if (row) {
         const adapter = this.adapterFor(this.core.session(session).provider)
         if (!adapter) throw new Error('provider_reconciliation_required')
-        await adapter.reconcile(JSON.parse(row.processes), row.ipc_path ?? undefined)
+        await adapter.reconcile(
+          JSON.parse(row.processes).map(recordedProcess),
+          row.ipc_path ?? undefined
+        )
       }
     }
     this.core.transaction(() => {
@@ -269,8 +366,8 @@ export class ProviderSessions {
       if (active.starting) continue
       const input = this.core.db
         .prepare('SELECT * FROM inputs WHERE run_id=?')
-        .get(active.run_id) as Input
-      if (['dispatching', 'delivered'].includes(String(input.state))) {
+        .get(active.run_id) as Input | undefined
+      if (input && ['dispatching', 'delivered'].includes(String(input.state))) {
         try {
           this.core.checkExecution(String(input.principal_id), session)
         } catch {
@@ -284,17 +381,19 @@ export class ProviderSessions {
           })
         }
       }
-      if (!['dispatching', 'delivered'].includes(String(input.state)) && !active.cleaning) {
+      if (
+        !['dispatching', 'delivered'].includes(String(input?.state)) &&
+        !active.cleaning &&
+        Date.now() >= (active.retry?.until ?? 0)
+      ) {
         active.terminal = true
+        const retry = (active.retry ??= newCleanupRetry())
         // Cleanup may hang or fail. Keep the target quarantined, but never hold
         // admission for unrelated targets while waiting on a provider process.
         active.cleaning = this.retryCleanup(session, active)
-          .catch(() => {
-            this.core.append(session, 'session.error', actor, {
-              run_id: active.run_id,
-              code: 'process_cleanup_unconfirmed',
-              message: 'Provider cleanup is unconfirmed; this execution target remains busy.',
-            })
+          .catch((error) => {
+            cleanupFailed(retry)
+            this.reportUnconfirmed(session, active, cleanupReason(error))
           })
           .finally(() => {
             active.cleaning = undefined
@@ -305,7 +404,8 @@ export class ProviderSessions {
     // bounded opportunity to finish durable settlement before returning to the
     // caller. A leaked process keeps only its target quarantined after this bound.
     const cleaning = [...this.active].flatMap(([session, slot]) =>
-      slot.cleaning ? [{ session, slot, promise: slot.cleaning }] : []
+      // Only the first attempt is worth waiting for: a quarantined run holds up nobody's messages.
+      slot.cleaning && !slot.retry?.failures ? [{ session, slot, promise: slot.cleaning }] : []
     )
     try {
       await this.dispatchQueued()
@@ -321,14 +421,7 @@ export class ProviderSessions {
           ])
           for (const { session, slot, promise } of cleaning)
             if (slot.cleaning === promise)
-              this.core.append(session, 'session.error', actor, {
-                run_id: slot.run_id,
-                code: 'process_cleanup_unconfirmed',
-                reason: 'cleanup_timeout',
-                timeout_ms: 5000,
-                message:
-                  'Provider cleanup exceeded the wait limit; this execution target remains busy.',
-              })
+              this.reportUnconfirmed(session, slot, 'cleanup_timeout', 5000)
         } finally {
           clearTimeout(timeout)
         }
@@ -641,7 +734,7 @@ export class ProviderSessions {
           if (persisted) {
             try {
               await adapter.reconcile(
-                JSON.parse(persisted.processes),
+                JSON.parse(persisted.processes).map(recordedProcess),
                 persisted.ipc_path ?? undefined
               )
             } catch {
@@ -718,7 +811,8 @@ export class ProviderSessions {
     if (!binding) throw new Error('codex_native_binding_missing')
     return binding
   }
-  persistProcesses(run_id: string, evidence: ProcessIdentity[]) {
+  /** `complete`: the evidence is everything that may still run and replaces the record. */
+  persistProcesses(run_id: string, evidence: ProcessIdentity[], complete = false) {
     if (
       !evidence.every(
         (p) =>
@@ -736,9 +830,9 @@ export class ProviderSessions {
         .prepare('SELECT processes FROM provider_runs WHERE run_id=?')
         .get(run_id) as { processes: string }
       const map = new Map<number, ProcessIdentity>(
-        (JSON.parse(row.processes) as ProcessIdentity[]).map((p) => [p.pid, p])
+        complete ? [] : (JSON.parse(row.processes) as ProcessIdentity[]).map((p) => [p.pid, p])
       )
-      for (const p of evidence) map.set(p.pid, p)
+      for (const p of evidence) map.set(p.pid, recordProcess(p))
       this.core.db
         .prepare('UPDATE provider_runs SET processes=? WHERE run_id=?')
         .run(JSON.stringify([...map.values()]), run_id)

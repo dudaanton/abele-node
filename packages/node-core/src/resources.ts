@@ -35,6 +35,7 @@ import { FileMutationCoordinator } from './mutations.js'
 import { RepositoryService } from './repository.js'
 import { RepositoryGitService } from './repository-git.js'
 import { NodePathService } from './node-path.js'
+import { CHECKOUT_GRACE_MS, Shutdown } from './shutdown.js'
 import { WorkspaceSearchService } from './workspace-search.js'
 import { ExecutionTargetService } from './execution-targets.js'
 import { NodeLsp } from './lsp/node.js'
@@ -524,7 +525,10 @@ export class JobReconciler {
       if (
         record.branch !== 'refs/heads/' + workspace.branch ||
         record.head !== workspace.base_commit ||
-        !existsSync(workspace.path)
+        !existsSync(workspace.path) ||
+        // Git registers the branch and HEAD before it writes the files, and holds a lock until
+        // the last one. Files missing from a checkout cut off halfway would look deleted.
+        record.locked
       )
         throw new ChannelError('unmanaged_workspace')
     } else {
@@ -579,9 +583,20 @@ export class JobReconciler {
   }
 }
 
+interface Drain {
+  /** Jobs this run has tried: a crashed or interrupted one waits for the next run. */
+  started: Set<string>
+  /** Repositories being worked on, one worker each. */
+  busy: Set<string>
+  failure?: { error: unknown }
+  done: Promise<void>
+  finish(failure?: { error: unknown }): void
+}
 export class JobService {
   fault?: (point: 'branch_created' | 'worktree_created' | 'worktree_removed') => void
-  private active?: Promise<void>
+  /** A large checkout may outlast what a restart should wait for. */
+  stopGraceMs = CHECKOUT_GRACE_MS
+  private active?: Drain
   private stopped = false
   constructor(private resources: ResourceServices) {}
   get(id: string): Job {
@@ -680,88 +695,141 @@ export class JobService {
       this.save(job)
     })
   }
+  /**
+   * Work on every waiting job, up to four at once. A call while some still run starts what has
+   * arrived since and returns the same promise, which settles when nothing is left to do.
+   */
   drain(): Promise<void> {
     if (this.stopped) return Promise.resolve()
-    if (this.active) return this.active
+    if (!this.active) {
+      let finish!: Drain['finish']
+      const done = new Promise<void>((resolve, reject) => {
+        finish = (failure) => (failure ? reject(failure.error) : resolve())
+      })
+      done.catch(() => {})
+      this.active = { started: new Set(), busy: new Set(), done, finish }
+    }
+    const { done } = this.active
+    this.fill(this.active)
+    return done
+  }
+  private fill(drain: Drain) {
+    try {
+      while (!this.stopped && !drain.failure && drain.busy.size < 4) {
+        const next = this.next(drain)
+        if (!next) break
+        drain.started.add(next.job_id)
+        drain.busy.add(next.repository)
+        void this.work(next.job_id)
+          .catch((error: unknown) => {
+            drain.failure ??= { error }
+          })
+          .then(() => {
+            drain.busy.delete(next.repository)
+            this.fill(drain)
+          })
+      }
+    } catch (error) {
+      drain.failure ??= { error }
+    }
+    // Wait for every repository worker, even if another worker fails.
+    if (drain.busy.size || this.active !== drain) return
+    this.active = undefined
+    drain.finish(drain.failure)
+  }
+  /**
+   * The oldest job this run has not tried, in a repository where none is being worked on: jobs
+   * of one repository wait for each other, and must not do so on every worker.
+   */
+  private next(drain: Drain) {
     const rows = this.resources.core.db
-      .prepare("SELECT body FROM jobs WHERE state IN ('queued','running') ORDER BY rowid LIMIT 64")
-      .all() as { body: string }[]
-    const work = async (row: { body: string }) => {
-      const job = JobSchema.parse(JSON.parse(row.body))
-      let project: Project
+      .prepare(
+        "SELECT job_id,project_id FROM jobs WHERE state IN ('queued','running') ORDER BY rowid"
+      )
+      .all() as { job_id: string; project_id: string }[]
+    for (const { job_id, project_id } of rows) {
+      if (drain.started.has(job_id)) continue
+      const repository = this.repositoryOf(project_id)
+      if (!drain.busy.has(repository)) return { job_id, repository }
+    }
+    return undefined
+  }
+  private repositoryOf(project_id: string) {
+    try {
+      const project = this.resources.projects.get(project_id)
+      return project.git_common_dir ?? project.root_path
+    } catch {
+      // work() reports it.
+      return project_id
+    }
+  }
+  private async work(id: string) {
+    const job = this.get(id)
+    let project: Project
+    try {
+      project = this.resources.projects.get(job.project_id)
+    } catch (error) {
+      if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
+      this.settleRetired(job)
+      return
+    }
+    await this.resources.git.serialize(project.git_common_dir ?? project.root_path, async () => {
+      if (this.stopped) return
       try {
-        project = this.resources.projects.get(job.project_id)
+        this.resources.projects.get(job.project_id)
       } catch (error) {
         if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
         this.settleRetired(job)
         return
       }
-      await this.resources.git.serialize(project.git_common_dir ?? project.root_path, async () => {
-        if (this.stopped) return
+      let crashed = false
+      const boundary = (point: 'branch_created' | 'worktree_created' | 'worktree_removed') => {
         try {
-          this.resources.projects.get(job.project_id)
-        } catch (error) {
-          if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
-          this.settleRetired(job)
-          return
-        }
-        let crashed = false
-        const boundary = (point: 'branch_created' | 'worktree_created' | 'worktree_removed') => {
-          try {
-            this.fault?.(point)
-          } catch (e) {
-            crashed = true
-            throw e
-          }
-        }
-        const workspace = this.resources.workspaces.get(job.workspace_id)
-        try {
-          this.resources.core.authority.check(
-            { installation_id: job.installation_id },
-            'provision',
-            workspace.workspace_id
-          )
-          this.resources.core.transaction(() => {
-            job.state = 'running'
-            this.save(job)
-          })
-          if (job.kind === 'workspace.create')
-            await this.resources.reconciler.create(job, workspace, boundary)
-          else await this.resources.reconciler.remove(job, workspace, boundary)
+          this.fault?.(point)
         } catch (e) {
-          if (crashed || !(e instanceof ChannelError) || e.code === 'storage_unavailable') throw e
-          this.resources.core.transaction(() => {
-            workspace.state = 'needs_attention'
-            this.resources.workspaces.save(workspace)
-            job.state = 'needs_attention'
-            job.error = e.code
-            this.save(job)
-          })
+          crashed = true
+          throw e
         }
-      })
-    }
-    let index = 0
-    this.active = Promise.allSettled(
-      Array.from({ length: Math.min(4, rows.length) }, async () => {
-        while (index < rows.length) await work(rows[index++]!)
-      })
-    ).then((results) => {
-      const failed = results.find((r) => r.status === 'rejected')
-      if (failed?.status === 'rejected') throw failed.reason
+      }
+      const workspace = this.resources.workspaces.get(job.workspace_id)
+      try {
+        this.resources.core.authority.check(
+          { installation_id: job.installation_id },
+          'provision',
+          workspace.workspace_id
+        )
+        this.resources.core.transaction(() => {
+          job.state = 'running'
+          this.save(job)
+        })
+        if (job.kind === 'workspace.create')
+          await this.resources.reconciler.create(job, workspace, boundary)
+        else await this.resources.reconciler.remove(job, workspace, boundary)
+      } catch (e) {
+        if (crashed || !(e instanceof ChannelError) || e.code === 'storage_unavailable') throw e
+        // Shutdown stopped the checkout: the job stays running and the next start reconciles it.
+        // It may come before stop(), while requests in flight still hold the shutdown back.
+        if (e.code === 'git_interrupted') return
+        this.resources.core.transaction(() => {
+          workspace.state = 'needs_attention'
+          this.resources.workspaces.save(workspace)
+          job.state = 'needs_attention'
+          job.error = e.code
+          this.save(job)
+        })
+      }
     })
-    const active = this.active
-    // Wait for every repository worker, even if another worker fails.
-    void active
-      .finally(() => {
-        if (this.active === active) this.active = undefined
-      })
-      .catch(() => {})
-    return active
   }
-  async stop() {
+  async stop(shutdown = new Shutdown()) {
     this.stopped = true
     // drain() reports worker errors; teardown must still close SQLite/IPC and release ownership.
-    if (this.active) await Promise.allSettled([this.active])
+    if (!this.active) return
+    const late = setTimeout(
+      () => this.resources.git.interruptCheckouts(),
+      Math.min(this.stopGraceMs, shutdown.left(0.9))
+    )
+    await Promise.allSettled([this.active.done])
+    clearTimeout(late)
   }
 }
 
@@ -906,15 +974,31 @@ export class ResourceServices {
       ? Promise.resolve().then(() => this.repository.recoverDeletions())
       : Promise.resolve([])
   }
-  async stop() {
-    await this.core.manager?.stop()
-    await this.lsp.stop()
-    this.nodePath.stop()
-    await this.ready
-    await this.search.stop()
-    await this.repository.stop()
-    await this.watchers.stop()
-    await this.jobs.stop()
+  /** Every phase runs, whatever the ones before it did; the first failure is reported at the end. */
+  async stop(shutdown = new Shutdown()) {
+    let failed: { error: unknown } | undefined
+    const phase = async (name: string, share: number, work: () => unknown) => {
+      try {
+        await shutdown.phase(name, share, work)
+      } catch (error) {
+        failed ??= { error }
+      }
+    }
+    await phase('commands', 0.84, () => this.core.manager?.stop())
+    await phase('language servers', 0.86, () => this.lsp.stop())
+    await phase('paths', 0.86, () => this.nodePath.stop())
+    await phase('worktree deletions', 0.88, () => this.ready)
+    await phase('search', 0.89, () => this.search.stop())
+    await phase('repositories', 0.91, () => this.repository.stop())
+    await phase('watchers', 0.92, () => this.watchers.stop())
+    await Promise.all([
+      // An integration of branches runs its git the same way as the owner's own writes.
+      phase('git writes', 0.96, () =>
+        Promise.all([this.repositoryGit.stop(shutdown), this.core.manager?.settled()])
+      ),
+      phase('checkouts', 0.96, () => this.jobs.stop(shutdown)),
+    ])
+    if (failed) throw failed.error
   }
   /** Retire authority, never the owner's files or historical session records. */
   private retireIdentity(project: Project) {

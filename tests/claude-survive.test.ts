@@ -59,7 +59,8 @@ it('adopts a turn that is still running and lets the owner write into it', async
 it('keeps a background task through a restart and its finish starts the next turn', async () => {
   const s = await setup()
   const id = await s.session()
-  const bg = s.send(id, 'background 900 gamma')
+  // Longer than a restart takes on a busy machine.
+  const bg = s.send(id, 'background 3000 gamma')
   await until(() => s.input(bg).state === 'completed')
   await s.restart()
   expect(s.request('session.state', { session_id: id }).background_tasks).toEqual([

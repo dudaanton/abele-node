@@ -70,7 +70,7 @@ it('sweeps only this run marker and cleans a reparented detached fixture without
     rmSync(directory, { recursive: true, force: true })
   }
 })
-it('refreshes a sampled descendant group only for the same birth identity, and rejects PID reuse', () => {
+it('refreshes a sampled descendant group only for the same birth identity, and forgets a reused PID', () => {
   let actual: any = { pid: 99, group: 99, fingerprint: 'original' }
   const saved: any[] = []
   const inventory = new CodexProcessInventory(
@@ -83,5 +83,35 @@ it('refreshes a sampled descendant group only for the same birth identity, and r
   inventory.refresh()
   expect(saved.at(-1)[0].group).toBe(99)
   actual = { ...actual, fingerprint: 'reused' }
-  expect(() => inventory.refresh()).toThrow('process_identity_changed')
+  // Somebody else has the PID: ours is gone, and nothing of theirs is recorded as ours.
+  inventory.refresh()
+  expect(saved.at(-1)).toEqual([])
+})
+it('ends the group of a tool whose leader is gone and whose member keeps no marker', async () => {
+  // The member was born between two samples and dropped its environment: only its group tells.
+  const leader = spawn(
+    '/bin/sh',
+    ['-c', 'env -i /bin/sleep 120 >/dev/null 2>&1 & read line; echo $!'],
+    { detached: true, stdio: ['pipe', 'pipe', 'ignore'] }
+  )
+  let member = 0
+  leader.stdout.on('data', (data) => (member = Number(data)))
+  const closed = new Promise((r) => leader.once('close', r))
+  const saved: any[][] = []
+  try {
+    const inventory = new CodexProcessInventory('c'.repeat(64), (p) => saved.push(p))
+    inventory.add([systemProcessProbe.identity(leader.pid!)!])
+    leader.stdin.end('\n')
+    await closed
+    expect(systemProcessProbe.identity(member)?.group).toBe(leader.pid)
+    inventory.refresh()
+    expect(saved.at(-1)!.map((p) => p.pid)).toEqual([leader.pid])
+    await inventory.cleanup()
+    expect(systemProcessProbe.identity(member)).toBeUndefined()
+    // Nothing of the group is left, so neither is its leader.
+    inventory.refresh()
+    expect(saved.at(-1)).toEqual([])
+  } finally {
+    if (member && systemProcessProbe.identity(member)) process.kill(member, 'SIGKILL')
+  }
 })

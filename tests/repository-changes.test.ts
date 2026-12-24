@@ -7,6 +7,7 @@ import { readyWatchService } from './helpers/ready-watch-service.js'
 import { watch } from 'node:fs'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { ChannelError } from '@abele/channel-protocol'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { WatchService } from '../packages/node-core/src/watch-service.js'
 import { existsSync } from 'node:fs'
@@ -918,3 +919,57 @@ it('fences change batches of an external worktree once external reading is revok
   })
   expect(s.core.canPublishEvent(s.actor, event)).toBe(false)
 }, 60000)
+
+it('keeps a watch whose scan lost the race with a busy writer', async () => {
+  const s = await setup('ready')
+  const watched = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const scan = repository.workingState.bind(repository)
+  let lost = 0
+  vi.spyOn(repository, 'workingState').mockImplementation(async (...args: unknown[]) => {
+    if (lost++ < 1) throw new ChannelError('stale_revision')
+    return scan(...args)
+  })
+  const after = s.core.head('catalog')
+  writeFileSync(join(s.repo, 'later'), 'later\n')
+  await wait(() => lost > 0)
+  await wait(() =>
+    s.batches(after).some((b) => b.entries?.some((e: any) => e.entry?.path === 'later'))
+  )
+  expect(repository.subscriptions.has(watched.subscription_id)).toBe(true)
+})
+
+it('pauses between scans that lose the race with a busy writer', async () => {
+  const s = await setup('ready')
+  const repository = s.core.resources.repository as any
+  const watched = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const subscription = repository.subscriptions.get(watched.subscription_id)
+  await wait(() => !subscription.checking && !subscription.pending && !subscription.dirty)
+  const lost: number[] = [],
+    begun: number[] = []
+  const fingerprint = repository.watchFingerprint.bind(repository)
+  vi.spyOn(repository, 'watchFingerprint').mockImplementation(async (...args: unknown[]) => {
+    begun.push(performance.now())
+    return fingerprint(...args)
+  })
+  vi.spyOn(repository, 'workingState').mockImplementation(async () => {
+    lost.push(performance.now())
+    // A hint arrives while the scan still runs, as it does during a build.
+    subscription.schedule()
+    await new Promise((r) => setTimeout(r, 150))
+    throw new ChannelError('stale_revision')
+  })
+  const writer = setInterval(() => {
+    writeFileSync(join(s.repo, 'built'), String(performance.now()))
+    subscription.schedule()
+  }, 50)
+  try {
+    await wait(() => begun.length >= 4)
+  } finally {
+    clearInterval(writer)
+  }
+  for (const start of begun.slice(1)) {
+    const before = Math.max(...lost.filter((at) => at < start))
+    expect(start - before).toBeGreaterThan(950)
+  }
+})

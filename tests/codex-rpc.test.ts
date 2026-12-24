@@ -7,7 +7,11 @@ import { VirtualDeadlineTimers } from './deadline-timers.js'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { discoverCodex } from '../packages/provider-codex/src/discovery.js'
-import { RpcPeer } from '../packages/provider-codex/src/rpc.js'
+import {
+  RpcPeer,
+  ServerRequestRejected,
+  type RpcOptions,
+} from '../packages/provider-codex/src/rpc.js'
 
 async function fixture(
   mode: string,
@@ -16,7 +20,8 @@ async function fixture(
     evidence: any[],
     timers: VirtualDeadlineTimers,
     requests: () => any[]
-  ) => Promise<void>
+  ) => Promise<void>,
+  options: Partial<RpcOptions> = {}
 ) {
   const dir = mkdtempSync(resolve('.scratch/codex-rpc-'))
   writeFileSync(
@@ -39,6 +44,7 @@ async function fixture(
       timeoutMs: 100,
       timers,
       processes: (p) => evidence.push(...p),
+      ...options,
     })
     await test(peer, evidence, timers, requests)
   } finally {
@@ -111,6 +117,65 @@ it.each(['timeout', 'crash'])(
       expect(await peer.lost).toBe(code)
       expect(requests().filter((r) => r.method === 'config/read')).toHaveLength(1)
     })
+  },
+  processScenarioDeadline(4)
+)
+
+it.each([true, false])(
+  'counts diagnostics and server requests over a bounded run, not over a session (session: %s)',
+  async (session) => {
+    let done!: () => void
+    const lived = new Promise<void>((resolve) => (done = resolve))
+    await fixture(
+      'long-life',
+      async (peer) => {
+        await peer.request('initialize', {})
+        await peer.initialized()
+        if (session) {
+          await Promise.race([
+            lived,
+            peer.lost.then((reason) => {
+              throw new Error(reason)
+            }),
+          ])
+          expect(peer.signal.aborted).toBe(false)
+        } else expect(await peer.lost).toBe('codex_diagnostic_limit')
+      },
+      {
+        notification: (msg) => msg.method === 'life/done' && done(),
+        ...(session ? { streamLimit: Number.POSITIVE_INFINITY } : {}),
+      }
+    )
+  },
+  processScenarioDeadline(4)
+)
+
+it(
+  'never takes the id of a request that is still open for a new one, however many came between',
+  async () => {
+    let held = 0,
+      done!: () => void
+    const lived = new Promise<string>((resolve) => (done = () => resolve('taken')))
+    await fixture(
+      'long-life-held',
+      async (peer) => {
+        await peer.request('initialize', {})
+        await peer.initialized()
+        expect(await Promise.race([peer.lost, lived])).toBe('codex_invalid_or_unbounded_stream')
+        expect(held).toBe(1)
+      },
+      {
+        streamLimit: Number.POSITIVE_INFINITY,
+        notification: (msg) => msg.method === 'life/done' && done(),
+        serverRequest: (msg, signal) => {
+          if (msg.method !== 'held') return Promise.reject(new ServerRequestRejected(-32601, 'no'))
+          held++
+          return new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(new ServerRequestRejected(-32000, 'end')))
+          )
+        },
+      }
+    )
   },
   processScenarioDeadline(4)
 )

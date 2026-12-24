@@ -242,6 +242,199 @@ it('refuses a review turn with a stale displayed target before recording review 
       .some((e) => ['input.accepted', 'review.submitted'].includes(e.type))
   ).toBe(false)
 })
+/** Moves the fixture to the workspace of a delegation that still runs. */
+async function delegate(s: Awaited<ReturnType<typeof setup>>) {
+  const { project_id } = (await s.request('workspace.get', { workspace_id: s.workspace_id })) as {
+    project_id: string
+  }
+  const grant = (await s.request('delegation.grant.create', {
+    parent_id: 'parent',
+    project_ids: [project_id],
+    allow_fake: true,
+  })) as { grant_id: string }
+  const child = (await s.request('delegation.create', {
+    grant_id: grant.grant_id,
+    delegation_key: 'task',
+    title: 'Child',
+    provider: 'fake',
+    text: 'work',
+    project_id,
+    base_ref: 'main',
+  })) as { session_id: string; delegation_id: string; workspace_id: string }
+  await s.core.resources.jobs.drain()
+  s.workspace_id = child.workspace_id
+  s.repo = (
+    (await s.request('workspace.get', { workspace_id: child.workspace_id })) as { path: string }
+  ).path
+  return child
+}
+/** A chat, and a review of one changed line in it whose snapshot is held until `go` is called. */
+async function slowReview(delegated = false) {
+  const s = await setup(!delegated)
+  const { session_id, delegation_id } = delegated
+    ? await delegate(s)
+    : ((await s.request('session.create', { workspace_id: s.workspace_id })) as {
+        session_id: string
+        delegation_id?: string
+      })
+  writeFileSync(join(s.repo, 'sample.txt'), 'one\nnew\nthree\n')
+  const snap = (await s.request('workspace.diff.capture', {
+    workspace_id: s.workspace_id,
+    mode: 'head',
+  })) as DiffSnapshot
+  const params = {
+    session_id,
+    observed_seq: 0,
+    anchors: [
+      {
+        node_id: s.core.node_id,
+        workspace_id: s.workspace_id,
+        diff_id: snap.diff_id,
+        path: 'sample.txt',
+        side: 'new',
+        start_line: 2,
+        end_line: 2,
+        context_hash: createHash('sha256').update('new').digest('hex'),
+        comment: 'Check this',
+      },
+    ],
+  }
+  let go!: () => void
+  const held = new Promise<void>((r) => (go = r))
+  const capture = s.core.resources.views.capture.bind(s.core.resources.views)
+  const spy = vi
+    .spyOn(s.core.resources.views, 'capture')
+    .mockImplementationOnce(async (...args) => {
+      await held
+      return capture(...args)
+    })
+  const review = (id: string) => {
+    const result = s.request('review.submit', params, id)
+    result.catch(() => {})
+    return result
+  }
+  const events = (type: string) => s.core.read(session_id, 0).filter((e) => e.type === type)
+  return {
+    ...s,
+    session_id,
+    delegation_id,
+    params,
+    review,
+    go,
+    events,
+    capturing: () => vi.waitFor(() => expect(spy).toHaveBeenCalled()),
+  }
+}
+/** The node ends while a request is still prepared; the next one opens the same state. */
+async function restart(s: { core: NodeCore; dir: string }) {
+  await s.core.resources.stop()
+  s.core.close()
+  cores.splice(cores.indexOf(s.core), 1)
+  const core = new NodeCore(join(s.dir, 'state'))
+  cores.push(core)
+  return core
+}
+it('refuses a review that was still being prepared when the owner stopped the chat', async () => {
+  const s = await slowReview()
+  const pending = s.review('slow')
+  await s.capturing()
+  await s.request('session.stop', { session_id: s.session_id })
+  s.go()
+  await expect(pending).rejects.toThrow('owner_restart_required')
+  expect(s.events('input.accepted')).toHaveLength(0)
+  expect(s.core.session(s.session_id).owner_stopped).toBe(true)
+  // The refusal is the receipt: asking again after a lost reply must not start it either.
+  await expect(s.review('slow')).rejects.toThrow('owner_restart_required')
+  expect(s.events('review.submitted')).toHaveLength(0)
+  // A review written after the Stop is the owner's leave to go on, as before.
+  expect(await s.review('fresh')).toMatchObject({ stale: [false] })
+  expect(s.core.session(s.session_id).owner_stopped).toBe(false)
+})
+it('refuses a review from before a Stop even after a later message started the chat again', async () => {
+  const s = await slowReview()
+  const pending = s.review('slow')
+  await s.capturing()
+  await s.request('session.stop', { session_id: s.session_id })
+  await s.request('session.send', { session_id: s.session_id, text: 'go on', observed_seq: 0 })
+  s.go()
+  await expect(pending).rejects.toThrow('owner_restart_required')
+  expect(s.events('input.accepted')).toHaveLength(1)
+})
+it('refuses a review sent again after a Stop while its first request is still prepared', async () => {
+  const s = await slowReview()
+  const first = s.review('slow')
+  await s.capturing()
+  await s.request('session.stop', { session_id: s.session_id })
+  await expect(s.review('slow')).rejects.toThrow('owner_restart_required')
+  s.go()
+  await expect(first).rejects.toThrow('owner_restart_required')
+  expect(s.events('input.accepted')).toHaveLength(0)
+})
+it.each([false, true])(
+  'refuses a review from before a Stop after a restart (chat started again: %s)',
+  async (again) => {
+    const s = await slowReview()
+    const pending = s.review('slow')
+    await s.capturing()
+    await s.request('session.stop', { session_id: s.session_id })
+    if (again)
+      await s.request('session.send', { session_id: s.session_id, text: 'go on', observed_seq: 0 })
+    const core = await restart(s)
+    s.go()
+    await expect(pending).rejects.toThrow()
+    const review = async (id: string, params: object = s.params) =>
+      core.request(s.actor, 'review.submit', params, id)
+    await expect(review('slow', { ...s.params, observed_seq: 1 })).rejects.toThrow(
+      'idempotency_mismatch'
+    )
+    await expect(review('slow')).rejects.toThrow('owner_restart_required')
+    await expect(review('slow')).rejects.toThrow('owner_restart_required')
+    expect(core.session(s.session_id).owner_stopped).toBe(!again)
+    const types = core.read(s.session_id, 0).map((e) => e.type)
+    expect(types.filter((t) => t === 'input.accepted')).toHaveLength(again ? 1 : 0)
+    expect(await review('fresh')).toMatchObject({ stale: [false] })
+  }
+)
+it('admits a review sent again after a restart when no Stop came', async () => {
+  const s = await slowReview()
+  const pending = s.review('slow')
+  await s.capturing()
+  const core = await restart(s)
+  s.go()
+  await expect(pending).rejects.toThrow()
+  expect(await core.request(s.actor, 'review.submit', s.params, 'slow')).toMatchObject({
+    stale: [false],
+  })
+})
+it.each([false, true])(
+  'refuses a review of a delegated chat that was cancelled while it was prepared (reopened: %s)',
+  async (reopened) => {
+    const s = await slowReview(true)
+    const { delegation_id } = s
+    const pending = s.review('slow')
+    await s.capturing()
+    await s.request('delegation.cancel', { delegation_id })
+    if (reopened)
+      await s.request('delegation.send', { delegation_id, text: 'go on', observed_seq: 0 })
+    const inputs = s.events('input.accepted').length
+    s.go()
+    await expect(pending).rejects.toThrow('owner_restart_required')
+    expect(s.events('input.accepted')).toHaveLength(inputs)
+    expect(await s.review('fresh')).toMatchObject({ stale: [false] })
+    expect(s.events('review.submitted')).toHaveLength(1)
+  }
+)
+it('admits a slow review when the interrupt that came meanwhile was refused', async () => {
+  const s = await slowReview()
+  const pending = s.review('slow')
+  await s.capturing()
+  await expect(
+    s.request('session.interrupt', { session_id: s.session_id, run_id: 'gone' })
+  ).rejects.toThrow('stale_revision')
+  s.go()
+  expect(await pending).toMatchObject({ stale: [false] })
+  expect(s.events('input.accepted')).toHaveLength(1)
+})
 it.each([1536, 2048])(
   'pages Git history by serialized bytes, including JSON escaping (%i repetitions)',
   async (repetitions) => {

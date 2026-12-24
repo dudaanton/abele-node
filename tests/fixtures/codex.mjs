@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic app-server double. No credentials, executable discovery or inference.
 import { createInterface } from 'node:readline'
+import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -75,6 +76,8 @@ const notify = (method, params) => send({ method, params })
 let thread,
   turn,
   waiting = false,
+  lived = 0,
+  longLife = mode.startsWith('long-life'),
   dynamicTools = []
 const said = (input) =>
   input.map((i) => (i.type === 'skill' ? `[skill ${i.name}]` : i.text)).join(' + ')
@@ -102,6 +105,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   const msg = JSON.parse(line),
     p = msg.params
   if (!msg.method) {
+    // One request after another, more of them over a life than may ever be open at once.
+    if (longLife && msg.error) {
+      if (lived < 4200) send({ id: `life-${lived++}`, method: 'unsupported', params: {} })
+      else {
+        // The one request that is still open, asked under the same id again.
+        if (mode === 'long-life-held') send({ id: 'held', method: 'held', params: {} })
+        notify('life/done', {})
+      }
+    }
     if (msg.id === 'obsidian-call') {
       appendFileSync(join(home, 'tool-responses.jsonl'), JSON.stringify(msg) + '\n')
       complete('completed', 'tool completed')
@@ -132,6 +144,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       platformOs: 'fixture',
     })
   } else if (msg.method === 'initialized') {
+    if (longLife) {
+      if (mode === 'long-life-held') send({ id: 'held', method: 'held', params: {} })
+      process.stderr.write('x'.repeat(1200 * 1024))
+      while (lived < 30) send({ id: `life-${lived++}`, method: 'unsupported', params: {} })
+    }
     if (mode === 'duplicate-response') reply(1, { token: 'never retain' })
     if (mode === 'invalid-utf8') process.stdout.write(Buffer.from([0xff, 10]))
     if (mode === 'truncated') {
@@ -276,6 +293,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     // A live session holds a turn open until it is steered or interrupted.
     if (mode === 'live' && said(p.input).includes('hold')) continue
     if (mode === 'live') {
+      // A tool that outlives the agent. It ends alone if a test fails.
+      if (said(p.input).includes('detach'))
+        spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], {
+          detached: true,
+          stdio: 'ignore',
+        }).unref()
       complete('completed', `heard: ${said(p.input)}`)
       continue
     }

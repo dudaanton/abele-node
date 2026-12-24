@@ -51,6 +51,26 @@ it('recovers a reparented marker-bearing fixture from the persisted scope even w
     rmSync(state, { recursive: true, force: true })
   }
 })
+it('recovers a run whose recorded process id now belongs to somebody else, and leaves them alone', async () => {
+  const state = mkdtempSync(resolve('.scratch/codex-scope-')),
+    scope = createProcessScope(state, randomUUID())
+  const stranger = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  })
+  const exited = new Promise((r) => stranger.once('exit', r))
+  try {
+    await new Promise((r) => stranger.once('spawn', r))
+    const actual = systemProcessProbe.identity(stranger.pid!)!
+    const recorded = { ...actual, fingerprint: 'utc:Thu Oct  8 13:00:00 2015' }
+    await new CodexProviderAdapter({ stateDir: state }).reconcile([recorded], scope.directory)
+    expect(systemProcessProbe.identity(stranger.pid!)).toEqual(actual)
+  } finally {
+    stranger.kill('SIGKILL')
+    await exited
+    rmSync(state, { recursive: true, force: true })
+  }
+})
 it('refuses malformed recovery markers rather than sweeping a broad or caller-supplied token', () => {
   const state = mkdtempSync(resolve('.scratch/codex-scope-'))
   try {

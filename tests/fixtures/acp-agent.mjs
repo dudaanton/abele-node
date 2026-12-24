@@ -4,6 +4,7 @@
 import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 
 const log = (entry) =>
   appendFileSync(
@@ -28,6 +29,30 @@ const loadSession = process.env.ACP_FAKE_NO_LOAD !== '1'
 
 async function prompt(sessionId, blocks) {
   const text = blocks.map((b) => b.text ?? '').join('\n')
+  if (text.includes('detach')) {
+    // A tool in a process group of its own, outside the agent's. It ends alone if a test fails.
+    const tool = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], {
+      detached: true,
+      stdio: 'ignore',
+    })
+    log({ tool: tool.pid })
+  }
+  if (text.includes('escape')) {
+    // A shell that starts a server in a session of its own and exits: nothing leads back to here.
+    const shell = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const tool = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { detached: true, stdio: 'ignore' })
+         process.stdout.write(String(tool.pid), () => process.exit(0))`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    )
+    let pid = ''
+    shell.stdout.on('data', (data) => (pid += data))
+    await new Promise((resolve) => shell.once('close', resolve))
+    log({ tool: Number(pid) })
+  }
   if (text.includes('wait')) {
     update(sessionId, {
       sessionUpdate: 'agent_message_chunk',
@@ -90,11 +115,10 @@ async function prompt(sessionId, blocks) {
 }
 
 const methods = {
-  initialize: () => ({
-    protocolVersion: 1,
-    agentCapabilities: { loadSession },
-    authMethods: [],
-  }),
+  initialize: async () => {
+    await new Promise((r) => setTimeout(r, Number(process.env.ACP_FAKE_INIT_MS ?? 0)))
+    return { protocolVersion: 1, agentCapabilities: { loadSession }, authMethods: [] }
+  },
   'session/new': () => ({
     sessionId: 'ses_' + randomUUID().replaceAll('-', ''),
     modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
@@ -132,6 +156,10 @@ process.stdin.on('data', (chunk) => {
       cancel?.()
       continue
     }
+    // An agent that never gets through its setup.
+    if (process.env.ACP_FAKE_SILENT === '1') continue
+    // One that never answers a single method.
+    if (message.method && message.method === process.env.ACP_FAKE_DEAF_TO) continue
     if (message.method && message.id !== undefined) {
       const handler = methods[message.method]
       if (!handler) {

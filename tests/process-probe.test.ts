@@ -27,7 +27,7 @@ it('treats a process macOS reports as exiting (state ?E) as still present', () =
   expect(systemProcessProbe.identity(29866)).toEqual({
     pid: 29866,
     group: 29771,
-    fingerprint: 'Mon Oct 19 14:07:31 2026',
+    fingerprint: 'utc:Mon Oct 19 14:07:31 2026',
   })
   ps.mockReturnValue({ status: 0, stdout: '29771 Q   Mon Oct 19 14:07:31 2026\n' })
   expect(() => systemProcessProbe.identity(29866)).toThrow('process_probe_unavailable')

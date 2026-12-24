@@ -2,6 +2,7 @@
 // spoken over whatever channel the worker has to the daemon (an IPC pipe or a session host).
 import { randomUUID } from 'node:crypto'
 import { ProcessSupervisor, type ProcessIdentity } from '@abele/provider-claude'
+import { markSeen } from './wire.js'
 import type { Ask, Answer } from './host.js'
 
 export type WorkerSend = (message: any) => void
@@ -12,7 +13,8 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
     string,
     { kind: string; evidence: ProcessIdentity; resolve(): void; reject(error: Error): void }
   >()
-  let groupClaims = 0
+  // Command groups open now: a long-lived worker runs any number of them over its life.
+  const openGroups = new Set<number>()
   async function register(kind: 'process_claim' | 'group_reaped', evidence: ProcessIdentity) {
     if (abort.aborted || !connected()) throw new Error('pi_parent_lost')
     const id = randomUUID()
@@ -38,18 +40,20 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
   }
   const groups = {
     claim: async (evidence: ProcessIdentity) => {
-      if (++groupClaims > 256) throw new Error('pi_process_limit')
+      if (openGroups.size >= 256) throw new Error('pi_process_limit')
+      openGroups.add(evidence.pid)
       // Register locally BEFORE awaiting the durable daemon acknowledgement.
       owned.set(evidence.pid, evidence)
       await register('process_claim', evidence)
     },
     reaped: async (evidence: ProcessIdentity) => {
+      // Refused at the limit: the daemon never heard of this group.
+      if (!openGroups.delete(evidence.pid)) return
       if (!abort.aborted) await register('group_reaped', evidence)
       for (const [pid, member] of owned) if (member.group === evidence.group) owned.delete(pid)
     },
   }
-  // Bounded by the supervisor's per-turn question limit; late answers to cancelled
-  // dialogs are ignored, never retargeted to a newer question or granted.
+  // Late answers to cancelled dialogs are ignored, never retargeted to a newer question or granted.
   const cancelled = new Set<string>()
   const debuggerPending = new Map<
     string,
@@ -113,7 +117,7 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
         const existed = pending.delete(id)
         signal.removeEventListener('abort', lost)
         if (existed && connected() && !abort.aborted) {
-          cancelled.add(id)
+          markSeen(cancelled, id)
           send({ kind: 'question_cancel', id })
         }
         resolve({ choice: 'deny', delivered: () => false })

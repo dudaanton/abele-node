@@ -153,3 +153,83 @@ it.each(['live', 'process_inventory_unavailable', 'process_identity_changed'])(
     }
   }
 )
+
+it('leaves a reused PID alone and still ends everything that is ours', async () => {
+  const p = (pid: number, group: number, fingerprint: string) => ({ pid, group, fingerprint })
+  const reusedLeader = p(99999990, 99999990, 'old-leader'),
+    reusedTool = p(99999991, 99999999, 'old-tool'),
+    moved = p(99999992, 99999999, 'moved'),
+    leader = p(99999999, 99999999, 'owned')
+  const running = new Map(
+    [
+      p(reusedLeader.pid, reusedLeader.pid, 'stranger'),
+      p(reusedTool.pid, 99999980, 'stranger'),
+      { ...moved, group: moved.pid }, // the tool made a group of its own after it was recorded
+      leader,
+    ].map((process) => [process.pid, process])
+  )
+  const kill = vi.spyOn(process, 'kill').mockImplementation((pid) => {
+    for (const member of [...running.values()])
+      if (pid === member.pid || pid === -member.group) running.delete(member.pid)
+    return true
+  })
+  try {
+    await ProcessSupervisor.cleanup([leader, reusedLeader, reusedTool, moved], 0, {
+      identity: (pid) => running.get(pid),
+      groupMembers: (of) => {
+        const actual = running.get(of.pid)
+        if (actual && actual.fingerprint !== of.fingerprint)
+          throw new Error('process_identity_changed')
+        return [...running.values()].filter((member) => member.group === of.group)
+      },
+    })
+    expect([...running.values()].map((member) => member.fingerprint)).toEqual([
+      'stranger',
+      'stranger',
+    ])
+    expect(kill.mock.calls.map(([pid]) => pid).sort()).toEqual([-leader.pid, -moved.pid].sort())
+  } finally {
+    kill.mockRestore()
+  }
+})
+
+it('never signals a group that took the number of one recorded before the machine started', async () => {
+  const recorded = { pid: 99999990, group: 99999990, fingerprint: 'utc:Thu Jan  1 10:00:00 2015' }
+  const stranger = { pid: 99999993, group: 99999990, fingerprint: 'stranger' }
+  const kill = vi.spyOn(process, 'kill').mockImplementation(() => true)
+  try {
+    await ProcessSupervisor.cleanup([recorded], 0, {
+      identity: (pid) => (pid === stranger.pid ? stranger : undefined),
+      groupMembers: () => [stranger],
+    })
+    expect(kill).not.toHaveBeenCalled()
+  } finally {
+    kill.mockRestore()
+  }
+})
+
+it('ends the rest before it reports a process it cannot tell apart', async () => {
+  const start = () =>
+    spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      stdio: 'ignore',
+    })
+  const children = [start(), start()]
+  const exited = children.map((child) => once(child, 'exit'))
+  try {
+    await Promise.all(children.map((child) => once(child, 'spawn')))
+    const [owned, other] = children.map((child) => systemProcessProbe.identity(child.pid!)!)
+    // The same moment as an earlier release would have written it in Nepal.
+    const at = new Date(Date.parse(other!.fingerprint.slice(4) + ' UTC') + 5.75 * 3_600_000)
+    const [day, date, month, year, time] = at.toUTCString().replace(',', '').split(' ')
+    const uncertain = { ...other!, fingerprint: `${day} ${month} ${date} ${time} ${year}` }
+    await expect(ProcessSupervisor.cleanup([owned!, uncertain], 10)).rejects.toThrow(
+      'process_identity_changed'
+    )
+    expect(systemProcessProbe.identity(owned!.pid)).toBeUndefined()
+    expect(systemProcessProbe.identity(other!.pid)).toEqual(other)
+  } finally {
+    for (const child of children) child.kill('SIGKILL')
+    await Promise.all(exited)
+  }
+})

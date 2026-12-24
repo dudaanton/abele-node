@@ -15,8 +15,14 @@ import {
   HOST_PROTOCOL,
   SESSION_HOST,
   ProcessSupervisor,
+  groupGone,
+  inheritedFingerprint,
+  observe,
+  recordedProcess,
+  sameProcess,
   type ProcessIdentity,
   type ProcessProbe,
+  type RecordedProcess,
 } from '@abele/provider-claude'
 import type {
   Answer,
@@ -25,7 +31,7 @@ import type {
   LiveSessionContext,
   LiveSessionSink,
 } from '@abele/provider-contract'
-import { LiveWorkerMessageSchema } from './wire.js'
+import { LiveWorkerMessageSchema, markSeen } from './wire.js'
 import { nodeToolFailure } from './tool-error.js'
 import type { HostConfiguration } from './sdk-runtime.js'
 
@@ -68,8 +74,13 @@ export async function startPiLiveSession(
       throw error
     }
   const abort = new AbortController()
-  const evidence = new Map<number, ProcessIdentity>()
+  // The host's inventory, and the command groups the worker claimed before the host saw them.
+  const evidence = new Map<number, ProcessIdentity>(),
+    claimed = new Map<number, ProcessIdentity>()
+  const owned = () => [...new Map([...evidence, ...claimed]).values()]
+  // `questions` holds what is open; `asked` keeps a replayed question from being put again.
   const questions = new Map<string, AbortController>(),
+    asked = new Set<string>(),
     answers = new Map<string, Answer>(),
     claims = new Set<string>(),
     debuggerCalls = new Map<string, AbortController>(),
@@ -104,7 +115,16 @@ export async function startPiLiveSession(
       host_token: hostToken,
       ...(childPid ? { child_pid: childPid } : {}),
     })
-  const persist = (list: ProcessIdentity[]) => {
+  let recorded = ''
+  const save = () => {
+    const current = JSON.stringify(owned())
+    if (current === recorded) return
+    sink.processes(owned(), true)
+    recorded = current
+  }
+  /** `complete`: the host's whole inventory, which replaces what it reported before. */
+  const persist = (records: RecordedProcess[], complete = false) => {
+    const list = records.map(recordedProcess)
     for (const p of list) {
       if (
         !Number.isSafeInteger(p.pid) ||
@@ -114,9 +134,10 @@ export async function startPiLiveSession(
         p.group < 2
       )
         throw new Error('invalid_worker_evidence')
-      evidence.set(p.pid, p)
     }
-    sink.processes(list)
+    if (complete) evidence.clear()
+    for (const p of list) evidence.set(p.pid, p)
+    save()
   }
   const ask = async (id: string, action: any) => {
     const question = new AbortController()
@@ -178,11 +199,13 @@ export async function startPiLiveSession(
       else pending?.reject(new Error(m.error ?? 'control_failed'))
     } else if (m.kind === 'question') {
       // Asked again by the worker after a takeover, or replayed from the host: once.
-      if (questions.has(m.id)) return
+      if (asked.has(m.id)) return
       if (questions.size >= 256) throw new Error('invalid_pi_approval')
+      markSeen(asked, m.id)
       void ask(m.id, { ...m.action, ttl_ms: m.action.ttl_ms ?? context.permission_ttl_ms })
     } else if (m.kind === 'question_cancel') {
       questions.get(m.id)?.abort()
+      questions.delete(m.id)
       answers.delete(m.id)
     } else if (m.kind === 'consume') {
       const answer = answers.get(m.id),
@@ -193,31 +216,42 @@ export async function startPiLiveSession(
         !!question &&
         !question.signal.aborted &&
         answer?.delivered() === true
+      questions.delete(m.id)
       write({ kind: 'confirmed', id: m.id, confirmed })
     } else if (m.kind === 'process_claim') {
       if (claims.has(m.id)) return
-      claims.add(m.id)
+      markSeen(claims, m.id)
       const p = m.evidence
       const actual = launch.probe.identity(p.pid)
+      // The worker writes the start as every release reads it, in the zone the node had then.
+      const verdict = actual && sameProcess(p, actual, () => inheritedFingerprint(actual))
       if (
         p.pid !== p.group ||
         p.pid === childPid ||
         p.pid === process.pid ||
         !actual ||
-        actual.group !== p.group ||
-        actual.fingerprint !== p.fingerprint
+        p.group !== actual.group ||
+        !(verdict === 'same' || (verdict === 'unknown' && /\d:\d\d:\d\d/.test(p.fingerprint)))
       )
         throw new Error('invalid_process_claim')
-      persist([p]) // committed before the shell may start in that group
+      claimed.set(p.pid, actual)
+      save() // committed before the shell may start in that group
       write({ kind: 'registered', id: m.id, confirmed: true })
     } else if (m.kind === 'group_reaped') {
       if (claims.has(m.id)) return
-      claims.add(m.id)
+      markSeen(claims, m.id)
       const p = m.evidence,
-        known = evidence.get(p.pid)
-      if (!known || known.fingerprint !== p.fingerprint || p.pid !== p.group)
+        known = claimed.get(p.pid) ?? evidence.get(p.pid)
+      if (
+        p.pid !== p.group ||
+        (known && sameProcess(p, known, () => inheritedFingerprint(known)) === 'replaced')
+      )
         throw new Error('invalid_group_release')
-      if (launch.probe.groupMembers(p).length) throw new Error('process_cleanup_unconfirmed')
+      // The host may have dropped it already: what matters is that nothing of it runs.
+      if (!groupGone(p, launch.probe)) throw new Error('process_cleanup_unconfirmed')
+      claimed.delete(p.pid)
+      evidence.delete(p.pid)
+      save()
       write({ kind: 'registered', id: m.id, confirmed: true })
     } else if (m.kind === 'debugger_call') {
       if (debuggerCalls.has(m.id)) return
@@ -245,9 +279,9 @@ export async function startPiLiveSession(
       }
       let confirmed = false
       try {
-        if (hostPid && !evidence.has(hostPid) && launch.probe.identity(hostPid))
+        if (hostPid && !evidence.has(hostPid) && (await observe(launch.probe)).identity(hostPid))
           throw new Error('worker_identity_unconfirmed')
-        await ProcessSupervisor.cleanup([...evidence.values()], 500, launch.probe)
+        await ProcessSupervisor.cleanup(owned(), 500, launch.probe)
         cleanupRunIpc(dir)
         confirmed = true
       } catch {}
@@ -303,7 +337,7 @@ export async function startPiLiveSession(
   }
   const onHost = (m: any) => {
     if (m?.kind === 'attached' && m.version === HOST_PROTOCOL && Array.isArray(m.inventory)) {
-      persist(m.inventory)
+      persist(m.inventory, true)
       if (m.child && Number.isSafeInteger(m.child.pid)) childPid = m.child.pid
       attached = true
       for (const line of backlog.splice(0)) hostSend({ kind: 'write', line })
@@ -315,7 +349,7 @@ export async function startPiLiveSession(
         started = true
         resolveStarted()
       }
-    } else if (m?.kind === 'inventory' && Array.isArray(m.evidence)) persist(m.evidence)
+    } else if (m?.kind === 'inventory' && Array.isArray(m.evidence)) persist(m.evidence, true)
     else if (
       m?.kind === 'stdout' &&
       Number.isSafeInteger(m.offset) &&

@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -300,6 +301,135 @@ it('discards only confirmed paths from an unchanged observation', async () => {
       confirmed: true,
     })
   ).rejects.toThrow('stale_revision')
+})
+
+async function discard(
+  s: Awaited<ReturnType<typeof setup>>,
+  paths: string[],
+  extra: Record<string, unknown> = { include_staged: true }
+) {
+  const observed = await s.request('repository.v1.observe', { worktree_id: s.root })
+  return s.request('repository.v1.git.discard', {
+    worktree_id: s.root,
+    paths,
+    expected_observation_id: observed.revision.observation_id,
+    confirmed: true,
+    ...extra,
+  })
+}
+it('discards a new file edited after it was staged, together with a modified one', async () => {
+  const s = await setup()
+  writeFileSync(join(s.folder, 'fresh'), 'staged\n')
+  git(s.folder, 'add', 'fresh')
+  writeFileSync(join(s.folder, 'fresh'), 'edited later\n')
+  writeFileSync(join(s.folder, 'sample'), 'edited\n')
+  const result = await discard(s, ['sample', 'fresh'])
+  expect(result).toMatchObject({ state: 'applied', discarded: ['sample', 'fresh'] })
+  expect(existsSync(join(s.folder, 'fresh'))).toBe(false)
+  expect(git(s.folder, 'status', '--porcelain')).toBe('')
+})
+it('checks every path of a discard before it changes the first one', async () => {
+  const s = await setup()
+  writeFileSync(join(s.folder, 'fresh'), 'staged\n')
+  git(s.folder, 'add', 'fresh')
+  rmSync(join(s.folder, 'fresh'))
+  mkdirSync(join(s.folder, 'fresh'))
+  writeFileSync(join(s.folder, 'fresh', 'only-copy'), 'mine\n')
+  writeFileSync(join(s.folder, 'sample'), 'edited\n')
+  await expect(discard(s, ['sample', 'fresh'])).rejects.toThrow('unsafe_path')
+  expect(readFileSync(join(s.folder, 'sample'), 'utf8')).toBe('edited\n')
+  expect(readFileSync(join(s.folder, 'fresh', 'only-copy'), 'utf8')).toBe('mine\n')
+  expect(git(s.folder, 'diff', '--cached', '--name-only')).toBe('fresh')
+})
+it('undoes a staged rename: the old file comes back and the new one goes', async () => {
+  const s = await setup()
+  git(s.folder, 'mv', 'sample', 'renamed')
+  writeFileSync(join(s.folder, 'renamed'), 'one\ntwo\nthree\nfour\n')
+  const result = await discard(s, ['renamed'])
+  expect(result).toMatchObject({ state: 'applied', discarded: ['renamed'] })
+  expect(readFileSync(join(s.folder, 'sample'), 'utf8')).toBe('one\ntwo\nthree\n')
+  expect(existsSync(join(s.folder, 'renamed'))).toBe(false)
+  expect(git(s.folder, 'status', '--porcelain')).toBe('')
+})
+it('undoes a rename that changes only the case of a name', async () => {
+  const s = await setup()
+  git(s.folder, 'mv', 'sample', 'Sample')
+  await discard(s, ['Sample'])
+  expect(readdirSync(s.folder).sort()).toEqual(['.git', 'sample'])
+  expect(git(s.folder, 'status', '--porcelain')).toBe('')
+})
+it('refuses to undo a rename over a new file at the old path, unless that is discarded too', async () => {
+  const s = await setup()
+  git(s.folder, 'mv', 'sample', 'renamed')
+  writeFileSync(join(s.folder, 'sample'), 'only copy\n')
+  const refused = await discard(s, ['renamed'])
+  expect(refused).toMatchObject({ state: 'failed', message: expect.stringContaining('sample') })
+  expect(readFileSync(join(s.folder, 'sample'), 'utf8')).toBe('only copy\n')
+  expect(existsSync(join(s.folder, 'renamed'))).toBe(true)
+  expect(await discard(s, ['renamed', 'sample'])).toMatchObject({ state: 'applied' })
+  expect(git(s.folder, 'status', '--porcelain')).toBe('')
+})
+it('explains why a file removed only from the index cannot be discarded', async () => {
+  const s = await setup()
+  git(s.folder, 'rm', '-q', '--cached', 'sample')
+  writeFileSync(join(s.folder, 'sample'), 'only copy\n')
+  for (const extra of [{}, { include_staged: true }])
+    expect(await discard(s, ['sample'], extra)).toMatchObject({
+      state: 'failed',
+      code: 'git_failed',
+      message: expect.stringContaining('sample'),
+    })
+  expect(readFileSync(join(s.folder, 'sample'), 'utf8')).toBe('only copy\n')
+  expect(git(s.folder, 'diff', '--cached', '--name-status')).toBe('D\tsample')
+})
+it('keeps a file that appears at the old path while a rename is undone', async () => {
+  const s = await setup()
+  git(s.folder, 'mv', 'sample', 'renamed')
+  const service = s.core.resources.repositoryGit
+  const run = service.git.bind(service)
+  vi.spyOn(service, 'git').mockImplementation(async (target, args, options) => {
+    const result = await run(target, args, options)
+    if (args[0] === 'rm') writeFileSync(join(s.folder, 'sample'), 'only copy\n')
+    return result
+  })
+  expect(await discard(s, ['renamed'])).toMatchObject({
+    state: 'failed',
+    code: 'git_failed',
+    message: expect.stringContaining('sample'),
+  })
+  expect(readFileSync(join(s.folder, 'sample'), 'utf8')).toBe('only copy\n')
+})
+it('refuses to restore a file over something the change does not show', async () => {
+  const s = await setup()
+  mkdirSync(join(s.folder, 'nested'))
+  writeFileSync(join(s.folder, 'nested', 'file'), 'nested\n')
+  writeFileSync(join(s.folder, 'secret'), 'committed\n')
+  git(s.folder, 'add', '.')
+  git(s.folder, 'commit', '-qm', 'more')
+  // A deleted file whose name is now a folder, one whose folder is now a file, and one that
+  // left the index and is ignored: git would replace all three.
+  rmSync(join(s.folder, 'sample'))
+  mkdirSync(join(s.folder, 'sample'))
+  writeFileSync(join(s.folder, 'sample', 'mine'), 'only copy\n')
+  rmSync(join(s.folder, 'nested'), { recursive: true })
+  writeFileSync(join(s.folder, 'nested'), 'only copy\n')
+  git(s.folder, 'rm', '-q', '--cached', 'secret')
+  writeFileSync(join(s.folder, '.git', 'info', 'exclude'), 'secret\n')
+  writeFileSync(join(s.folder, 'secret'), 'only copy\n')
+  writeFileSync(join(s.folder, 'other'), 'untracked\n')
+  for (const path of ['sample', 'nested/file', 'secret'])
+    expect(await discard(s, ['other', path])).toMatchObject({
+      state: 'failed',
+      code: 'git_failed',
+      message: expect.stringContaining(path),
+    })
+  for (const path of ['sample/mine', 'nested', 'secret'])
+    expect(readFileSync(join(s.folder, path), 'utf8')).toBe('only copy\n')
+  expect(existsSync(join(s.folder, 'other'))).toBe(true)
+  // What git left empty is restored as before.
+  rmSync(join(s.folder, 'nested'))
+  expect(await discard(s, ['nested/file'])).toMatchObject({ state: 'applied' })
+  expect(readFileSync(join(s.folder, 'nested', 'file'), 'utf8')).toBe('nested\n')
 })
 
 it('updates from base like Orca (fetch, then rebase), reports conflicts as data and aborts or continues', async () => {

@@ -3,7 +3,12 @@
 // output from the SDK or an extension goes to stderr.
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
-import { descendants } from '@abele/provider-claude'
+import {
+  descendants,
+  inheritedFingerprint,
+  stillOwned,
+  systemProcessProbe,
+} from '@abele/provider-claude'
 import { LiveParentMessageSchema, LiveConfigurationSchema } from './wire.js'
 import type { PiEvent } from './host.js'
 import { managedBashOperations } from './processes.js'
@@ -17,6 +22,12 @@ const abort = new AbortController()
 let open = true
 function send(message: any): void {
   if (!open) throw new Error('pi_parent_lost')
+  // The node that answers may be of an earlier release, which takes these three fields only.
+  if (message.evidence)
+    message = {
+      ...message,
+      evidence: { ...message.evidence, fingerprint: inheritedFingerprint(message.evidence) },
+    }
   const line = JSON.stringify(message)
   if (Buffer.byteLength(line) > 1024 * 1024) throw new Error('pi_output_limit')
   write(line + '\n')
@@ -63,7 +74,9 @@ process.once('SIGTERM', () => void stop())
 process.once('SIGINT', () => void stop())
 const inventory = setInterval(() => {
   try {
-    for (const p of descendants(process.pid)) core.owned.set(p.pid, p)
+    const owned = stillOwned([...core.owned.values()], descendants(process.pid), systemProcessProbe)
+    core.owned.clear()
+    for (const p of owned) core.owned.set(p.pid, p)
   } catch {
     void stop()
   }

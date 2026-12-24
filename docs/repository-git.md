@@ -46,25 +46,44 @@ Paths are worktree-relative; absolute paths, `..`, `.git` components, empty segm
 are refused. They are passed after `--` with literal pathspecs, so a name like `-n` or `*` is a
 file name, never an option or a pattern.
 
-| Method              | Parameters                                                         | Result                                                                         |
-| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| `stage` / `unstage` | `expected_head`, `paths` or `all: true`                            | `{ state: 'applied', head }`                                                   |
-| `discard`           | `paths`, `expected_observation_id`, `include_staged?`, `confirmed` | `{ state: 'applied', head, discarded }`                                        |
-| `commit`            | `expected_head`, `message`                                         | `{ state: 'committed', commit, parent, author }`                               |
-| `update`            | `expected_head`, `base_ref?`                                       | `updated` / `conflicts`                                                        |
-| `continue`          | `operation: 'rebase' \| 'merge'`                                   | `continued` / `conflicts`                                                      |
-| `abort`             | `operation`                                                        | `aborted` / `not_in_progress`                                                  |
-| `push`              | `expected_head`, `remote?`, `force_with_lease?`                    | `{ state: 'pushed', remote, branch, upstream, set_upstream, commit }`          |
-| `fetch`             | `remote?`, `prune?`                                                | `{ state: 'fetched', remote, pruned, updated, removed, upstream }`             |
-| `create_branch`     | `name`, `start_point`, `switch?`, `expected_head?`                 | `{ state: 'created', branch, commit, switched, head }`                         |
-| `info`              | worktree                                                           | branch, upstream with ahead/behind, operation, remotes, default branch, author |
+| Method          | Parameters                                                         | Result                                                                         |
+| --------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `stage`         | `expected_head`, `paths` or `all: true`                            | `{ state: 'applied', head }`                                                   |
+| `unstage`       | as `stage`, `expected_observation_id?`                             | `{ state: 'applied', head }`                                                   |
+| `discard`       | `paths`, `expected_observation_id`, `include_staged?`, `confirmed` | `{ state: 'applied', head, discarded }`                                        |
+| `commit`        | `expected_head`, `message`, `expected_observation_id?`             | `{ state: 'committed', commit, parent, author }`                               |
+| `update`        | `expected_head`, `base_ref?`                                       | `updated` / `conflicts`                                                        |
+| `continue`      | `operation: 'rebase' \| 'merge'`                                   | `continued` / `conflicts`                                                      |
+| `abort`         | `operation`                                                        | `aborted` / `not_in_progress`                                                  |
+| `push`          | `expected_head`, `remote?`, `force_with_lease?`                    | `{ state: 'pushed', remote, branch, upstream, set_upstream, commit }`          |
+| `fetch`         | `remote?`, `prune?`                                                | `{ state: 'fetched', remote, pruned, updated, removed, upstream }`             |
+| `create_branch` | `name`, `start_point`, `switch?`, `expected_head?`                 | `{ state: 'created', branch, commit, switched, head }`                         |
+| `info`          | worktree                                                           | branch, upstream with ahead/behind, operation, remotes, default branch, author |
 
 **Discard** is destructive. The client sets `confirmed: true` only after the user confirmed
 those paths, and passes the `observation_id` of the observation the user looked at. Each path
-must be a change in that observation and unchanged since (its file, status and HEAD); other
-paths may change meanwhile. Tracked files are restored from the index, or from HEAD with
-`include_staged`, which also removes files only the index added. Untracked files are deleted;
-folders and paths through symlinks are refused. Conflicted paths fail with `conflicted`.
+must be a change in that observation and unchanged since (its file, status, staged content
+and mode, and HEAD), else `stale_revision`; other paths may change meanwhile. Tracked files
+are restored from the index, or from HEAD with `include_staged`, which also removes files
+only the index added and undoes staged renames: the old path comes back from HEAD and the
+new one is removed. Untracked files are deleted; folders and paths through symlinks are
+refused. Conflicted paths fail with `conflicted`.
+
+Every path is checked before the first one changes. If restoring a file would replace something
+the change does not show (a folder or an ignored file now under its name, a new file at the old
+path of a rename), the whole discard fails with `git_failed`, `message` names both paths and
+nothing is touched. The same goes for a file removed from the index but still on disk: unstage the
+removal first. The old path of a rename is checked again right before it comes back; if a file
+appeared there meanwhile, that file stays and the discard fails, with the new path already gone.
+Files to delete are checked again after the others were restored: if one changed meanwhile, on disk
+or in the index, none of them is deleted and the discard fails, naming it.
+
+**Unstage** drops the staged version, and **commit** records it. With only `expected_head` they take
+whatever is staged by then, which another git client or an agent may have replaced. A node that
+advertises `repository_git_observed_v1` also accepts `expected_observation_id`, the observation the
+user looked at: if the staged changes in it (for `unstage`, those under `paths`) are not exactly
+the ones staged now, with the same content and modes, the write is refused with `stale_revision`.
+Older nodes refuse the parameter as `invalid_params`.
 
 **Commit** records staged changes only. Author and committer come from the git configuration
 of that worktree (repository, then user configuration); the node never invents an identity
@@ -79,6 +98,9 @@ already in progress are refused before anything runs. On conflicts the rebase st
 progress and the result lists the conflicted paths (also in `git.info`); resolve, stage, then
 `continue`, or `abort`. A rebase that stops for any other reason is aborted before the node
 answers, so the worktree is either updated, stopped at reported conflicts, or as it was.
+Git would replace an ignored file (a local `.env`) with one the base or a replayed commit adds;
+the node fails with `update_failed` instead and `message` names the file. It fails the same way
+when another branch or commit is checked out here during the fetch.
 
 **Push** sends the current branch to the branch of the same name. The remote is the
 upstream's, else `remote`, else the only remote, else `origin`; a missing upstream is set.
@@ -99,15 +121,16 @@ never prunes unless the request says `prune: true`, even when the repository set
 ahead/behind, the same shape as `info`. Failures: `no_remote`, `remote_required`,
 `auth_failed`, `remote_unreachable`, `fetch_failed`.
 
-**Create branch** makes `refs/heads/<name>` at `start_point` (a full commit id that must exist,
-else `commit_not_found`). The name is checked with `git check-ref-format` as
+**Create branch** makes `refs/heads/<name>` at `start_point` (a full commit id that must
+exist, else `commit_not_found`). The name is checked with `git check-ref-format` as
 `refs/heads/<name>`; `HEAD`, `@` and anything it refuses fail with `invalid_branch_name`, a
 leading `-` is refused by the schema. An existing name (or one inside an existing branch's
-path) is `branch_exists`; the ref is created only if it still does not exist. With
-`switch: true` and `expected_head` the worktree then switches to it, which needs no tracked
-changes (untracked files are fine unless the switch would overwrite one) and no operation in
-progress; worktrees the node manages keep their branch (`managed_branch`). If git refuses the
-switch, the new branch is removed again and the result is `switch_failed` with git's words.
+path) is `branch_exists`; the ref is created only if it still does not exist. With `switch:
+true` and `expected_head` the worktree then switches to it, which needs no tracked changes
+(untracked and ignored files are fine unless the switch would overwrite one) and no
+operation in progress; worktrees the node manages keep their branch (`managed_branch`). If
+git refuses the switch, the new branch is removed again and the result is `switch_failed`
+with git's words.
 
 **Info** reports remote URLs without user names or passwords for http(s), and recognises a
 hosted repository (`forge: { kind: 'github' | 'gitlab' | 'other', host, owner, name }`) so a

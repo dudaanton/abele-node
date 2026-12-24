@@ -4,9 +4,12 @@ import websocket from '@fastify/websocket'
 import { createServer, createConnection, type Server } from 'node:net'
 import {
   chmodSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   writeFileSync,
   unlinkSync,
   rmSync,
@@ -22,7 +25,13 @@ import {
   PiProviderAdapter,
   CodexProviderAdapter,
   AcpProviderAdapter,
+  CleanupUnconfirmed,
+  CHECKOUT_GRACE_MS,
+  SHUTDOWN_MS,
+  Shutdown,
   canonicalStateDir,
+  processStart,
+  processReplaced,
   type LiveOptions,
 } from '@abele/node-core'
 import type { CodexOptions } from '@abele/provider-codex'
@@ -36,6 +45,7 @@ import type WebSocket from 'ws'
 import { z } from 'zod'
 import { TailscaleServeManager, FileServeOwnershipStore, tailscaleRunner } from './tailscale.js'
 import { Id, FingerprintSchema } from '@abele/channel-protocol'
+import { databaseInUse, ownState } from './state-owner.js'
 import {
   PairedListenerSchema,
   pairedAdmission,
@@ -49,6 +59,7 @@ export { TailscaleServeManager } from './tailscale.js'
 export function readRuntime(dir: string):
   | {
       pid: number
+      start_identity?: string
       port?: number
       node_id?: string
       node_name?: string
@@ -64,6 +75,7 @@ export function readRuntime(dir: string):
     dir = canonicalStateDir(dir)
     const value = JSON.parse(readFileSync(join(dir, 'daemon.lock'), 'utf8')) as {
       pid: number
+      start_identity?: string
       port?: number
       node_id?: string
       node_name?: string
@@ -76,9 +88,34 @@ export function readRuntime(dir: string):
     }
     if (!Number.isSafeInteger(value.pid) || value.pid < 1) return
     process.kill(value.pid, 0)
+    if (processReplaced(value.pid, value.start_identity)) return
     return value
   } catch {
     return
+  }
+}
+/** Write the lock beside its place first: a full disk or a crash leaves the previous one whole. */
+function replaceLock(dir: string, record: object) {
+  const path = join(dir, 'daemon.lock'),
+    next = path + '.next'
+  try {
+    writeFileSync(next, JSON.stringify(record), { mode: 0o600 })
+    renameSync(next, path)
+  } catch (error) {
+    rmSync(next, { force: true })
+    throw error
+  }
+}
+/** Create the lock, or leave nothing: an empty one would block every later start. */
+function createLock(path: string, record: object) {
+  const fd = openSync(path, 'wx', 0o600)
+  try {
+    writeFileSync(fd, JSON.stringify(record))
+  } catch (error) {
+    unlinkSync(path)
+    throw error
+  } finally {
+    closeSync(fd)
   }
 }
 export function takeLock(dir: string): () => void {
@@ -86,36 +123,60 @@ export function takeLock(dir: string): () => void {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const path = join(dir, 'daemon.lock')
-  for (let i = 0; i < 2; i++) {
-    try {
-      writeFileSync(path, JSON.stringify({ pid: process.pid }), { flag: 'wx', mode: 0o600 })
-      return () => {
-        try {
-          const lock = JSON.parse(readFileSync(path, 'utf8')) as { pid: number }
-          if (lock.pid === process.pid) unlinkSync(path)
-        } catch {}
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      if (readRuntime(dir)) throw new ChannelError('already_running')
-      // An unreadable or half-written owner record is never proof that its owner died.
-      let pid: number
+  // Taken before the record is read: two starts never judge the same record at once.
+  const disown = ownState(dir)
+  try {
+    for (let i = 0; i < 2; i++) {
       try {
-        pid = (JSON.parse(readFileSync(path, 'utf8')) as { pid: number }).pid
-      } catch {
-        throw new ChannelError('lock_needs_doctor')
+        createLock(path, { pid: process.pid, start_identity: processStart(process.pid) })
+        return () => {
+          try {
+            const lock = JSON.parse(readFileSync(path, 'utf8')) as { pid: number }
+            if (lock.pid === process.pid) unlinkSync(path)
+          } catch {}
+          disown()
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        removeDeadLock(dir, path)
       }
-      if (!Number.isSafeInteger(pid) || pid < 1) throw new ChannelError('lock_needs_doctor')
-      try {
-        process.kill(pid, 0)
-        throw new ChannelError('already_running')
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e
-      }
-      unlinkSync(path)
     }
+    throw new ChannelError('already_running')
+  } catch (error) {
+    disown()
+    throw error
   }
-  throw new ChannelError('already_running')
+}
+/** Only for the owner of the state folder: any record there is of a dead daemon, or of a release
+ * that knows no other lock than the record. */
+function removeDeadLock(dir: string, path: string) {
+  // An unreadable or half-written owner record is never proof that its owner died.
+  let record: string, pid: number, start: unknown
+  try {
+    record = readFileSync(path, 'utf8')
+    const owner = JSON.parse(record) as { pid: number; start_identity?: unknown }
+    pid = owner.pid
+    start = owner.start_identity
+  } catch {
+    throw new ChannelError('lock_needs_doctor')
+  }
+  if (!Number.isSafeInteger(pid) || pid < 1) throw new ChannelError('lock_needs_doctor')
+  // A container gives every start the same PID, so its own says nothing about the owner.
+  if (pid !== process.pid) {
+    let refused: unknown
+    try {
+      process.kill(pid, 0)
+      refused = new ChannelError('already_running')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ESRCH') refused = e
+    }
+    if (refused && !processReplaced(pid, start)) throw refused
+  }
+  // Without a start it can be an older release, alive in another container on this volume.
+  if (typeof start !== 'string' && databaseInUse(dir)) throw new ChannelError('already_running')
+  // An older release may have reclaimed it meanwhile: only the record judged dead is removed.
+  if (readFileSync(path, 'utf8') !== record) throw new ChannelError('already_running')
+  unlinkSync(path)
 }
 class WsTransport implements RecordTransport {
   private queue = new RecordQueue()
@@ -320,21 +381,48 @@ export async function startDaemon(
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let controlDirectory: string | undefined
-  const stop = async () => {
+  const stop = async (limitMs = SHUTDOWN_MS) => {
     if (stopped) return
     stopped = true
     if (timer) clearInterval(timer)
     for (const socket of sockets) socket.terminate()
-    await Promise.all([app.close(), pairedApp.close()])
-    await Promise.allSettled([...channels])
+    // The service manager kills a node that takes longer, so all phases share one deadline. None
+    // may leave the database open and the lock taken, neither by failing nor by never answering.
+    const shutdown = new Shutdown(limitMs)
+    // From the start, so that no git write begins now; the resources phase waits for the rest.
+    void core?.resources.repositoryGit.stop(shutdown)
+    let failed: { error: unknown } | undefined
+    const phase = async (name: string, share: number, work: () => unknown) => {
+      try {
+        await shutdown.phase(name, share, work)
+      } catch (error) {
+        if (error instanceof CleanupUnconfirmed) console.error(error.message)
+        else failed ??= { error }
+      }
+    }
+    await phase('listeners', 0.05, () => Promise.all([app.close(), pairedApp.close()]))
+    // Requests in flight finish first, but a large checkout must not outlast the service manager.
+    const late = setTimeout(
+      () => core?.resources.git.interruptCheckouts(),
+      Math.min(CHECKOUT_GRACE_MS, shutdown.left(0.4))
+    )
+    await phase('requests', 0.5, () => Promise.allSettled([...channels]))
+    clearTimeout(late)
     // A restart or an update leaves long-lived sessions running; the next node adopts them.
-    await core?.execution.stop({ keepLive: claudeOptions.detachedMs !== 0 })
-    await execution
-    await core?.resources.stop()
-    if (ipc) await new Promise<void>((r) => ipc!.close(() => r()))
+    // What cannot be confirmed gone stays recorded, and the next start retries it.
+    await phase('processes', 0.83, () =>
+      core?.execution.stop({ keepLive: claudeOptions.detachedMs !== 0, shutdown })
+    )
+    await phase('queue', 0.83, () => execution?.catch(() => {}))
+    await phase('resources', 0.97, () => core?.resources.stop(shutdown))
+    await phase('control socket', 0.98, () => ipc && new Promise((r) => ipc!.close(r)))
     if (controlDirectory) rmSync(controlDirectory, { recursive: true, force: true })
-    core?.close()
-    release()
+    try {
+      core?.close()
+    } finally {
+      release()
+    }
+    if (failed) throw failed.error
   }
   try {
     const codex = new CodexProviderAdapter({ ...codexOptions, stateDir: dir })
@@ -350,7 +438,7 @@ export async function startDaemon(
       live: liveOptions,
     })
     await core.resources.ready
-    await core.execution.reconcile()
+    await core.execution.reconcile({ quarantine: true })
     await app.register(websocket, {
       options: { maxPayload: LIMITS.record_bytes, perMessageDeflate: false },
     })
@@ -454,9 +542,7 @@ export async function startDaemon(
               const report = codex.capabilities()
               const lock = readRuntime(dir)
               if (!lock || lock.pid !== process.pid) throw new Error('daemon_lock_changed')
-              writeFileSync(join(dir, 'daemon.lock'), JSON.stringify({ ...lock, codex: report }), {
-                mode: 0o600,
-              })
+              replaceLock(dir, { ...lock, codex: report })
               socket.end(JSON.stringify({ result: report }))
             } else if (serve.success) {
               if (!paired || !pairedPort) throw new Error('paired_listener_required')
@@ -492,22 +578,19 @@ export async function startDaemon(
         JSON.parse(readFileSync(join(runtimeRoot, 'package.json'), 'utf8')) as { version: string }
       ).version,
     }
-    writeFileSync(
-      join(dir, 'daemon.lock'),
-      JSON.stringify({
-        pid: process.pid,
-        runtime,
-        port: address.port,
-        node_id: core.node_id,
-        node_name: hostname(),
-        claude: core.execution.capabilities(),
-        pi: core.execution.capabilities('pi'),
-        codex: core.execution.capabilities('codex'),
-        control_socket: socketPath,
-        ...(paired ? { paired: { ...paired, backend_port: pairedPort } } : {}),
-      }),
-      { mode: 0o600 }
-    )
+    replaceLock(dir, {
+      pid: process.pid,
+      start_identity: processStart(process.pid),
+      runtime,
+      port: address.port,
+      node_id: core.node_id,
+      node_name: hostname(),
+      claude: core.execution.capabilities(),
+      pi: core.execution.capabilities('pi'),
+      codex: core.execution.capabilities('codex'),
+      control_socket: socketPath,
+      ...(paired ? { paired: { ...paired, backend_port: pairedPort } } : {}),
+    })
     timer = setInterval(() => {
       try {
         core!.tick()
@@ -522,16 +605,14 @@ export async function startDaemon(
               execution = undefined
             })
         }
-        if (!jobs) {
-          jobs = core!.resources.jobs.drain()
-          void jobs
-            .catch(() => {
-              console.error('provisioning paused: inspect durable jobs and restart')
-              if (timer) clearInterval(timer)
-            })
-            .finally(() => {
-              jobs = undefined
-            })
+        // Also while jobs run: a slow checkout must not hold back one requested since.
+        const provisioning = core!.resources.jobs.drain()
+        if (jobs !== provisioning) {
+          jobs = provisioning
+          void jobs.catch(() => {
+            console.error('provisioning paused: inspect durable jobs and restart')
+            if (timer) clearInterval(timer)
+          })
         }
       } catch {
         console.error('storage_unavailable: execution paused until restart')

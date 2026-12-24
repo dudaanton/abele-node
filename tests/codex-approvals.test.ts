@@ -224,3 +224,36 @@ it('aggregates bounded questions, retains descriptions/free text and cancels wit
     s.close()
   }
 })
+it('keeps asking the owner however many requests a long session has had', async () => {
+  const s = setup()
+  const signal = new AbortController().signal
+  try {
+    for (let id = 0; id < 4200; id++)
+      expect(await s.bridge.handle(s.request(id), signal)).toEqual({ decision: 'accept' })
+    expect(s.asks).toHaveLength(4200)
+    // One that was answered a moment ago is still not answered twice.
+    expect(await s.bridge.handle(s.request(4199), signal)).toEqual({ decision: 'decline' })
+  } finally {
+    s.close()
+  }
+})
+it('declines a second request with the id of a question that is still open', async () => {
+  let open = true
+  let answer!: (answer: any) => void
+  const s = setup(() => {
+    if (!open) return { choice: 'allow', delivered: () => true }
+    open = false
+    return new Promise((resolve) => (answer = resolve))
+  })
+  const signal = new AbortController().signal
+  try {
+    const first = s.bridge.handle(s.request(0), signal)
+    for (let id = 1; id < 4200; id++) await s.bridge.handle(s.request(id), signal)
+    expect(await s.bridge.handle(s.request(0), signal)).toEqual({ decision: 'decline' })
+    expect(s.asks).toHaveLength(4200)
+    answer({ choice: 'allow', delivered: () => true })
+    expect(await first).toEqual({ decision: 'accept' })
+  } finally {
+    s.close()
+  }
+})

@@ -226,6 +226,13 @@ export class LocalChannelConnector implements ChannelConnector {
   }
 }
 
+/** Above what the node itself allows a git write: a fetch, a rebase and undoing it. A shorter wait
+ * would call a push that is still running uncertain; a dead connection ends the wait anyway. */
+const GIT_WRITE_MS = 6 * 60_000
+/** Above what the node allows the deletion of a worktree: 15 seconds to get its turn, ten minutes
+ * of git, five seconds to stop it and 15 to look at what is left, and reading a large folder. */
+const WORKTREE_DELETE_MS = 12 * 60_000
+
 export class RequestChannel {
   /** Host policy, evaluated at the deadline, not cached at connection admission. */
   static backgroundActive: () => boolean = () => false
@@ -329,9 +336,13 @@ export class RequestChannel {
       const ms =
         longPoll > 0 && Number.isFinite(longPoll)
           ? Math.max(5000, Math.min(60000, longPoll) + 5000)
-          : /^(project|workspace|review)\./.test(method)
-            ? 30000
-            : 5000
+          : /^repository\.v1\.git\.(?!info$)/.test(method)
+            ? GIT_WRITE_MS
+            : method === 'repository.v1.worktree.delete'
+              ? WORKTREE_DELETE_MS
+              : /^(project|workspace|review)\./.test(method)
+                ? 30000
+                : 5000
       let due = Date.now() + ms
       const expire = () => {
         const pending = this.pending.get(request_id)

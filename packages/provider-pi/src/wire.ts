@@ -1,5 +1,10 @@
 import { z } from 'zod'
 const id = z.string().min(1).max(128)
+/** Ids already handled, for as long as a replay or a late answer can still name them. */
+export function markSeen(seen: Set<string>, id: string) {
+  seen.add(id)
+  if (seen.size > 4096) seen.delete(seen.values().next().value!)
+}
 export const ActionSchema = z
   .object({
     tool_use_id: id,

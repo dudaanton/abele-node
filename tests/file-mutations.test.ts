@@ -867,3 +867,63 @@ it('patches one unique snippet and retains its recovery baseline', async () => {
   expect(posixMetadata(join(s.repo, 'sample.txt'))).toEqual(metadata)
   expect(readFileSync(join(s.repo, 'sample.txt'), 'utf8')).toBe(after)
 })
+
+it('renames a file or folder when only the letter case changes', async () => {
+  const s = await setup()
+  const workspace_id = s.params.workspace_id
+  const request = (method: string, p: Record<string, unknown>, id: string) =>
+    s.core.request(s.actor, method, { workspace_id, ...p }, id) as Promise<any>
+  const file = { from: 'sample.txt', to: 'Sample.txt', expected_content_id: hash('before') }
+  const moved = await request('workspace.file.move', file, 'case-file')
+  expect(moved).toMatchObject({ state: 'applied' })
+  expect(readdirSync(s.repo)).toEqual(['Sample.txt'])
+  expect(readFileSync(join(s.repo, 'Sample.txt'), 'utf8')).toBe('before')
+  expect(await request('workspace.file.move', file, 'case-file')).toEqual(moved)
+
+  mkdirSync(join(s.repo, 'notes'))
+  writeFileSync(join(s.repo, 'notes', 'a'), 'a')
+  const seen = await request('workspace.file.directory', { path: 'notes' }, 'case-look')
+  const folder = {
+    from: 'notes',
+    to: 'Notes',
+    directory: true,
+    expected_content_id: seen.content_id,
+  }
+  expect(await request('workspace.file.move', folder, 'case-folder')).toMatchObject({
+    state: 'applied',
+  })
+  expect(readdirSync(s.repo).sort()).toEqual(['Notes', 'Sample.txt'])
+
+  // The same bytes under a second name are another file, whatever the case of that name.
+  writeFileSync(join(s.repo, 'other.txt'), 'before')
+  expect(
+    await request(
+      'workspace.file.move',
+      { from: 'other.txt', to: 'Sample.txt', expected_content_id: hash('before') },
+      'taken'
+    )
+  ).toMatchObject({ state: 'conflict' })
+})
+
+it('analyses what an agent wrote after a client typed text and saved it through the node', async () => {
+  const s = await setup()
+  const { lsp } = s.core.resources
+  Object.assign((lsp.service as any).options, {
+    trusted: () => true,
+    command: (language: string) =>
+      language === 'typescript'
+        ? { command: process.execPath, args: [resolve('tests/fixtures/fake-lsp.mjs')] }
+        : null,
+  })
+  const workspace_id = s.params.workspace_id
+  writeFileSync(join(s.repo, 'a.ts'), 'before')
+  await lsp.request(s.actor, 'lsp.v1.open', { workspace_id, path: 'a.ts', text: 'typed' })
+  const text = () => [...(lsp.service as any).slots.values()][0].docs.get('a.ts').text
+  await lsp.service.refresh(s.repo)
+  expect(text()).toBe('typed')
+  const save = { ...s.params, path: 'a.ts', text: 'typed' }
+  expect(await s.save('typed', save)).toMatchObject({ state: 'saved' })
+  writeFileSync(join(s.repo, 'a.ts'), 'agent')
+  await lsp.service.refresh(s.repo)
+  expect(text()).toBe('agent')
+})

@@ -74,6 +74,8 @@ it('awaits target inspection and retains the fence after a settled removal exhau
     if (offset) {
       arrived()
       await gate
+      // The inspection has a budget of its own, whatever the removal used up before it.
+      offset = 40000
     }
     return available(project)
   })

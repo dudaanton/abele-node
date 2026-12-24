@@ -206,8 +206,44 @@ export class NodePathService {
       return result
     })
   }
-  snapshot(root: string) {
-    return this.fingerprint(root)
+  /**
+   * Everything under a folder about to be deleted, however large it is: the watch limit would
+   * make big worktrees undeletable. Yields, so other requests are served meanwhile.
+   */
+  async snapshot(root: string, limit = 250000) {
+    const digest = createHash('sha256')
+    let count = 0,
+      slice = performance.now()
+    const walk = async (path: string, depth: number): Promise<void> => {
+      if (depth > 256) throw new ChannelError('scan_limit')
+      for (const name of readdirSync(path).sort()) {
+        if (name.toLowerCase() === '.git') continue
+        const full = join(path, name),
+          s = lstatSync(full)
+        digest.update(
+          JSON.stringify([full, s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs]) + '\n'
+        )
+        if (++count > limit)
+          throw new ChannelError(
+            'scan_limit',
+            `More than ${limit} files to check before deleting. Delete this worktree in a terminal.`
+          )
+        if (performance.now() - slice > 10) {
+          await new Promise((resolve) => setImmediate(resolve))
+          slice = performance.now()
+        }
+        if (s.isDirectory()) await walk(full, depth + 1)
+      }
+    }
+    try {
+      await walk(root, 0)
+    } catch (error) {
+      // Something left while it was read, so this is no longer what the owner confirmed.
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+        throw new ChannelError('stale_revision')
+      throw error
+    }
+    return digest.digest('hex')
   }
   private fingerprint(root: string) {
     const records: unknown[] = [],

@@ -12,7 +12,6 @@ import {
 } from '@abele/node-protocol'
 import { canonical, type NodeCore } from './index.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
-import { OwnerGit } from './git-owner.js'
 import { wireFingerprint } from './filesystem-identity.js'
 
 function wireManagerInput(input: NonNullable<Prompt['input']>) {
@@ -802,11 +801,13 @@ export class ManagerService {
           run.reason = stopped
         }
       } catch (error) {
-        run.state = stopped
-          ? run.method === 'git.v1.integrate'
-            ? 'outcome_unknown'
-            : 'cancelled'
-          : 'failed'
+        const interrupted = error instanceof ChannelError && error.code === 'git_interrupted'
+        run.state =
+          stopped || interrupted
+            ? run.method === 'git.v1.integrate'
+              ? 'outcome_unknown'
+              : 'cancelled'
+            : 'failed'
         run.reason = stopped ?? (error instanceof ChannelError ? error.code : 'execution_failed')
       } finally {
         try {
@@ -893,7 +894,8 @@ export class ManagerService {
   }
   private async integrate(run: Run, check: () => void) {
     const p = run.params as GitIntegrateRequest
-    const git = new OwnerGit(this.core.resources.git.executable)
+    // The one that a shutdown interrupts.
+    const git = this.core.resources.repositoryGit.owner
     const exec = (path: string, args: string[], probe = true) =>
       git.run(path, args, { probe, timeoutMs: 15000 })
     const text = async (path: string, args: string[]) => {

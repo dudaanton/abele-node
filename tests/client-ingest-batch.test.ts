@@ -96,3 +96,21 @@ it('asks again from the cursor on a gap within a burst, once', async () => {
     ).toEqual([2])
   )
 })
+
+it('shows every stored event once when the connection drops before the ack', async () => {
+  const f = setup()
+  await f.store.transaction((s) => {
+    s.node_id = 'node'
+  })
+  const channel = (f.client as unknown as { channel: { channel: AuthenticatedChannel } }).channel
+  channel.channel.transport.send = async () => {
+    throw new Error('disconnected')
+  }
+  const heard: number[] = []
+  f.client.onEvent((e) => heard.push(e.seq))
+  await f.client.ingest(event(1))
+  await f.client.ingest(event(1))
+  await f.client.ingest(event(2))
+  expect(heard).toEqual([1, 2])
+  expect(await f.client.cursor('session')).toBe(2)
+})

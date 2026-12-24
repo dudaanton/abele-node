@@ -68,6 +68,7 @@ import { NodePathClient } from './node-path.js'
 export * from './node-path.js'
 import { RepositoryClient } from './repository.js'
 export * from './repository.js'
+import { isGitWrite, markSent, planOutbox, settleEntry, type OutboxPlan } from './outbox.js'
 export { LocalChannelConnector, reconnect }
 export { PairedWssConnector, type DeviceKeyStore, type PairedDevice } from './paired.js'
 export {
@@ -132,6 +133,12 @@ export interface OutboxEntry {
   operation_id: string
   method: string
   params: unknown
+  /** A Stop written later was accepted while this had no receipt. */
+  stopped?: boolean
+  /** How often a Stop, or something that starts work, was sent. */
+  attempts?: number
+  /** A Stop without its receipt, and something from before it that may have started after it. */
+  overtaken?: boolean
 }
 const normalizedRequest = (method: string, params: unknown) =>
   JSON.stringify([method, validateParams(method, params)], (_key, value: unknown) =>
@@ -187,13 +194,22 @@ export class NodeClient {
     mutation: (method, params, operation) => this.mutation(method, params, operation),
     save: async (method, params, operation) => {
       const operation_id = await this.enqueue(method, params, operation)
-      if (this.connected) await this.flush().catch(() => {})
+      if (this.connected) await this.settle(operation_id).catch(() => {})
       return { operation_id }
     },
     result: (operation) => this.operationResult(operation),
   })
   private channel?: RequestChannel
-  private flushing?: Promise<void>
+  /** Entries on the wire, by operation. Settles, never rejects, once the outcome is kept. */
+  private sending = new Map<string, Promise<void>>()
+  /** Entries whose outcome stayed unknown. They keep their place and ID until a flush retries. */
+  private uncertain = new Map<string, { error: unknown }>()
+  /** What failed during each running drain: another flush may clear `uncertain` before it looks. */
+  private draining = new Set<Map<string, { error: unknown }>>()
+  /** Pumps run one at a time, so what one decided to send is still unsent when it sends it. */
+  private pumping: Promise<unknown> = Promise.resolve()
+  /** The operation settle() asks for, while a host's own flush calls ours without passing it. */
+  private settling?: string
   private listeners = new Set<(event: JournalEvent) => void>()
   constructor(
     readonly target: NodeConnection,
@@ -230,7 +246,8 @@ export class NodeClient {
     this.debugger.reconnected()
     const streams = await this.store.transaction((s) => Object.keys(s.cursors))
     for (const stream of streams) await this.subscribe(stream)
-    await this.flush()
+    // A git write may take minutes; the connection is of use before it, and what waits for it, ends.
+    await this.drain((entry, blockers) => !isGitWrite(entry) && !blockers.some(isGitWrite))
   }
   /** For injected transport tests/adapters; connect() is the usual API. */
   attach(channel: AuthenticatedChannel) {
@@ -320,13 +337,24 @@ export class NodeClient {
       for (const { entry } of parsed) entry.reject(error)
       return
     }
+    // Kept events are never sent again, so they are shown before anything the connection can fail.
+    parsed.forEach(({ event }, i) => {
+      if (result.outcomes[i] === 'stored')
+        for (const listener of this.listeners) {
+          try {
+            listener(event)
+          } catch {
+            /* presentation cannot undo durable cursor */
+          }
+        }
+    })
     // One answer per stream: ask again from the cursor after a gap, else ack what is kept.
     const gaps = new Set(
       parsed.filter((_, i) => result.outcomes[i] === 'gap').map((p) => p.event.stream_id)
     )
-    if (this.channel)
+    try {
       for (const [stream, seq] of Object.entries(result.cursors))
-        await this.channel.channel.transport.send(
+        await this.channel?.channel.transport.send(
           FrameCodec.encode({
             kind: 'request',
             request_id: crypto.randomUUID(),
@@ -336,17 +364,13 @@ export class NodeClient {
               : { stream_id: stream, seq },
           })
         )
-    parsed.forEach(({ event, entry }, i) => {
-      if (result.outcomes[i] === 'stored')
-        for (const listener of this.listeners) {
-          try {
-            listener(event)
-          } catch {
-            /* presentation cannot undo durable cursor */
-          }
-        }
-      entry.resolve()
-    })
+    } catch (error) {
+      // The connection is gone; the next one subscribes from the stored cursors.
+      RequestChannel.debug('[Abele node] stream ack not sent', {
+        reason: error instanceof ChannelError ? error.code : 'send_failed',
+      })
+    }
+    for (const { entry } of parsed) entry.resolve()
   }
   cursor(stream: string) {
     return this.store.transaction((s) => s.cursors[stream] ?? 0)
@@ -389,7 +413,7 @@ export class NodeClient {
   private async mutation(method: string, params: unknown, operation?: string) {
     if (!this.connected) throw new ChannelError('disconnected')
     const operation_id = await this.enqueue(method, params, operation)
-    await this.flush()
+    await this.settle(operation_id)
     const receipt = await this.operationResult(operation_id)
     if (!receipt) throw new ChannelError('outcome_unknown')
     if (receipt.error) throw new ChannelError(receipt.error)
@@ -585,12 +609,12 @@ export class NodeClient {
   /** Persist the exact version/body/operation before sending, even offline. Never allocate a second save on timeout. */
   async writeFile(params: FileWrite, retainedOperationId?: string) {
     const operation_id = await this.enqueue('workspace.write', params, retainedOperationId)
-    if (this.connected) await this.flush().catch(() => {})
+    if (this.connected) await this.settle(operation_id).catch(() => {})
     return { operation_id }
   }
   async restoreFile(params: FileRestore, retainedOperationId?: string) {
     const operation_id = await this.enqueue('workspace.restore', params, retainedOperationId)
-    if (this.connected) await this.flush().catch(() => {})
+    if (this.connected) await this.settle(operation_id).catch(() => {})
     return { operation_id }
   }
   async readRecovery(workspace_id: string, recovery_path: string, offset = 0, length = 131072) {
@@ -659,7 +683,7 @@ export class NodeClient {
     const operation_id = await this.enqueue('review.submit', batch)
     // Admission already committed. Never hide its identity on response/store/transport loss;
     // callers inspect reviewResult or reconnect the same outbox entry, not submit a new batch.
-    if (this.connected) await this.flush().catch(() => {})
+    if (this.connected) await this.settle(operation_id).catch(() => {})
     return { operation_id }
   }
   async reviewResult(operation_id: string) {
@@ -764,7 +788,7 @@ export class NodeClient {
       },
       retainedOperationId
     )
-    if (this.connected) await this.flush()
+    if (this.connected) await this.settle(operation_id)
     return { operation_id }
   }
   /** Refusals are durable receipts too; reconnect/retry never substitutes a new target. */
@@ -823,7 +847,7 @@ export class NodeClient {
       ...(value !== undefined ? { value } : {}),
       ...(answers !== undefined ? { answers } : {}),
     })
-    await this.flush()
+    await this.settle(id)
     const receipt = await this.operationResult(id)
     if (!receipt) throw new ChannelError('outcome_unknown')
     if (receipt.error) throw new ChannelError(receipt.error)
@@ -857,49 +881,154 @@ export class NodeClient {
     })
     return operation_id
   }
-  async flush(): Promise<void> {
-    if (this.flushing) return this.flushing
-    this.flushing = (async () => {
-      while (this.channel) {
-        const entry = await this.store.transaction((s) => s.outbox[0])
-        if (!entry) return
-        let result: unknown,
-          error: string | undefined,
-          params = entry.params
-        try {
-          // Debugger intent cannot be blindly replayed, even if an old/custom
-          // client store contains an unsent entry. Reconcile receipts online.
-          if (entry.method.startsWith('debugger.v1.'))
-            throw new ChannelError('debugger_online_only')
-          params = validateParams(entry.method, entry.params)
-          result = await this.channel.request(entry.method, params, entry.operation_id)
-        } catch (e) {
-          if (
-            !(e instanceof ChannelError) ||
-            ['disconnected', 'outcome_unknown', 'storage_unavailable'].includes(e.code)
-          )
-            throw e
-          error = e.code
-        }
-        // Failure here intentionally retains the same operation ID for reconnect/retry.
-        await this.store.transaction((s) => {
-          if (entry.method.startsWith('debugger.v1.')) {
-            // Rejected legacy entries never enter the mutation namespace or reach the wire.
-            s.results[entry.operation_id] = { error: 'debugger_online_only' }
-          } else {
-            const request = { method: entry.method, params }
-            s.operationRequests ??= {}
-            s.operationRequests[entry.operation_id] = request
-            s.results[entry.operation_id] = { ...(error ? { error } : { result }), request }
-          }
-          s.outbox = s.outbox.filter((e) => e.operation_id !== entry.operation_id)
-        })
-      }
-    })()
+  /** Sends what is queued. With an operation, settles as soon as that one has its receipt. Without
+   * one, when nothing is left but git writes and what waits for them; the newest entry, which the
+   * caller may just have queued itself, is waited for all the same. Rejects when an outcome is
+   * unknown: the entry stays queued. */
+  async flush(operation: string | undefined = this.settling): Promise<void> {
+    if (operation !== undefined) return this.drain((entry) => entry.operation_id === operation)
+    const newest = await this.store.transaction((s) => s.outbox.at(-1)?.operation_id)
+    return this.drain(
+      (entry, blockers) =>
+        !isGitWrite(entry) && (entry.operation_id === newest || !blockers.some(isGitWrite))
+    )
+  }
+  /** Waits for this one entry even where a host put its own flush in place that takes no operation
+   * and so waits for everything, or for less. */
+  private settle(operation: string): Promise<void> {
+    if (!Object.hasOwn(this, 'flush') || !this.channel) return this.flush(operation)
+    const own = this.drain((entry) => entry.operation_id === operation)
+    this.settling = operation
     try {
-      await this.flushing
+      return Promise.race([this.flush(operation).then(() => own), own])
     } finally {
-      this.flushing = undefined
+      this.settling = undefined
     }
+  }
+  private async drain(wanted: (entry: OutboxEntry, blockers: OutboxEntry[]) => boolean) {
+    this.uncertain.clear()
+    const failed = new Map<string, { error: unknown }>()
+    this.draining.add(failed)
+    try {
+      while (true) {
+        const { outbox, blockers } = await this.pump()
+        const left = outbox
+          .map((entry) => ({ entry, behind: blockers(entry) }))
+          .filter(({ entry, behind }) => wanted(entry, behind))
+        if (!left.length) return
+        if (!this.channel) {
+          // Nothing more leaves. What was on the wire still settles, a moment after the connection
+          // is gone: until then nobody can say that it was only queued.
+          const ids = left.flatMap(({ entry, behind }) =>
+            [entry, ...behind].map((e) => e.operation_id)
+          )
+          const ending = ids.flatMap((id) => this.sending.get(id) ?? [])
+          if (ending.length) {
+            await Promise.race(ending)
+            continue
+          }
+          const failure = ids.map((id) => this.uncertain.get(id) ?? failed.get(id)).find((f) => f)
+          if (failure) throw failure.error
+          return
+        }
+        const failures = left.map(({ entry, behind }) =>
+          // On the wire: what it passed says nothing about how it ends.
+          this.sending.has(entry.operation_id)
+            ? undefined
+            : [entry, ...behind]
+                .map((e) => this.uncertain.get(e.operation_id))
+                .find((failure) => failure)
+        )
+        if (failures.every((f) => f)) throw failures[0]!.error
+        if (this.sending.size) await Promise.race(this.sending.values())
+      }
+    } finally {
+      this.draining.delete(failed)
+    }
+  }
+  private pump(): Promise<{ outbox: OutboxEntry[]; blockers: OutboxPlan['blockers'] }> {
+    const turn = this.pumping.then(() => this.sendReady())
+    this.pumping = turn.catch(() => {})
+    return turn
+  }
+  /** Puts on the wire what the ordering rule lets go; returns what is queued. */
+  private async sendReady() {
+    let plan!: OutboxPlan
+    const outbox = await this.store.transaction((s) => {
+      plan = planOutbox(s, {
+        sending: (entry) => this.sending.has(entry.operation_id),
+        uncertain: (entry) => this.uncertain.has(entry.operation_id),
+      })
+      if (this.channel)
+        for (const entry of s.outbox) if (plan.send.has(entry.operation_id)) markSent(entry)
+      return s.outbox
+    })
+    const { blockers } = plan
+    const channel = this.channel
+    if (!channel) return { outbox, blockers }
+    // No await in this loop: the order here is the order on the wire.
+    for (const entry of outbox) {
+      const id = entry.operation_id
+      if (!plan.send.has(id)) continue
+      this.uncertain.delete(id)
+      this.sending.set(
+        id,
+        this.deliver(channel, entry)
+          .then(
+            () => true,
+            (error: unknown) => {
+              this.uncertain.set(id, { error })
+              for (const failed of this.draining) failed.set(id, { error })
+              return false
+            }
+          )
+          .then((kept) => {
+            this.sending.delete(id)
+            // Whatever waited for this one goes on without a caller of its own.
+            if (kept)
+              void this.pump().catch((error: unknown) =>
+                RequestChannel.debug('[Abele node] outbox not read', {
+                  reason: error instanceof Error ? error.message : 'storage_failed',
+                })
+              )
+          })
+      )
+    }
+    return { outbox, blockers }
+  }
+  /** One entry and its receipt. Rejects when the outcome is unknown or could not be kept. */
+  private async deliver(channel: RequestChannel, entry: OutboxEntry) {
+    let result: unknown,
+      error: string | undefined,
+      params = entry.params
+    try {
+      // Debugger intent cannot be blindly replayed, even if an old/custom
+      // client store contains an unsent entry. Reconcile receipts online.
+      if (entry.method.startsWith('debugger.v1.')) throw new ChannelError('debugger_online_only')
+      params = validateParams(entry.method, entry.params)
+      result = await channel.request(entry.method, params, entry.operation_id)
+    } catch (e) {
+      if (
+        !(e instanceof ChannelError) ||
+        ['disconnected', 'outcome_unknown', 'storage_unavailable'].includes(e.code)
+      )
+        throw e
+      error = e.code
+    }
+    // Failure here intentionally retains the same operation ID for reconnect/retry.
+    await this.store.transaction((s) => {
+      if (entry.method.startsWith('debugger.v1.')) {
+        // Rejected legacy entries never enter the mutation namespace or reach the wire.
+        s.results[entry.operation_id] = { error: 'debugger_online_only' }
+      } else {
+        const request = { method: entry.method, params }
+        s.operationRequests ??= {}
+        s.operationRequests[entry.operation_id] = request
+        s.results[entry.operation_id] = { ...(error ? { error } : { result }), request }
+      }
+      settleEntry(s, entry.operation_id, s.results[entry.operation_id]!, (e) =>
+        this.sending.has(e.operation_id)
+      )
+    })
   }
 }

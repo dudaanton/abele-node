@@ -72,7 +72,9 @@ Create a session with `provider: "acp"` and the agent's id:
   call is shown as it runs.
 - **Stop.** An interrupt sends `session/cancel` and keeps the process; any open
   permission question is cancelled. `session.stop` ends the process and everything it
-  started.
+  started: what was seen under it, and every process of the node's user that still carries the
+  run's `ABELE_ACP_RUN_MARKER` environment variable, however it detached. A tool that clears its
+  environment and leaves the agent before the node saw it is not found.
 - **Resume.** The agent's session id is kept on the node session. The next process
   resumes it with `session/resume` when the agent offers it, or with `session/load`
   otherwise (the history the agent replays is not journaled twice). An agent that can

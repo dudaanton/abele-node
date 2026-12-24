@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -12,6 +13,7 @@ import {
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { OwnerGit, stripCredentials } from '../packages/node-core/src/git-owner.js'
+import { waitForProcessCondition } from '../scripts/process-test-budget.mjs'
 
 const dirs: string[] = [],
   cores: NodeCore[] = []
@@ -221,4 +223,76 @@ it('removes credentials and token parameters from every git message it returns o
     expect(text).not.toContain('hunter2')
     expect(text).not.toContain('token-secret')
   }
+})
+
+const fakeGit = (body: string) => {
+  const dir = mkdtempSync(resolve('.scratch/git-boundaries-fake-'))
+  dirs.push(dir)
+  const executable = join(dir, 'git')
+  writeFileSync(executable, `#!${process.execPath}\n${body}\n`, { mode: 0o700 })
+  return { dir, executable, lock: join(dir, 'index.lock') }
+}
+it('lets a timed-out write remove its index lock, so the next one is not blocked', async () => {
+  const fake = fakeGit(`
+    import fs from 'node:fs'
+    process.on('SIGTERM', () => { fs.unlinkSync('index.lock'); process.exit(143) })
+    fs.writeFileSync('index.lock', '')
+    process.stdout.write('x'.repeat(100))
+    setInterval(() => {}, 1000)`)
+  // The output bound stops git the same way as the deadline, and only once the lock exists.
+  await expect(
+    new OwnerGit(fake.executable).run(fake.dir, ['add', '--all'], { outputBytes: 10 })
+  ).rejects.toThrow('output_limit')
+  expect(existsSync(fake.lock)).toBe(false)
+  await expect(
+    new OwnerGit(fake.executable).run(fake.dir, ['add', '--all'], { timeoutMs: 3000 })
+  ).rejects.toThrow('git_timeout')
+  expect(existsSync(fake.lock)).toBe(false)
+})
+it('still kills a write that ignores the request to stop', async () => {
+  const fake = fakeGit(`
+    process.on('SIGTERM', () => {})
+    process.stdout.write('x'.repeat(100))
+    setInterval(() => {}, 1000)`)
+  await expect(
+    new OwnerGit(fake.executable, 120000, 200).run(fake.dir, ['add', '--all'], { outputBytes: 10 })
+  ).rejects.toThrow('output_limit')
+})
+it('ends everything git started when it is interrupted, and runs nothing after that', async () => {
+  // The helper holds none of the pipes, so git closes long before it ends.
+  const fake = fakeGit(`
+    import { spawn } from 'node:child_process'
+    import fs from 'node:fs'
+    const helper = spawn(process.execPath, ['-e', \`
+      process.on('SIGTERM', () => {})
+      require('fs').writeFileSync('helper', String(process.pid))
+      setInterval(() => {}, 1000)\`], { stdio: 'ignore' })
+    process.on('SIGTERM', () => process.exit(143))
+    setInterval(() => {}, 1000)`)
+  const owner = new OwnerGit(fake.executable)
+  const stopped = expect(owner.run(fake.dir, ['commit'])).rejects.toThrow('git_interrupted')
+  const file = join(fake.dir, 'helper')
+  await waitForProcessCondition(
+    () => existsSync(file) && readFileSync(file, 'utf8') !== '',
+    'helper'
+  )
+  const helper = Number(readFileSync(file, 'utf8'))
+  try {
+    owner.interrupt(300)
+    await stopped
+    await waitForProcessCondition(() => {
+      try {
+        return !process.kill(helper, 0)
+      } catch {
+        return true
+      }
+    }, 'end of the helper')
+  } finally {
+    try {
+      process.kill(helper, 'SIGKILL')
+    } catch {
+      // Gone, as it should be.
+    }
+  }
+  await expect(owner.run(fake.dir, ['status'], { probe: true })).rejects.toThrow('git_interrupted')
 })

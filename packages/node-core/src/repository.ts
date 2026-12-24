@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { systemProcessProbe } from '@abele/provider-claude'
-import type { ProcessIdentity, ProcessProbe } from '@abele/provider-contract'
+import {
+  recordProcess,
+  recordedProcess,
+  systemProcessProbe,
+  unchanged,
+  type RecordedProcess,
+} from '@abele/provider-claude'
+import type { ProcessProbe } from '@abele/provider-contract'
 import {
   constants,
   openSync,
@@ -104,7 +110,7 @@ interface DeletionIntent {
   project_fingerprint: string
   common_stamp: string
   phase: 'prepared' | 'armed' | 'settled'
-  process: ProcessIdentity | null
+  process: RecordedProcess | null
 }
 interface DeletionRow {
   principal_id: string
@@ -233,6 +239,12 @@ interface Subscription {
   schedule?: () => void
 }
 
+interface Waiting {
+  edit: string | undefined
+  slot: boolean
+  grant: () => void
+  cancel: () => void
+}
 /** Repository targets deliberately do not enter the managed-workspace/provider tables. */
 export class RepositoryService {
   readonly migratedFingerprints = new Map<string, string>()
@@ -300,10 +312,11 @@ export class RepositoryService {
   private reconciliations = new Set<Promise<void>>()
   private active = 0
   // Watchers share the four-job ceiling, but may occupy only one slot. Foreground
-  // reads and edits wait in arrival order ahead of background checks.
+  // reads and edits take every free slot in arrival order ahead of background checks.
   private backgroundActive = 0
-  private editActive = false
-  private readers: { edit: boolean; grant: () => void; cancel: () => void }[] = []
+  /** Repositories with an edit in progress: one at a time in each, never one for all. */
+  private edits = new Set<string>()
+  private readers: Waiting[] = []
   private stopped = false
   constructor(private r: ResourceServices) {
     const version = r.core.db
@@ -866,9 +879,22 @@ export class RepositoryService {
       })
     ).default_branch
   }
+  /** The index entries (`mode object stage<TAB>path`) of exactly these paths. */
+  async indexEntries(target: RepositoryTarget, paths: string[]) {
+    const entries = new Map(paths.map((path) => [path, [] as string[]]))
+    for (let i = 0; i < paths.length; i += 500)
+      await this.r.git.records(
+        target.path,
+        { kind: 'tracked', paths: paths.slice(i, i + 500) },
+        // A path that was a folder also matches what is in it.
+        (row) => void entries.get(row.slice(row.indexOf('\t') + 1))?.push(row)
+      )
+    return entries
+  }
   /**
    * The status rows of `paths` as the caller's observation showed them, provided each path, its
-   * index entry and HEAD are unchanged since. Other paths may change freely.
+   * index entry (object and mode) and HEAD are unchanged since. Other paths may change freely. A
+   * path removed only from the index has two rows: the removal and the untracked file.
    */
   async observedChanges(
     actor: AuthorityContext,
@@ -881,20 +907,71 @@ export class RepositoryService {
     if (!o || o.owner !== actor.installation_id || o.target !== target.worktree_id)
       throw new ChannelError('stale_revision')
     if ((await this.head(target)) !== o.revision.head) throw new ChannelError('stale_revision')
-    const current = new Map(
-      this.parseStatus(await this.r.git.run(target.path, { kind: 'status' })).map((row) => [
-        row.path,
-        row,
-      ])
-    )
-    return paths.map((path) => {
-      const seen = o.status.find((row) => row.path === path),
-        now = current.get(path)
-      if (!seen || !now || now.index !== seen.index || now.worktree !== seen.worktree)
+    const current = this.parseStatus(await this.r.git.run(target.path, { kind: 'status' }))
+    // The letters stay the same when another client stages other content, so the objects count.
+    const entries = await this.indexEntries(target, paths)
+    // From here on nothing is awaited: the caller acts on what these checks saw.
+    const rows = paths.flatMap((path) => {
+      const seen = o.status.filter((row) => row.path === path),
+        now = current.filter((row) => row.path === path)
+      if (
+        !seen.length ||
+        now.length !== seen.length ||
+        now.some(
+          (row, i) =>
+            row.index !== seen[i]!.index ||
+            row.worktree !== seen[i]!.worktree ||
+            row.original_path !== seen[i]!.original_path
+        ) ||
+        JSON.stringify(entries.get(path)) !== JSON.stringify(o.snapshot.tracked.get(path) ?? [])
+      )
         throw new ChannelError('stale_revision')
       this.checkObservedPath(target, o.snapshot, path)
-      return { path, index: now.index, worktree: now.worktree }
+      return now.map(({ index, worktree, original_path }) => ({
+        path,
+        index,
+        worktree,
+        original_path,
+      }))
     })
+    return { head: o.revision.head, rows, entries }
+  }
+  /**
+   * Refuses unless what is staged now (under `paths`, or anywhere) is what the caller's
+   * observation showed staged: the same changes with the same objects and modes.
+   */
+  async checkObservedStaged(
+    actor: AuthorityContext,
+    target: RepositoryTarget,
+    observation: string,
+    paths?: string[]
+  ) {
+    this.prune()
+    const o = this.observations.get(observation)
+    if (!o || o.owner !== actor.installation_id || o.target !== target.worktree_id)
+      throw new ChannelError('stale_revision')
+    if ((await this.head(target)) !== o.revision.head) throw new ChannelError('stale_revision')
+    const within = (name: string) =>
+      !paths || paths.some((path) => name === path || name.startsWith(path + '/'))
+    // A rename also takes its old path out of the index, wherever the new one is.
+    const staged = (rows: Status[]) =>
+      rows.filter(
+        (row) =>
+          !' ?!'.includes(row.index) &&
+          (within(row.path) ||
+            (row.index === 'R' && !!row.original_path && within(row.original_path)))
+      )
+    const now = staged(this.parseStatus(await this.r.git.run(target.path, { kind: 'status' })))
+    const entries = await this.indexEntries(
+      target,
+      now.map((row) => row.path)
+    )
+    const describe = (rows: Status[], of: Map<string, string[]>) =>
+      JSON.stringify(
+        rows.map((row) => [row.index, row.path, row.original_path, of.get(row.path) ?? []])
+      )
+    if (describe(now, entries) !== describe(staged(o.status), o.snapshot.tracked))
+      throw new ChannelError('stale_revision')
   }
   /** Tell every reader of this worktree to refresh after a git write. */
   gitChanged(actor: AuthorityContext, target: RepositoryTarget) {
@@ -920,25 +997,22 @@ export class RepositoryService {
       if (!config.external_read || !approval?.enabled) throw new ChannelError('unauthorized')
     }
   }
-  private acquireRead(timeoutMs = this.r.git.timeoutMs, edit = false): Promise<void> {
+  /** `edit` names the repository an edit changes; `slot` is one of the four shared jobs. */
+  private acquireRead(timeoutMs = this.r.git.timeoutMs, edit?: string, slot = true): Promise<void> {
     if (this.stopped) return Promise.reject(new ChannelError('resource_busy'))
-    if (this.active < 4 && !this.readers.length && (!edit || !this.editActive)) {
-      this.active++
-      if (edit) this.editActive = true
-      return Promise.resolve()
-    }
     return new Promise((resolve, reject) => {
       const remove = () => {
         clearTimeout(timer)
         const index = this.readers.indexOf(reader)
         if (index >= 0) this.readers.splice(index, 1)
       }
-      const reader = {
+      const reader: Waiting = {
         edit,
+        slot,
         grant: () => {
           remove()
-          this.active++
-          if (edit) this.editActive = true
+          if (slot) this.active++
+          if (edit !== undefined) this.edits.add(edit)
           resolve()
         },
         cancel: () => {
@@ -952,34 +1026,55 @@ export class RepositoryService {
         this.drainJobs()
       }, timeoutMs)
       this.readers.push(reader)
+      this.drainJobs()
     })
   }
-  private releaseJob(edit = false) {
-    this.active--
-    if (edit) this.editActive = false
+  private releaseJob(edit?: string, slot = true) {
+    if (slot) this.active--
+    if (edit !== undefined) this.edits.delete(edit)
     this.drainJobs()
   }
+  /**
+   * Start whatever can run, in arrival order. An edit waiting for its own repository holds back
+   * only later edits there: reads and other repositories pass it.
+   */
   private drainJobs() {
-    while (!this.stopped && this.active < 4 && this.readers.length) {
-      const next = this.readers[0]!
-      if (next.edit && this.editActive) break
-      next.grant()
+    if (this.stopped) return
+    const waiting = new Set<string>()
+    for (const next of [...this.readers]) {
+      const { edit } = next
+      const free = edit === undefined || (!this.edits.has(edit) && !waiting.has(edit))
+      if (free && (!next.slot || this.active < 4)) next.grant()
+      else if (edit !== undefined) waiting.add(edit)
     }
   }
-  private async editJob<T>(work: () => Promise<T>) {
+  /** The repository a worktree belongs to, for ordering only: it grants and refuses nothing. */
+  repositoryKey(id: string) {
+    try {
+      const target = this.get(id)
+      return this.r.projects.get(target.project_id).git_common_dir ?? target.project_id
+    } catch {
+      return id
+    }
+  }
+  private async editJob<T>(work: () => Promise<T>, repository = '', slot = true) {
     const deadline = Date.now() + 15000
-    await this.acquireRead(15000, true)
+    await this.acquireRead(15000, repository, slot)
     try {
       if (this.stopped) throw new ChannelError('resource_busy')
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new ChannelError('git_timeout')
       return await this.r.git.bounded(remaining, work)
     } finally {
-      this.releaseJob(true)
+      this.releaseJob(repository, slot)
     }
   }
+  /** An edit of the repository `worktree` belongs to, waiting only for earlier edits there. */
+  private editIn<T>(worktree: unknown, slot: boolean, work: () => Promise<T>) {
+    return this.editJob(work, this.repositoryKey(String(worktree)), slot)
+  }
   async prepareEdit(actor: AuthorityContext, id: string, path: string) {
-    return this.editJob(async () => {
+    return this.editIn(id, true, async () => {
       this.r.core.authority.check(actor, 'mutate', id)
       const target = await this.validate(this.get(id))
       this.fileRoot(id)
@@ -995,7 +1090,7 @@ export class RepositoryService {
     })
   }
   editing(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
-    return this.editJob(async () => {
+    return this.editIn(p.worktree_id, true, async () => {
       const target = await this.validate(this.get(String(p.worktree_id)))
       if (target.kind !== 'external') throw new ChannelError('invalid_params')
       return this.r.core.commitOperation(actor, 'repository.v1.editing', p, operation, () => {
@@ -1042,7 +1137,7 @@ export class RepositoryService {
         operation
       )
     else
-      result = await this.editJob(async () => {
+      result = await this.editIn(p.worktree_id, true, async () => {
         await this.validate(this.get(String(p.worktree_id)))
         this.fileRoot(String(p.worktree_id))
         return this.r.mutations.readRecovery(
@@ -1495,10 +1590,9 @@ export class RepositoryService {
   private deletionSettled(intent: DeletionIntent | undefined): boolean {
     if (intent?.phase === 'prepared' || intent?.phase === 'settled') return true
     if (intent?.process) {
-      const p = intent.process,
+      const p = recordedProcess(intent.process),
         actual = this.deletionProbe.identity(p.pid)
-      if (actual && (actual.fingerprint !== p.fingerprint || actual.group !== p.group))
-        throw new Error('process_identity_changed')
+      if (actual && !unchanged(p, actual)) throw new Error('process_identity_changed')
       return !actual && this.deletionProbe.groupMembers(p).length === 0
     }
     // Legacy intents predate the gated process evidence. The old daemon cannot
@@ -1715,7 +1809,9 @@ export class RepositoryService {
     this.checkRead(target)
   }
   deleteWorktree(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
-    return this.editJob(async () => {
+    // It may wait for a checkout and then run for minutes, so it never takes one of the slots
+    // that reads of every repository share.
+    return this.editIn(p.worktree_id, false, async () => {
       const method = 'repository.v1.worktree.delete',
         core = this.r.core
       const previous = core.operationReceipt(actor, method, p, operation)
@@ -1839,15 +1935,15 @@ export class RepositoryService {
             checkBacklink(target.path)
           }
           checkRegistration()
-          const effectFingerprint = () =>
+          const effectFingerprint = async () =>
             hash(
               JSON.stringify([
                 this.registrationIdentity(record),
                 pathIdentity(target.path),
                 pathIdentity(gitDir),
                 readFileSync(backlink, 'utf8'),
-                this.r.nodePath.snapshot(target.path),
-                this.r.nodePath.snapshot(join(project.git_common_dir!, 'refs')),
+                await this.r.nodePath.snapshot(target.path),
+                await this.r.nodePath.snapshot(join(project.git_common_dir!, 'refs')),
                 ...[
                   join(target.path, '.git'),
                   join(gitDir, 'HEAD'),
@@ -1863,7 +1959,7 @@ export class RepositoryService {
                 }),
               ])
             )
-          const inspected = effectFingerprint()
+          const inspected = await effectFingerprint()
           if ((await this.head(target)) !== p.expected_head)
             throw new ChannelError('stale_revision')
           if (
@@ -1871,7 +1967,7 @@ export class RepositoryService {
             (await this.r.git.run(target.path, { kind: 'untracked' })).length
           )
             throw new ChannelError('workspace_dirty')
-          if (effectFingerprint() !== inspected) throw new ChannelError('stale_revision')
+          if ((await effectFingerprint()) !== inspected) throw new ChannelError('stale_revision')
           core.authority.check(actor, 'mutate', target.worktree_id)
           this.checkPublication(actor, p)
           const intent: DeletionIntent = {
@@ -1902,13 +1998,16 @@ export class RepositoryService {
             await this.r.git.run(
               project.root_path,
               { kind: 'worktree.remove', path: target.path },
-              () => {
+              async () => {
                 try {
+                  checkRegistration()
+                  if ((await effectFingerprint()) !== inspected)
+                    throw new ChannelError('stale_revision')
+                  // Last, with nothing awaited after them: these may change while the files are read.
                   checkRegistration()
                   core.authority.check(actor, 'mutate', target.worktree_id)
                   this.checkPublication(actor, p)
                   this.r.targets.checkDeletionReservation(actor, target.path, operation!)
-                  if (effectFingerprint() !== inspected) throw new ChannelError('stale_revision')
                 } catch (error) {
                   refusedBeforeEffect = true
                   throw error
@@ -1918,7 +2017,7 @@ export class RepositoryService {
               {
                 started: (evidence) => {
                   intent.phase = 'armed'
-                  intent.process = evidence
+                  intent.process = recordProcess(evidence)
                   saveIntent()
                 },
                 settled: () => {
@@ -1941,6 +2040,7 @@ export class RepositoryService {
               ![
                 'git_process_unconfirmed',
                 'git_timeout',
+                'git_interrupted',
                 'git_failed',
                 'repository_unavailable',
                 'output_limit',
@@ -1950,13 +2050,17 @@ export class RepositoryService {
             const row = core.db
               .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
               .get(actor.installation_id, operation!) as unknown as DeletionRow
-            return await this.reconcileDeletion(row)
+            // Git may have run for minutes before it failed: this inspection, too, gets a budget
+            // of its own, or the worktree would stay fenced for no reason.
+            return await this.r.git.detached(15000, () => this.reconcileDeletion(row))
           }
           this.deleteFault?.()
           const row = core.db
             .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
             .get(actor.installation_id, operation!) as unknown as DeletionRow
-          return await this.reconcileDeletion(row, true)
+          // Deleting a large worktree may outlast this request's budget; reading that it is gone
+          // gets one of its own.
+          return await this.r.git.detached(15000, () => this.reconcileDeletion(row, true))
         } finally {
           // Settlement of Git is only process evidence. A surviving durable
           // intent must remain fenced until target inspection commits a terminal
@@ -2220,6 +2324,13 @@ export class RepositoryService {
           throw error
         truncated = true
       })
+    // A listing cut short still knows the entry of every change it shows.
+    const unlisted = status
+      .filter((row) => !'?!D'.includes(row.index) && !tracked.has(row.path))
+      .map((row) => row.path)
+    if (truncated && unlisted.length)
+      for (const [path, rows] of await this.indexEntries(target, unlisted))
+        if (rows.length) tracked.set(path, rows)
     if (!includeIgnored)
       await this.r.git.records(target.path, { kind: 'visible.untracked' }, (path) => {
         if (safePath(path)) {
@@ -3707,7 +3818,8 @@ export class RepositoryService {
         this.unwatch(id)
         return
       }
-      if (s.checking || this.active >= 4 || this.backgroundActive >= 1 || this.readers.length) {
+      // Whoever still waits while a slot is free waits for its repository, not for this check.
+      if (s.checking || this.active >= 4 || this.backgroundActive >= 1) {
         // Never lose overflow or a change hint while another read owns the job budget.
         if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
         return
@@ -3715,6 +3827,7 @@ export class RepositoryService {
       reason = s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
       s.dirty = undefined
       s.checking = true
+      let lost = false
       this.active++
       this.backgroundActive++
       try {
@@ -3762,6 +3875,13 @@ export class RepositoryService {
           }
         }
       } catch (error) {
+        // Files kept changing during the scan and its retries. Nothing was published, so the
+        // baseline still holds and the next attempt describes everything since it.
+        if (error instanceof ChannelError && error.code === 'stale_revision') {
+          if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
+          lost = true
+          return
+        }
         // A moved/missing directory is itself an invalidation. Do not silently abandon the UI.
         // notify still rechecks owner/project authority; revocation/removal publishes nothing.
         if (
@@ -3788,11 +3908,20 @@ export class RepositoryService {
         s.checking = false
         this.backgroundActive--
         this.releaseJob()
-        if (s.dirty && this.subscriptions.has(id) && !this.stopped && !s.pending)
-          s.pending = setTimeout(() => {
+        if (s.dirty && this.subscriptions.has(id) && !this.stopped) {
+          // A hint heard during the scan must not cut the pause after a lost race short.
+          if (lost) {
+            clearTimeout(s.pending)
             s.pending = undefined
-            run(s.dirty ?? 'reconciliation')
-          }, 100)
+          }
+          s.pending ??= setTimeout(
+            () => {
+              s.pending = undefined
+              run(s.dirty ?? 'reconciliation')
+            },
+            lost ? 1000 : 100
+          )
+        }
       }
     }
     const run = (reason: 'filesystem' | 'reconciliation' | 'overflow') => {
@@ -3801,6 +3930,8 @@ export class RepositoryService {
         this.unwatch(id)
         return
       }
+      // The next attempt is already scheduled; the interval must not run it early.
+      if (reason === 'reconciliation' && s.dirty && s.pending) return
       if (changes) {
         // All leases receive the shared stream. Only its current first lease does the work;
         // renewal/unwatch transfers this role without resetting the polling cursor.

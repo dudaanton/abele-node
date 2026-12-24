@@ -57,7 +57,7 @@ it('requires affirmative zombie state, not a failed probe or an EPERM signal', (
     expect(identity(12345)).toEqual({
       pid: 12345,
       group: 12345,
-      fingerprint: 'Thu Oct  8 13:00:00 2026',
+      fingerprint: 'utc:Thu Oct  8 13:00:00 2026',
     })
     failure.output = '12345 invalid Thu Oct  8 13:00:00 2026\n'
     expect(() => identity(12345)).toThrow('process_probe_unavailable')

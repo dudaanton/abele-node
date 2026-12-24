@@ -7,7 +7,15 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createServer, type Socket } from 'node:net'
 import { chmodSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
-import { descendants, identity, ProcessSupervisor, type ProcessIdentity } from './supervisor.js'
+import { StringDecoder } from 'node:string_decoder'
+import {
+  descendants,
+  groupMembers,
+  identity,
+  ProcessSupervisor,
+  type ProcessIdentity,
+} from './supervisor.js'
+import { recordProcess, stillOwned, unchanged } from './evidence.js'
 import { cleanupRunIpc, HOST_PROTOCOL } from './ipc.js'
 
 interface HostConfig {
@@ -26,6 +34,9 @@ let config: HostConfig
 let child: ChildProcessWithoutNullStreams | undefined
 const self = identity(process.pid)
 let inventory: ProcessIdentity[] = self ? [self] : []
+const probe = { identity, groupMembers: (leader: ProcessIdentity) => groupMembers(leader) }
+// The inventory the daemon last heard; an unchanged one is not sent again.
+let reported = ''
 let childEvidence: ProcessIdentity | undefined
 let timer: ReturnType<typeof setInterval> | undefined
 let orphan: ReturnType<typeof setTimeout> | undefined
@@ -42,6 +53,8 @@ let exited: { code: number | null; signal: string | null; reason?: string } | un
 // CLI requests that wait for an answer on stdin (permission questions), by request id.
 const outstanding = new Map<string, string>()
 let tail = ''
+// A character can be split across chunks; the question kept here is the one the owner answers.
+const utf8 = new StringDecoder('utf8')
 
 async function stop(code = 1, reason?: string) {
   if (stopping) return
@@ -52,7 +65,7 @@ async function stop(code = 1, reason?: string) {
   if (child?.pid && childEvidence) {
     try {
       const actual = identity(child.pid)
-      if (actual?.fingerprint === childEvidence.fingerprint && actual.group === childEvidence.group)
+      if (actual && unchanged(childEvidence, actual))
         inventory = [...inventory, ...descendants(child.pid)]
     } catch {}
   }
@@ -101,7 +114,7 @@ const detachedWait = () => {
 }
 // Only lines that may carry a pending CLI request are parsed.
 const track = (data: Buffer) => {
-  const text = tail + data.toString('utf8')
+  const text = tail + utf8.write(data)
   const lines = text.split('\n')
   tail = lines.pop() ?? ''
   if (tail.length > 1024 * 1024) tail = ''
@@ -159,8 +172,8 @@ const accept = (socket: Socket) => {
         send({
           kind: 'attached',
           version: HOST_PROTOCOL,
-          inventory,
-          child: childEvidence ?? null,
+          inventory: inventory.map(recordProcess),
+          child: childEvidence ? recordProcess(childEvidence) : null,
           pending: [...outstanding.values()],
         })
         flush(m.offset)
@@ -208,22 +221,19 @@ function start() {
         return void stop()
       }
       inventory = self ? [self, childEvidence] : [childEvidence]
-      announce({ kind: 'spawned', evidence: childEvidence })
+      announce({ kind: 'spawned', evidence: recordProcess(childEvidence) })
       let unavailableSince: number | undefined
       timer = setInterval(() => {
         try {
           const actual = identity(child!.pid!)
-          if (
-            actual &&
-            (actual.fingerprint !== childEvidence!.fingerprint ||
-              actual.group !== childEvidence!.group)
-          )
+          if (actual && !unchanged(childEvidence!, actual))
             throw new Error('process_identity_changed')
-          const map = new Map(inventory.map((p) => [p.pid, p]))
-          for (const p of actual ? descendants(child!.pid!) : []) map.set(p.pid, p)
-          inventory = [...map.values()]
+          inventory = stillOwned(inventory, actual ? descendants(child!.pid!) : [], probe)
           unavailableSince = undefined
-          send({ kind: 'inventory', evidence: inventory })
+          const current = JSON.stringify(inventory)
+          if (current === reported) return
+          reported = current
+          send({ kind: 'inventory', evidence: inventory.map(recordProcess) })
         } catch (error) {
           const reason = error instanceof Error ? error.message : 'process_inventory_failed'
           // A ps snapshot can race an exiting descendant or fail transiently.
@@ -305,6 +315,8 @@ process.stdin.on('end', () => {
   } catch {
     process.exit(1)
   }
-  process.stdout.write(JSON.stringify({ kind: 'host', evidence: self ?? null }) + '\n')
+  process.stdout.write(
+    JSON.stringify({ kind: 'host', evidence: self ? recordProcess(self) : null }) + '\n'
+  )
   start()
 })

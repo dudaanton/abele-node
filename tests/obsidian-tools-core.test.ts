@@ -296,3 +296,41 @@ it('rejects a supplied snapshot that conflicts with the configured parent', asyn
   ).rejects.toThrow('stale_revision')
   expect(f.core.db.prepare('SELECT count(*) AS n FROM sessions').get()!.n).toBe(1)
 })
+
+it('reads only unfinished tool calls when it polls, however many have finished', () => {
+  const f = fixture('auto')
+  f.request('claim', f.executor)
+  f.request('complete', { ...f.executor, state: 'succeeded', result: { content: [] } })
+  const finished = f.request('get', f.ref)
+  const insert = f.core.db.prepare('INSERT INTO obsidian_tool_invocations VALUES(?,?,?,?,?)')
+  f.core.transaction(() => {
+    for (let n = 0; n < 500; n++)
+      insert.run(
+        'old-' + n,
+        f.session_id,
+        'run',
+        'old-' + n,
+        JSON.stringify({ ...finished, invocation_id: 'old-' + n, call_id: 'old-' + n })
+      )
+  })
+  const open = f.core.obsidianTools.invoke(f.actor, f.session_id, 'run', 'open', 'create', {})
+  const parse = vi.spyOn(JSON, 'parse')
+  const prepare = vi.spyOn(f.core.db, 'prepare')
+  let listed: any
+  let parsed: number
+  let queries: string[]
+  try {
+    listed = f.request('poll', { client_id: 'desktop' })
+  } finally {
+    parsed = parse.mock.calls.length
+    queries = prepare.mock.calls.map(([sql]) => sql)
+    parse.mockRestore()
+    prepare.mockRestore()
+  }
+  expect(listed.map((i: any) => i.invocation_id)).toEqual([open.invocation_id])
+  expect(parsed).toBeLessThan(50)
+  const query = queries.find((sql) => sql.includes('FROM obsidian_tool_invocations'))!
+  expect(JSON.stringify(f.core.db.prepare('EXPLAIN QUERY PLAN ' + query).all())).toContain(
+    'obsidian_tool_unfinished'
+  )
+})

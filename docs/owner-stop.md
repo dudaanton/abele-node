@@ -22,6 +22,13 @@ discarded. Controller cancellation, deadlines, crashes, daemon shutdown,
 and resource eviction do not create an owner fence. Cleanup can remain quarantined;
 the fence and stopped delegation status do not depend on its success.
 
+A message can still wait inside the provider when the owner stops: Codex and ACP agents take
+some input only between turns. It is never sent. Its state becomes `cancelled` (after a short
+`delivery_unknown`, as the stop itself cannot know), with `run.interrupted { input_id, reason:
+"stopped_by_owner", outcome: "not_dispatched" }` and a `session.update` notice with code
+`input_not_sent`. It is not in `turn.completed.input_ids` and gets no `input.reply`; its text
+stays in the chat. `delivery_unknown` remains for a message whose delivery nobody can tell.
+
 `delegation.send` and controller/model tool admissions refuse execution before
 accepting an input or reopening a delegation. Internal automatic admissions and
 final provider dispatch checks enforce the same fence. Compaction continuation
@@ -44,6 +51,9 @@ labels. `NodeCore.request` checks authority and validates the method/parameters,
 then its durable operation transaction admits direct owner `session.send` and
 `session.compact` with owner intent. Owner review submissions and chat retry/edit
 services use `acceptOwnerInput` inside their checked operation transactions.
+Both prepare for a while first, so they note the chat's Stops when the request arrives
+and never lift a later one: the request is refused with `owner_restart_required`, and the
+refusal is its durable receipt.
 `DelegationService` and the run-scoped session-message tool use `acceptInput`,
 which never releases a fence, even when their retained authority belongs to the
 same enrolled installation. Automatic continuation is also fenced. Tool adapters

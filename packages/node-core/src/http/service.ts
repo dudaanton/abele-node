@@ -43,6 +43,12 @@ function page(text: string, from: number) {
   }
 }
 
+/** The revision goes only to a client that knows of it: older ones refuse unknown fields. */
+const environmentAnswer = (
+  { environment, revision }: ReturnType<HttpStore['readEnvironment']>,
+  p: Record<string, any>
+) => ({ ...environment, ...(p.with_revision || p.revision ? { revision } : {}) })
+
 interface InFlight {
   project: string
   summary: HttpSendSummary
@@ -111,19 +117,30 @@ export class HttpService {
           environments: store.environments(),
         }
       }
-      case 'http.v1.request.get':
-        return { id: p.id, request: this.store(p.project_id).get(p.id) }
-      case 'http.v1.request.save':
-        return this.store(p.project_id).save(p.id, p.request, { from: p.from, create: p.create })
+      case 'http.v1.request.get': {
+        const { request, revision } = this.store(p.project_id).read(p.id)
+        return { id: p.id, request, ...(p.with_revision ? { revision } : {}) }
+      }
+      case 'http.v1.request.save': {
+        const { id, revision } = this.store(p.project_id).save(p.id, p.request, {
+          from: p.from,
+          create: p.create,
+          revision: p.revision,
+        })
+        return { id, ...(p.with_revision || p.revision ? { revision } : {}) }
+      }
       case 'http.v1.request.delete':
         this.store(p.project_id).delete(p.id)
         return { deleted: true }
       case 'http.v1.collection.create':
         return this.store(p.project_id).createCollection(p.name)
       case 'http.v1.env.get':
-        return this.store(p.project_id).environment(p.name)
+        return environmentAnswer(this.store(p.project_id).readEnvironment(p.name), p)
       case 'http.v1.env.save':
-        return this.store(p.project_id).saveEnvironment(p.environment)
+        return environmentAnswer(
+          this.store(p.project_id).saveEnvironment(p.environment, p.revision),
+          p
+        )
       case 'http.v1.env.delete':
         this.store(p.project_id).deleteEnvironment(p.name)
         return { deleted: true }

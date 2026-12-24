@@ -230,6 +230,16 @@ export class DelegationService {
       )
       .get(session_id)
   }
+  /** Cancelling a delegation stops its chat without an owner's Stop being recorded. The place of the
+   * last cancellation in the mailbox only grows, also when a message has reopened the delegation. */
+  lastCancellation(session_id: string) {
+    const last = this.core.db
+      .prepare(
+        "SELECT seq FROM events WHERE stream_id=(SELECT mailbox_stream_id FROM delegations WHERE session_id=?) AND json_extract(body,'$.type')='delegation.terminal' AND json_extract(body,'$.data.state')='cancelled' ORDER BY seq DESC LIMIT 1"
+      )
+      .get(session_id)
+    return Number(last?.seq ?? 0)
+  }
   ownerStopped(session_id: string, stop_generation: number) {
     const row = this.core.db
       .prepare('SELECT body FROM delegations WHERE session_id=?')

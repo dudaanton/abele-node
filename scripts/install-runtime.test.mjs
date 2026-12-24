@@ -355,6 +355,8 @@ syncBuiltinESMExports();`
           ? installedRoot
           : join(await realpath(home), '.local/state/abele-node/runtime')
         assert.ok(plist.includes(`<string>${runtime}/packages/node-daemon/dist/cli.js</string>`))
+        // Longer than the daemon needs to stop a checkout; launchd kills it after 20 s otherwise.
+        assert.ok(plist.includes('<key>ExitTimeOut</key><integer>45</integer>'))
         const command = [
           ...plist
             .match(/<key>ProgramArguments<\/key><array>(.*?)<\/array>/s)[1]

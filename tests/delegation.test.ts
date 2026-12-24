@@ -135,6 +135,9 @@ it('keeps controller cancellation restartable without creating owner intent', as
   const child = await f.create('controller-cancel', [{ kind: 'hang' }])
   f.request('delegation.cancel', { delegation_id: child.delegation_id })
   expect(f.core.ownerStopRefusal(child.session_id)).toBeNull()
+  // A review being prepared meanwhile is refused by this mark, not by an owner's Stop.
+  const cancellation = f.core.delegations.lastCancellation(child.session_id)
+  expect(cancellation).toBeGreaterThan(0)
   expect(
     f.request('delegation.send', {
       delegation_id: child.delegation_id,
@@ -142,10 +145,20 @@ it('keeps controller cancellation restartable without creating owner intent', as
       observed_seq: 0,
     })
   ).toHaveProperty('input_id')
+  // Reopening the delegation does not take the mark back, and a second cancellation moves it on.
+  expect(f.core.delegations.lastCancellation(child.session_id)).toBe(cancellation)
   f.core.tick()
   expect(f.request('delegation.status', { delegation_id: child.delegation_id }).state).toBe(
     'completed'
   )
+  expect(f.core.delegations.lastCancellation(child.session_id)).toBe(cancellation)
+  f.request('delegation.send', {
+    delegation_id: child.delegation_id,
+    text: 'once more',
+    observed_seq: 0,
+  })
+  f.request('delegation.cancel', { delegation_id: child.delegation_id })
+  expect(f.core.delegations.lastCancellation(child.session_id)).toBeGreaterThan(cancellation)
 })
 it.each([false, true])(
   'fences owner stops across devices and restart (queued: %s)',

@@ -53,8 +53,10 @@ type Client = Executor & {
   revisions: Record<string, string>
   signal: AbortSignal
 }
-const terminal = (state: State) =>
-  ['succeeded', 'failed', 'outcome_unknown', 'cancelled', 'denied'].includes(state)
+const TERMINAL: State[] = ['succeeded', 'failed', 'outcome_unknown', 'cancelled', 'denied']
+const terminal = (state: State) => TERMINAL.includes(state)
+/** The partial index and its query must spell this the same way for SQLite to use it. */
+const UNFINISHED = `json_extract(body,'$.state') NOT IN (${TERMINAL.map((s) => `'${s}'`).join(',')})`
 const bounded = <T>(result: T): T => {
   if (Buffer.byteLength(JSON.stringify(result)) > 240 * 1024)
     throw new ChannelError('result_too_large')
@@ -85,7 +87,8 @@ export class ObsidianTools {
       .exec(`CREATE TABLE IF NOT EXISTS obsidian_tool_config(session_id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS obsidian_tool_revisions(session_id TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(session_id,revision));
       CREATE TABLE IF NOT EXISTS obsidian_tool_migrations(migration TEXT PRIMARY KEY);
-      CREATE TABLE IF NOT EXISTS obsidian_tool_invocations(invocation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, run_id TEXT NOT NULL, call_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(session_id,run_id,call_id));`)
+      CREATE TABLE IF NOT EXISTS obsidian_tool_invocations(invocation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, run_id TEXT NOT NULL, call_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(session_id,run_id,call_id));
+      CREATE INDEX IF NOT EXISTS obsidian_tool_unfinished ON obsidian_tool_invocations(session_id) WHERE ${UNFINISHED};`)
     if (
       !core.db
         .prepare("SELECT 1 FROM obsidian_tool_migrations WHERE migration='revisions_backfilled'")
@@ -150,9 +153,11 @@ export class ObsidianTools {
       configuration
     )
   }
-  private all(): Invocation[] {
+  /** Finished calls stay as history; polling must not read all of it every time. The `+` keeps
+   * SQLite from walking the whole table in rowid order instead of using the index. */
+  private unfinished(): Invocation[] {
     return this.core.db
-      .prepare('SELECT body FROM obsidian_tool_invocations ORDER BY rowid')
+      .prepare(`SELECT body FROM obsidian_tool_invocations WHERE ${UNFINISHED} ORDER BY +rowid`)
       .all()
       .map((r) => JSON.parse(String(r.body)))
   }
@@ -345,7 +350,7 @@ export class ObsidianTools {
   }
   /** Called inside the existing session mutation's transaction. */
   cancelRunInTransaction(session: string, installation: string, run?: string) {
-    for (const i of this.all())
+    for (const i of this.unfinished())
       if (i.session_id === session && (!run || i.run_id === run)) this.cancel(i, installation)
   }
   invoke(
@@ -408,7 +413,7 @@ export class ObsidianTools {
     if (!parsed?.success) throw new ChannelError('invalid_params')
     const p = parsed.data as any
     if (method.endsWith('.questions.pending')) {
-      const prompts = this.all()
+      const prompts = this.unfinished()
         .filter((i) => i.vault_id === p.vault_id && i.questionnaire_prompt_id)
         .map((i) => this.core.prompt(i.questionnaire_prompt_id!))
         .filter((p) => p.state === 'pending')
@@ -492,7 +497,7 @@ export class ObsidianTools {
       )
       if (!client || client.signal.aborted) throw new ChannelError('disconnected')
       return this.core.transaction(() =>
-        this.all()
+        this.unfinished()
           .flatMap((i) => {
             this.sync(i)
             if (terminal(i.state)) return []

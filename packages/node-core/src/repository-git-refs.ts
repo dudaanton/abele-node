@@ -123,9 +123,12 @@ export async function createBranch(
       ? fail('branch_exists', created.output)
       : fail('git_failed', created.output)
   if (p.switch) {
-    const r = await git.git(target, ['switch', '--quiet', '--no-guess', name], {
-      timeoutMs: 120000,
-    })
+    // By default git replaces ignored files without a word; the check above does not see them.
+    const r = await git.git(
+      target,
+      ['switch', '--quiet', '--no-guess', '--no-overwrite-ignore', name],
+      { timeoutMs: 120000 }
+    )
     // A post-checkout hook may fail after the switch happened; what counts is where HEAD is.
     if ((await git.branch(target)) !== ref) {
       // The branch was made for this switch: remove it, and only while it is still our commit.

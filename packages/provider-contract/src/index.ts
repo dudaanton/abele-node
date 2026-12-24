@@ -114,6 +114,9 @@ export interface LiveSessionContext {
   settings: LiveSessionSettings
   /** How long a permission question waits for the owner before it is denied. */
   permission_ttl_ms: number
+  /** Aborted when the session is stopped before it has started. A provider that heeds it ends what
+   * it began and rejects; after the session is returned it means nothing. */
+  signal?: AbortSignal
   /** Re-attach to a process an earlier node left running instead of starting one. */
   adopt?: LiveAdoption
 }
@@ -138,7 +141,8 @@ export interface LiveInput {
 export interface LiveSessionSink {
   debugger?: DebuggerToolBridge
   event(event: ProviderEvent): void
-  processes(evidence: ProcessIdentity[]): void
+  /** `complete`: this is everything that may still run; whatever else was recorded is gone. */
+  processes(evidence: ProcessIdentity[], complete?: boolean): void
   ipc?(directory: string): void
   permission(action: ProviderAction, signal: AbortSignal): Promise<Answer>
   /** A record another node needs to re-attach to this process; replaces the previous one. */

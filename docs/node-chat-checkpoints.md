@@ -72,7 +72,15 @@ after stopping the worker. UI controls must never infer file consent from `actio
 
 Restore requires an idle/stopped chat with no queued/delivered inputs and current
 execution authority. Active work returns `resource_busy`; first Stop and await turn
-completion. The source target and incarnation must match the checkpoint. A branch
+completion. A chat the owner stopped before asking can be restored; `retry` and `edit`
+then lift that Stop, `rewind` and `branch` do not. A Stop accepted after the request
+arrived refuses the request with `owner_restart_required`, even if a later message has
+lifted that Stop. Neither files nor the conversation are changed, and repeating the
+operation ID gives the same refusal. If the rollback of files is already written when the
+Stop comes, the restore is completed but its message is not sent: the result has no
+`input` and the chat stays stopped.
+
+The source target and incarnation must match the checkpoint. A branch
 requires the same explicit target execution grant as a new chat. Legacy exclusively
 leased workspace chats must expose/authorize a repository target before branching;
 the node does not silently grant new execution rights or transfer their workspace lease.

@@ -68,8 +68,11 @@ export { DebuggerLaunches, type LaunchProfile, type LaunchedRun } from './debugg
 export type { JsLaunch, JsAttach } from './debugger/js-profile.js'
 import { canonicalStateDir } from './state.js'
 export { canonicalStateDir } from './state.js'
+export { CleanupUnconfirmed } from './cleanup-retry.js'
+export { SHUTDOWN_MS, CHECKOUT_GRACE_MS, Shutdown } from './shutdown.js'
 export { LiveSessions, DEFAULT_CONTINUATION, type LiveOptions } from './live-sessions.js'
 export { acquireUpdateLock } from './update-lock.js'
+export { processStart, processReplaced } from './process-identity.js'
 import { ResourceServices } from './resources.js'
 import type { GitRunner } from './git.js'
 import { ManagerService, wireManagerPrompt } from './manager.js'
@@ -552,6 +555,10 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS chat_restore_attempts(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id))'
     )
+    // When a request that prepares for a while first arrived. An older node ignores this table.
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS prepared_requests(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, stops TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id))'
+    )
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS chat_checkpoints(checkpoint_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, body TEXT NOT NULL)'
     )
@@ -1017,6 +1024,10 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
           status: 'supported',
           evidence:
             'repository.v1.git stage/unstage/discard/commit/update(rebase)/continue/abort/push(force-with-lease)/fetch/create_branch/info; editing-permission; durable-receipts; unknown-outcomes',
+        },
+        repository_git_observed_v1: {
+          status: 'supported',
+          evidence: 'repository.v1.git unstage/commit accept expected_observation_id',
         },
         repository_notifications_v1: {
           status: 'supported',
@@ -1962,9 +1973,18 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     session_id: string,
     expected_target?: ExpectedExecutionTarget
   ) {
-    const actor = { installation_id }
-    this.authority.check(actor, 'execute', session_id)
+    this.authority.check({ installation_id }, 'execute', session_id)
     if (this.ownerStopRefusal(session_id)) throw new ChannelError('owner_restart_required')
+    this.checkOwnerExecution(installation_id, session_id, expected_target)
+  }
+  /** For a direct owner request, which may go on in a chat stopped before it was asked. The caller
+   * itself must refuse a Stop that came later (PreparedRequests). */
+  checkOwnerExecution(
+    installation_id: string,
+    session_id: string,
+    expected_target?: ExpectedExecutionTarget
+  ) {
+    this.authority.check({ installation_id }, 'execute', session_id)
     if (this.resources.targets.refusal(session_id, expected_target))
       throw new ChannelError('target_changed')
     const session = this.session(session_id)

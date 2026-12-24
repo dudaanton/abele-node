@@ -160,8 +160,17 @@ project's files is not the right to send HTTP from the machine.
 | `http.v1.history`                           | a request's sends, the latest first                                           |
 | `http.v1.body`                              | a page of a kept answer's body                                                |
 
+Nodes advertising `http_v1.save_revision` can refuse to overwrite a change made outside the client.
+`http.v1.request.get` and `http.v1.env.get` with `with_revision: true` also answer `revision`, a
+hash of what was read (for an environment, of both its files). Pass it as `revision` to
+`http.v1.request.save` or `http.v1.env.save`; when the file has changed or gone since, the save
+fails with `http_conflict` and writes nothing. A move checks the file at `from`. The save answers
+the new `revision` for the next one. Without these fields a save overwrites, as before.
+
 The capability `http_v1` is advertised on every node. Errors are channel errors such as
 `http_request_not_found`, `http_request_exists`, `http_environment_not_found`,
+`http_conflict`, `http_environment_unreadable` (one of the environment's two files is not valid JSON of the expected
+shape: neither reading nor saving touches either file until it is repaired or deleted),
 `http_send_not_found`, `http_not_recording`, `http_too_many_sends` and `http_bad_path`.
 
 ## Not here yet

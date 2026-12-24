@@ -474,6 +474,32 @@ it('holds both integration leases and refuses cancellation after the git mutatio
   expect(await f.status(run)).toMatchObject({ state: 'applied' })
 })
 
+it('ends the git of an integration with a stopping node and records its outcome as unknown', async () => {
+  const f = await integrationFixture(true)
+  writeFileSync(join(f.folder, 'other'), 'owner change\n')
+  git(f.folder, 'add', 'other')
+  git(f.folder, 'commit', '-m', 'owner change')
+  const running = join(f.folder, '.git', 'hook-running')
+  writeFileSync(
+    join(f.folder, '.git', 'hooks', 'pre-rebase'),
+    `#!/bin/sh\necho "$$" > '${running}.new'\nmv '${running}.new' '${running}'\nexec sleep 14\n`,
+    { mode: 0o700 }
+  )
+  const run = await f.request('integration.context.v1.prepare', {
+    ...f.params,
+    expected_target_head: git(f.folder, 'rev-parse', 'HEAD'),
+    permission_mode: 'bypass',
+    rebase: true,
+  })
+  await waitForProcessCondition(() => existsSync(running), 'pre-rebase hook')
+  const hook = Number(readFileSync(running, 'utf8'))
+  f.core.resources.repositoryGit.owner.interrupt(300)
+  await f.core.manager.settled()
+  expect(await f.status(run)).toMatchObject({ state: 'outcome_unknown', reason: 'git_interrupted' })
+  expect(() => process.kill(hook, 0)).toThrow('ESRCH')
+  expect(git(f.developer, 'rev-parse', 'HEAD')).toBe(f.params.expected_source_head)
+})
+
 it('rolls back conflicting integration context rebases before returning failure', async () => {
   const f = await integrationFixture(true)
   writeFileSync(join(f.folder, 'sample'), 'owner change\n')

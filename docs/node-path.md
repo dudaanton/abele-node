@@ -175,6 +175,10 @@ Managed removal still uses `workspace.remove` and durable jobs. External owner d
 uses `nodePath.deleteWorktree({worktree_id, expected_head,
 expected_observation_id}, operationId)` after a separate exact-target confirmation.
 Root, locked, missing, leased, dirty, untracked and ignored targets are refused.
+The check before deletion covers up to 250,000 entries (`scan_limit` above that), and Git gets
+ten minutes to write or delete a checkout. While Git deletes one, a file save in the same repository
+waits and fails with `git_timeout` after 15 seconds; reads and other repositories are not held back.
+The client waits up to twelve minutes for the answer; messages leave meanwhile, file saves wait.
 An owner-stopped session whose work has settled releases its persistent workspace
 binding on deletion, while preserving the chat. Active execution and other bound
 sessions return `resource_busy` with `holder`, `session_id`, and `title` details;
@@ -229,7 +233,9 @@ operations retain an `outcome_unknown` receipt and must not be blindly retried.
 `nodePath.search({workspace_id, query, mode?, case_sensitive?, path_glob?,
 cursor?, limit?})` searches plain roots with the same killable bounded matcher as
 repository search. Continuations bind owner, target and query; omissions are explicit.
-Search never traverses symlinks or Git metadata.
+Search never traverses symlinks or Git metadata. It stores nothing: the `content_id` of a match
+opens the text that was searched while it is among the last 16 MiB of matches of this run. At
+32 open continuations the oldest gives way (`stale_cursor`), first within the same search.
 For Git trees, `repository.v1.search` with `mode: 'filename'` and a fresh working
 observation searches the whole gitignore-aware tree without expanding directories.
 Filename searches do not read file content or omit files because of content size.

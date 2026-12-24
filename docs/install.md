@@ -50,7 +50,7 @@ For a specific release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dudaanton/abele-node/main/install.sh | \
-  sh -s -- --version 0.4.88
+  sh -s -- --version 0.4.89
 ```
 
 Only releases with installer assets can be installed this way. The installer
@@ -382,7 +382,8 @@ schema; normal completion/failure releases the updater's fence and dispatch
 resumes. SIGINT/Ctrl-C, SIGTERM and SIGHUP abort an in-progress download and release
 the fence before exiting. Concurrent updaters are refused. If the updater was
 killed without cleanup, provider dispatch and later updates can reclaim
-`update.lock` once its recorded PID is confirmed absent. Recovery serializes with
+`update.lock` once its recorded process is confirmed gone: the PID is absent, or the
+OS reports a different start for it than the one recorded. Recovery serializes with
 fence publication and never removes a replacement lock. Live, malformed or
 unverifiable owners remain fenced. An orphaned `.run-admission` lock still requires
 manual inspection: confirm its owner has stopped before removing it. Never remove
@@ -437,6 +438,11 @@ The restart may use user override settings, so it is not a promise that the effe
 runtime matches the old version. If health cannot verify that version, or the service
 manager/restart fails, the warning is explicit and the backup remains available.
 State-identity and backup-integrity checks are not relaxed during recovery.
+
+Sessions may keep running while you go back to 0.4.88. Every process on record carries its start
+time in the form that release compares, so it takes over Claude and pi sessions and ends what else
+is left. It reads that time in the time zone and language of its own environment: go back with the
+same ones the newer daemon ran with.
 Service backups are private and adjacent to the service file, so an external
 runtime prefix does not cause cross-filesystem rename failures. Before stopping the
 old service, the installer writes, preserves the mode of, and fsyncs a complete
@@ -634,6 +640,7 @@ The built-in installer generates the real paths and additional CLI options for y
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>45</integer>
   <key>StandardOutPath</key><string>HOME_PATH/.local/state/abele-node/logs/stdout.log</string>
   <key>StandardErrorPath</key><string>HOME_PATH/.local/state/abele-node/logs/stderr.log</string>
 </dict>
@@ -698,6 +705,17 @@ If it should survive logout, explicitly opt into lingering with
 how long a credentialed agent can run; do not enable it casually. Stop with
 `systemctl --user stop abele-node`, not merely the CLI's `stop`, while supervised.
 
+### How long a stop takes
+
+launchd (`ExitTimeOut`), systemd (`TimeoutStopSec`) and Compose (`stop_grace_period`) kill a
+daemon that has not stopped after 45 seconds; keep that value in your own service files. launchd
+allows only 20 seconds when `ExitTimeOut` is missing. The daemon itself takes at most 40 seconds.
+All its phases share that one deadline: a request, an agent or a checkout that never answers is
+left behind, named in the log as `shutdown_phase_unfinished: <phase>`, and the daemon still closes
+its database and releases the state folder. What was left stays on record and the next start ends
+it. An agent that cannot outlive the daemon (Codex, ACP) and is still starting is ended at once;
+the message it was started for waits for the next start.
+
 ## State, logs and diagnostics
 
 Run `abele-node --version` (or `abele-node version`) to print the installed package
@@ -713,8 +731,11 @@ moving state, and use the reported physical path to address the running instance
 
 - `node.sqlite` plus WAL/SHM: identities, token hashes, sessions, queue, receipts,
   prompts, journals, jobs and retained content/diff/artifact bytes.
-- `daemon.lock`: PID, port, node identity, detected provider configuration and the
+- `daemon.lock`: PID, the start time the OS records for it (`start_identity`), port, node identity, detected provider configuration and the
   ready private endpoint in `control_socket`.
+- `daemon-owner.sqlite`: an empty file the running daemon keeps locked. The OS drops the lock when
+  the process ends, however it ends; the file itself stays and needs no cleanup or backup. Do not
+  remove it while a daemon runs.
 - `file-recovery/`: protected pre-write copies for [editing/restore](editing.md),
   bounded to 32 copies / 16 MiB per workspace.
 - `worktrees/`: default managed worktree root, unless explicitly configured otherwise.
@@ -796,15 +817,15 @@ model inference. Runtime diagnostics can contain local paths; redact before shar
 Checking for a release (30 s request timeout)
 Pausing agent turns (2 sessions kept alive)
 Downloading the installer and checksums
-Downloading AbeleNode 0.4.88 (linux-arm64; size reported when known)
-Downloading AbeleNode 0.4.88: 12.0 MiB / 24.0 MiB (50%), 3.0 MiB/s, 4 s left
+Downloading AbeleNode 0.4.89 (linux-arm64; size reported when known)
+Downloading AbeleNode 0.4.89: 12.0 MiB / 24.0 MiB (50%), 3.0 MiB/s, 4 s left
 Downloading checksums
 Verifying archive and checksums
 Installing (validating runtime before service stop)
 Waiting for service stop (45 s polling timeout)
 Restarting the service
 Waiting for health (15 attempts, 1 s between attempts)
-Done: 0.4.32 → 0.4.88
+Done: 0.4.32 → 0.4.89
 ```
 
 Terminal downloads update in place. Pipes receive a line approximately every 10%
@@ -834,7 +855,7 @@ installers without progress support show a waiting heartbeat during the handoff.
 
    ```sh
    git fetch --tags origin
-   git checkout v0.4.88  # example; select an existing release
+   git checkout v0.4.89  # example; select an existing release
    npm ci --ignore-scripts
    npm run types
    npm test
@@ -891,7 +912,7 @@ For manual/source installations:
 | Symptom                                         | What to check                                                                                                                                                                                                                                                                                                                                                     |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `EADDRINUSE` / port 7777 in use                 | Another daemon/service may already own it. Run `status` with the correct state, inspect `lsof -nP -iTCP:7777 -sTCP:LISTEN` on macOS or `ss -ltnp` on Linux. Stop the owner or choose `--port 7779` and enroll that native endpoint. Never kill an unknown process.                                                                                                |
-| `already_running`                               | One daemon per state. Check service supervision before starting a foreground copy.                                                                                                                                                                                                                                                                                |
+| `already_running`                               | One daemon per state, also across containers that share a volume. Stop the other one first; check service supervision before starting a foreground copy.                                                                                                                                                                                                          |
 | `lock_needs_doctor`                             | An unreadable/corrupt lock is not proof of a dead process. Inspect the lock and process ownership; do not blindly delete it.                                                                                                                                                                                                                                      |
 | Claude unavailable                              | Run `abele-node doctor` or `abele-node status`: human output gives the cause and repair command (`claude.diagnostic` with `--json`). Versions >=2.1.285 and <3.0.0 require all public flags and acceptance of the permission prompt flags. Run `claude update` for old/missing flags, then reinstall with `sh install.sh --claude-path /absolute/path/to/claude`. |
 | CLI login fails                                 | Authenticate your own CLI as the same OS user, with the service's HOME. Compatibility checks do not test account login/quota.                                                                                                                                                                                                                                     |

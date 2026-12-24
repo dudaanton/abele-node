@@ -24,6 +24,7 @@ import {
   type ChatCheckpointsRequest,
 } from '@abele/node-protocol'
 import { canonical, type NodeCore } from './index.js'
+import { PreparedRequests } from './prepared-requests.js'
 import {
   captureNative,
   nativeHeader as readNativeHeader,
@@ -174,9 +175,11 @@ type Checkpoint = {
 export class ChatCheckpoints {
   readonly busy = new Set<string>()
   private readonly nativeRoot: NativeCheckpointRoot
+  private readonly prepared: PreparedRequests
   constructor(private core: NodeCore) {
     // NodeCore already pinned this path at startup; do not follow a later substitution.
     this.nativeRoot = new NativeCheckpointRoot(core.stateDir, { canonical: true })
+    this.prepared = new PreparedRequests({ core }, 'restore')
   }
   async capture(session_id: string, input_id: string) {
     const session = this.core.session(session_id)
@@ -253,7 +256,7 @@ export class ChatCheckpoints {
   }
   private assertIdle(actor: AuthorityContext, session_id: string) {
     if (this.busy.has(session_id)) throw new ChannelError('resource_busy')
-    this.core.checkExecution(actor.installation_id, session_id)
+    this.core.checkOwnerExecution(actor.installation_id, session_id)
     const state = this.core.claude.live.state(session_id)
     if (
       !['idle', 'none'].includes(state.process) ||
@@ -270,22 +273,58 @@ export class ChatCheckpoints {
     if (!schema) throw new ChannelError('unsupported_method')
     const parsed = schema.safeParse(raw)
     if (!parsed.success) throw new ChannelError('invalid_params')
-    const p = parsed.data as Partial<ChatRestoreRequest> & { session_id: string },
-      session = this.core.session(p.session_id)
+    const p = parsed.data as { session_id: string }
+    this.core.session(p.session_id)
     this.core.authority.check(actor, 'read', p.session_id)
     if (method === 'chat.restore') {
       const previous = this.core.operationReceipt(actor, method, parsed.data, operation)
-      if (previous) return previous.result
-      if (
-        this.core.db
-          .prepare('SELECT 1 FROM chat_restore_attempts WHERE principal_id=? AND operation_id=?')
-          .get(actor.installation_id, operation!)
+      if (previous) return this.prepared.answer(previous.result)
+      if (this.attempted(actor, operation!)) throw new ChannelError('outcome_unknown')
+      const attempt = { reserved: false, touched: false }
+      return this.prepared.run(
+        actor,
+        p.session_id,
+        method,
+        parsed.data,
+        operation!,
+        async (stopped) => {
+          try {
+            return await this.perform(actor, method, parsed.data, operation, stopped, attempt)
+          } catch (error) {
+            // Refused for good only while this request has changed nothing and no copy of it may have:
+            // what is on disk after a later failure is unknown, and its attempt blocks a repeat.
+            if (!stopped() || attempt.touched) throw error
+            if (!attempt.reserved && this.attempted(actor, operation!)) throw error
+            return this.core.commitOperation(actor, method, parsed.data, operation, () =>
+              this.prepared.refusal(p.session_id)
+            )
+          }
+        }
       )
-        throw new ChannelError('outcome_unknown')
+    }
+    return this.perform(actor, method, parsed.data, operation)
+  }
+  private attempted(actor: AuthorityContext, operation: string) {
+    return !!this.core.db
+      .prepare('SELECT 1 FROM chat_restore_attempts WHERE principal_id=? AND operation_id=?')
+      .get(actor.installation_id, operation)
+  }
+  private async perform(
+    actor: AuthorityContext,
+    method: string,
+    data: unknown,
+    operation: string | undefined,
+    stopped = () => false,
+    attempt = { reserved: false, touched: false }
+  ) {
+    const p = data as Partial<ChatRestoreRequest> & { session_id: string },
+      session = this.core.session(p.session_id)
+    const checkStop = () => {
+      if (stopped()) throw new ChannelError('owner_restart_required')
     }
     if (session.provider !== 'pi') throw new ChannelError('unsupported_method')
     if (method === 'chat.checkpoints') {
-      const page = parsed.data as ChatCheckpointsRequest
+      const page = data as ChatCheckpointsRequest
       const forward = page.after_seq !== undefined
       const cursor = page.after_seq ?? page.before_seq
       const rows: { body: string }[] = []
@@ -319,6 +358,7 @@ export class ChatCheckpoints {
       checkpoint.files,
       await snapshotFiles(root, Object.keys(checkpoint.files))
     )
+    checkStop()
     const checkBinding = () => {
       if (
         realpathSync(this.core.resources.lsp.sessionRoot(p.session_id)) !== root ||
@@ -379,14 +419,15 @@ export class ChatCheckpoints {
     const originalFiles = p.restore_files
       ? await snapshotFiles(root, Object.keys(checkpoint.files))
       : undefined
+    checkStop()
     this.assertIdle(actor, p.session_id)
     checkBinding()
-    const previous = this.core.reserveOperation(actor, method, parsed.data, operation!, () =>
+    const previous = this.core.reserveOperation(actor, method, data, operation!, () =>
       this.core.db.prepare('INSERT INTO chat_restore_attempts VALUES(?,?,?,?)').run(
         actor.installation_id,
         operation!,
         createHash('sha256')
-          .update(canonical({ method, params: parsed.data }))
+          .update(canonical({ method, params: data }))
           .digest('hex'),
         JSON.stringify({
           session_id: p.session_id,
@@ -399,17 +440,22 @@ export class ChatCheckpoints {
       )
     )
     if (previous) return previous.result
+    attempt.reserved = true
     this.busy.add(p.session_id)
     try {
       await this.core.claude.live.stop(p.session_id, 'chat_restore')
-      this.core.checkExecution(actor.installation_id, p.session_id)
+      checkStop()
+      this.core.checkOwnerExecution(actor.installation_id, p.session_id)
       checkBinding()
       // Recheck after stopping: no preview grants permission to discard a later edit.
       if (p.restore_files)
         await restoreFiles(root, checkpoint.files, p.restore_files.changes, () => {
-          this.core.checkExecution(actor.installation_id, p.session_id)
+          checkStop()
+          this.core.checkOwnerExecution(actor.installation_id, p.session_id)
           checkBinding()
+          attempt.touched = true
         })
+      attempt.touched = true
       let destination = session
       if (p.action === 'branch') {
         const target = this.core.resources.targets.currentTarget(p.session_id)?.target
@@ -428,7 +474,7 @@ export class ChatCheckpoints {
         file = join(dir, native_id + '.jsonl')
       writeNative(this.nativeRoot, checkpoint.native, file, native_id, root)
       const updated = { ...destination, native_session_id: native_id, native_session_file: file }
-      return this.core.commitOperation(actor, method, parsed.data, operation, () => {
+      return this.core.commitOperation(actor, method, data, operation, () => {
         this.core.db
           .prepare('UPDATE sessions SET body=? WHERE session_id=?')
           .run(JSON.stringify(updated), destination.session_id)
@@ -452,7 +498,9 @@ export class ChatCheckpoints {
           }
         )
         let input: unknown
-        if (p.action === 'retry' || p.action === 'edit') {
+        // The files are already back, so the conversation follows them even after a Stop. Only
+        // the message is withheld: the result then has no input and the chat stays stopped.
+        if ((p.action === 'retry' || p.action === 'edit') && !stopped()) {
           const row = this.core.db
             .prepare('SELECT body FROM inputs WHERE input_id=?')
             .get(checkpoint.input_id) as { body: string }

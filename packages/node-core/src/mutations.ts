@@ -12,6 +12,7 @@ import {
   readFileSync,
   readSync,
   opendirSync,
+  readdirSync,
   unlinkSync,
   mkdirSync,
   chmodSync,
@@ -71,6 +72,18 @@ type Copy = {
   file_path: string
   content_id: string
   size: number
+}
+/** On a disk that ignores case both names are this one entry; a hard link is a second entry. */
+const caseOnlyRename = (source: string, destination: string) => {
+  if (source === destination || source.toLowerCase() !== destination.toLowerCase()) return false
+  if (dirname(source) !== dirname(destination)) return false
+  const names = readdirSync(dirname(source))
+  if (!names.includes(basename(source)) || names.includes(basename(destination))) return false
+  try {
+    return sameInode(lstatSync(source), lstatSync(destination))
+  } catch {
+    return false
+  }
 }
 const requestHash = (method: Method, params: Params) => hash(canonical({ method, params }))
 const sameInode = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) =>
@@ -183,16 +196,15 @@ export class FileMutationCoordinator {
   }
   fault?: (point: 'before_check' | 'after_intent' | 'after_truncate' | 'after_write') => void
   operationFault?: (point: 'after_intent' | 'destination_created' | 'source_removed') => void
-  private serial: Promise<unknown> = Promise.resolve()
   constructor(private r: ResourceServices) {}
   write(actor: AuthorityContext, params: FileWrite, operation?: string) {
-    return this.schedule(() => this.apply(actor, 'workspace.write', params, operation))
+    return this.schedule(params, () => this.apply(actor, 'workspace.write', params, operation))
   }
   restore(actor: AuthorityContext, params: FileRestore, operation?: string) {
-    return this.schedule(() => this.apply(actor, 'workspace.restore', params, operation))
+    return this.schedule(params, () => this.apply(actor, 'workspace.restore', params, operation))
   }
   writeRepository(actor: AuthorityContext, params: RepositoryWrite, operation?: string) {
-    return this.schedule(async () => {
+    return this.schedule(params, async () => {
       await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
@@ -200,7 +212,7 @@ export class FileMutationCoordinator {
     })
   }
   restoreRepository(actor: AuthorityContext, params: RepositoryRestore, operation?: string) {
-    return this.schedule(async () => {
+    return this.schedule(params, async () => {
       await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
@@ -213,7 +225,7 @@ export class FileMutationCoordinator {
     params: Record<string, unknown>,
     operation?: string
   ) {
-    return this.schedule(async () => {
+    return this.schedule(params, async () => {
       const previous = this.r.core.operationReceipt(actor, method, params, operation)
       if (previous) return previous.result
       const pending = this.r.core.db
@@ -346,7 +358,9 @@ export class FileMutationCoordinator {
         throw e
       }
     }
-    if (destination && exists(destination)) return this.finishOperation(row, intent, 'conflict')
+    const recase = kind === 'move' && caseOnlyRename(source!, destination!)
+    if (destination && !recase && exists(destination))
+      return this.finishOperation(row, intent, 'conflict')
     const parents = new Map<string, number>(),
       parentStamps = new Map<string, { dev: number; ino: number }>()
     let sourceFd: number | undefined, destinationFd: number | undefined
@@ -435,6 +449,11 @@ export class FileMutationCoordinator {
             offset += n
           }
           fsyncSync(destinationFd)
+        } else if (recase) {
+          // Both spellings are one directory entry: a link cannot be made, nothing is overwritten.
+          if (!caseOnlyRename(source!, destination!)) throw new ChannelError('stale_revision')
+          renameSync(anchored(source!), anchored(destination!))
+          this.operationFault?.('source_removed')
         } else if (kind === 'move') {
           // Exclusive hard-link publication is a same-target move, never an overwriting rename.
           linkSync(anchored(source!), anchored(destination!))
@@ -451,7 +470,7 @@ export class FileMutationCoordinator {
         }
         for (const fd of parents.values()) fsyncSync(fd)
         if (kind === 'copy' || kind === 'mkdir') this.operationFault?.('destination_created')
-        if (source && (kind === 'move' || kind === 'remove') && exists(source))
+        if (source && (kind === 'move' || kind === 'remove') && !recase && exists(source))
           return this.finishOperation(row, intent, 'outcome_unknown')
         if (
           destination &&
@@ -489,10 +508,22 @@ export class FileMutationCoordinator {
       for (const fd of parents.values()) closeSync(fd)
     }
   }
-  private schedule(work: () => unknown) {
-    const task = this.serial.then(work)
-    this.serial = task.catch(() => {})
-    return task
+  /**
+   * Changes to one repository apply in order. One that waits there, for a worktree being deleted,
+   * holds back no other repository.
+   */
+  private schedule<T>(params: object, work: () => T | Promise<T>) {
+    return this.r.git.serialize('file-write:' + this.repositoryKey(params), async () => work())
+  }
+  private repositoryKey(params: object) {
+    const { worktree_id, workspace_id } = params as Record<string, unknown>
+    if (worktree_id) return this.r.repository.repositoryKey(String(worktree_id))
+    try {
+      const { project_id } = this.r.workspaces.get(String(workspace_id))
+      return this.r.projects.get(project_id).git_common_dir ?? project_id
+    } catch {
+      return String(workspace_id)
+    }
   }
   private applyDirectory(
     actor: AuthorityContext,
@@ -519,11 +550,12 @@ export class FileMutationCoordinator {
         throw e
       }
     }
+    const recase = !!destination && caseOnlyRename(snapshot.root, destination)
     if (
       destination &&
       (destination === snapshot.root ||
         destination.startsWith(snapshot.root + '/') ||
-        exists(destination))
+        (!recase && exists(destination)))
     )
       return this.finishOperation(row, intent, 'conflict')
     const parents = new Map<string, number>()
@@ -580,7 +612,8 @@ export class FileMutationCoordinator {
         )
           return this.finishOperation(row, intent, 'conflict')
         if (destination) {
-          if (exists(destination)) return this.finishOperation(row, intent, 'conflict')
+          if (recase ? !caseOnlyRename(snapshot.root, destination) : exists(destination))
+            return this.finishOperation(row, intent, 'conflict')
           renameSync(snapshot.root, destination)
           this.operationFault?.('destination_created')
           if (!sameInode(snapshot.entries[0]!, lstatSync(destination)))
@@ -1063,6 +1096,7 @@ export class FileMutationCoordinator {
         if (e instanceof ChannelError && e.code === 'storage_unavailable') throw e
         // A partial write is never a clean rejection: the durable copy is the recovery exit.
       }
+      if (state === 'saved') this.r.lsp.saved(workspace, params.path, repository)
       return this.finish(row, intent, state)
     } finally {
       if (fd !== undefined) closeSync(fd)

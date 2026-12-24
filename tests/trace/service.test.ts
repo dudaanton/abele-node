@@ -401,6 +401,12 @@ describe('recorded runs through the node', () => {
         'Toggle on'
       )
       await l.close()
+      await l.until(
+        () => s.request('trace.v1.runs', { project_id: s.project_id }).runs[0].state !== 'recording'
+      )
+      expect(s.request('trace.v1.runs', { project_id: s.project_id }).runs[0].name).toBe(
+        'Toggle on'
+      )
       s.request('trace.v1.delete', { project_id: s.project_id, run_id: run.id })
       expect(existsSync(join(chosen, run.id))).toBe(false)
       expect(

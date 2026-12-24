@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { ChannelError } from '@abele/channel-protocol'
 import { NodeCore } from '../packages/node-core/src/index.js'
 const dirs: string[] = [],
   cores: NodeCore[] = []
@@ -333,6 +334,132 @@ it('reserves an external deletion target against execution throughout validation
   ).toEqual({ worktree_id, state: 'deleted' })
   expect(admissions).toEqual([false, false])
 })
+async function externalTarget(s: Awaited<ReturnType<typeof setup>>) {
+  const external = join(s.dir, 'external')
+  git(s.folder, 'worktree', 'add', '-b', 'side', external)
+  await s.request('project.repository_settings', {
+    project_id: s.project.project_id,
+    external_read: true,
+  })
+  const worktree_id = (
+    await s.request('repository.v1.worktrees', { project_id: s.project.project_id })
+  ).entries.find((e: any) => e.kind === 'external').worktree_id
+  const remove = async () => {
+    const observed = (await s.request('repository.v1.observe', { worktree_id })).revision
+    return s.request('repository.v1.worktree.delete', {
+      worktree_id,
+      expected_head: observed.head,
+      expected_observation_id: observed.observation_id,
+    })
+  }
+  return { external, worktree_id, remove }
+}
+it('deletes a clean worktree larger than the folder browsing limit', async () => {
+  const s = await setup()
+  mkdirSync(join(s.folder, 'many'))
+  for (let i = 0; i < 10001; i++) writeFileSync(join(s.folder, 'many', String(i)), '')
+  git(s.folder, 'add', '.')
+  git(s.folder, 'commit', '-qm', 'many')
+  const t = await externalTarget(s)
+  expect(await t.remove()).toEqual({ worktree_id: t.worktree_id, state: 'deleted' })
+  expect(existsSync(t.external)).toBe(false)
+})
+it('reads the outcome of a deletion that outlasted the request budget', async () => {
+  const s = await setup(),
+    t = await externalTarget(s)
+  const run = s.core.resources.git.run.bind(s.core.resources.git)
+  vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (...args) => {
+    const result = await run(...args)
+    if (args[1].kind === 'worktree.remove') {
+      const now = Date.now.bind(Date)
+      vi.spyOn(Date, 'now').mockImplementation(() => now() + 60000)
+    }
+    return result
+  })
+  expect(await t.remove()).toEqual({ worktree_id: t.worktree_id, state: 'deleted' })
+})
+it('lifts the fence when a deletion fails after the request budget', async () => {
+  const s = await setup(),
+    t = await externalTarget(s)
+  const run = s.core.resources.git.run.bind(s.core.resources.git)
+  vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (...args) => {
+    if (args[1].kind !== 'worktree.remove') return run(...args)
+    const now = Date.now.bind(Date)
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 60000)
+    throw new ChannelError('git_failed')
+  })
+  expect(await t.remove()).toMatchObject({ state: 'not_applied', reservation_retained: false })
+  expect(existsSync(join(t.external, 'sample'))).toBe(true)
+})
+it('stops a long deletion for shutdown without leaving git behind or a fence', async () => {
+  const s = await setup(),
+    t = await externalTarget(s),
+    started = join(s.dir, 'started'),
+    slow = join(s.dir, 'slow-git')
+  writeFileSync(
+    slow,
+    `#!/bin/sh\ncase " $* " in *" worktree remove "*) : > '${started}'; exec sleep 600;; esac\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o700 }
+  )
+  Object.defineProperty(s.core.resources.git, 'executable', { value: slow })
+  const removal = t.remove()
+  while (!existsSync(started)) await new Promise((r) => setTimeout(r, 20))
+  s.core.resources.git.interruptCheckouts()
+  expect(await removal).toMatchObject({ state: 'not_applied', reservation_retained: false })
+  expect(existsSync(join(t.external, 'sample'))).toBe(true)
+})
+it('serves every repository while a long deletion runs in one of them', async () => {
+  const s = await setup(),
+    t = await externalTarget(s),
+    started = join(s.dir, 'started'),
+    go = join(s.dir, 'go'),
+    slow = join(s.dir, 'slow-git'),
+    second = join(s.dir, 'second')
+  mkdirSync(second)
+  git(second, 'init', '-b', 'trunk')
+  git(second, 'config', 'user.name', 'Fixture')
+  git(second, 'config', 'user.email', 'fixture@example.invalid')
+  writeFileSync(join(second, 'sample'), 'initial')
+  git(second, 'add', '.')
+  git(second, 'commit', '-m', 'initial')
+  const project = await s.request('project.register', { path: second, trust: 'untrusted' })
+  const rootOf = async (project_id: string) =>
+    (await s.request('repository.v1.worktrees', { project_id })).entries.find(
+      (e: any) => e.kind === 'root'
+    ).worktree_id
+  const here = await rootOf(s.project.project_id),
+    there = await rootOf(project.project_id)
+  writeFileSync(
+    slow,
+    `#!/bin/sh\ncase " $* " in *" worktree remove "*) : > '${started}'; while [ ! -e '${go}' ]; do sleep 0.05; done;; esac\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o700 }
+  )
+  Object.defineProperty(s.core.resources.git, 'executable', { value: slow })
+  const removal = t.remove()
+  while (!existsSync(started)) await new Promise((r) => setTimeout(r, 20))
+  const repository = s.core.resources.repository as any
+  expect(repository.active).toBe(0)
+  const write = (worktree_id: string) =>
+    s.request('repository.v1.write', {
+      worktree_id,
+      path: 'created',
+      expected_content_id: null,
+      text: 'new',
+    })
+  // This save waits for the repository being changed; nothing else waits behind it.
+  let saved = false
+  const waiting = write(here).then(() => (saved = true))
+  while (!repository.readers.length) await new Promise((r) => setTimeout(r, 5))
+  await write(there)
+  await s.request('repository.v1.observe', { worktree_id: there })
+  await s.request('repository.v1.observe', { worktree_id: here })
+  expect(saved).toBe(false)
+  writeFileSync(go, '')
+  expect(await removal).toEqual({ worktree_id: t.worktree_id, state: 'deleted' })
+  await waiting
+  expect(existsSync(join(second, 'created'))).toBe(true)
+  expect(existsSync(join(s.folder, 'created'))).toBe(true)
+}, 40000)
 it('refuses deletion of a target with an already admitted execution lease', async () => {
   const s = await setup(),
     external = join(s.dir, 'external')

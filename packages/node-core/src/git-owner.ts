@@ -44,8 +44,20 @@ const tail = (text: string, bytes = 4000) => {
 export class OwnerGit {
   constructor(
     readonly executable = '/usr/bin/git',
-    readonly timeoutMs = 120000
+    readonly timeoutMs = 120000,
+    /** How long a stopped git may take to remove its locks before it is killed. */
+    readonly graceMs = 5000
   ) {}
+  private running = new Set<(graceMs: number) => void>()
+  private interrupted = false
+  /**
+   * For shutdown: end every git in progress with all it started, and start no more; callers get
+   * `git_interrupted`.
+   */
+  interrupt(graceMs = this.graceMs) {
+    this.interrupted = true
+    for (const stop of this.running) stop(graceMs)
+  }
   async run(
     cwd: string,
     args: string[],
@@ -65,6 +77,7 @@ export class OwnerGit {
         filters.push('-c', key + (key.endsWith('.required') ? '=false' : '='))
       }
     }
+    if (this.interrupted) throw new ChannelError('git_interrupted')
     const env: NodeJS.ProcessEnv = Object.fromEntries(
       Object.entries(process.env).filter(
         ([key]) => !key.startsWith('GIT_') && key !== 'EMAIL' && key !== 'SSH_ASKPASS'
@@ -122,14 +135,40 @@ export class OwnerGit {
       const out: Buffer[] = [],
         err: Buffer[] = []
       let bytes = 0,
-        failure: string | undefined
-      const stop = () => {
+        failure: string | undefined,
+        forced: NodeJS.Timeout | undefined,
+        killed = false
+      /** Signal what is left of the group (0 only looks); false when nothing of ours is. */
+      const signal = (name: 'SIGTERM' | 'SIGKILL' | 0) => {
+        if (child.exitCode !== null || child.signalCode !== null)
+          // A group keeps the number of its ended leader from being used again. A process that
+          // has it now is somebody else's, and so is its group.
+          try {
+            process.kill(child.pid!, 0)
+            return false
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'ESRCH') return false
+          }
         try {
-          process.kill(-child.pid!, 'SIGKILL')
+          return process.kill(-child.pid!, name)
         } catch {
-          child.kill('SIGKILL')
+          return child.kill(name)
         }
       }
+      // Asked first: a killed git leaves its index.lock behind, which blocks every later write.
+      const stop = (graceMs = this.graceMs) => {
+        if (forced) return
+        forced = setTimeout(() => {
+          killed = true
+          signal('SIGKILL')
+        }, graceMs)
+        signal('SIGTERM')
+      }
+      const interrupt = (graceMs: number) => {
+        failure ??= 'git_interrupted'
+        stop(graceMs)
+      }
+      this.running.add(interrupt)
       const collect = (into: Buffer[]) => (chunk: Buffer) => {
         bytes += chunk.byteLength
         if (bytes > limit) {
@@ -149,10 +188,15 @@ export class OwnerGit {
       }, options.timeoutMs ?? this.timeoutMs)
       child.once('error', () => {
         clearTimeout(timer)
+        clearTimeout(forced)
+        this.running.delete(interrupt)
         reject(new ChannelError('repository_unavailable'))
       })
-      child.once('close', (code) => {
-        clearTimeout(timer)
+      const settle = (code: number | null) => {
+        // A hook's helper may outlive a stopped git without holding its pipes.
+        if (forced && !killed && signal(0)) return void setTimeout(() => settle(code), 50)
+        clearTimeout(forced)
+        this.running.delete(interrupt)
         if (failure) return reject(new ChannelError(failure))
         const stdout = Buffer.concat(out)
         resolve({
@@ -160,6 +204,10 @@ export class OwnerGit {
           stdout,
           output: tail(Buffer.concat(err).toString('utf8') + '\n' + stdout.toString('utf8')),
         })
+      }
+      child.once('close', (code) => {
+        clearTimeout(timer)
+        settle(code)
       })
     })
   }

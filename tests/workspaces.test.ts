@@ -398,6 +398,142 @@ async function registered(s: ReturnType<typeof setup>) {
     project_id: string
   }
 }
+/** The real git, with `worktree add` held back as a large checkout would be. */
+function slowCheckout(dir: string, seconds: number, only = '') {
+  const executable = join(dir, 'slow-git')
+  writeFileSync(
+    executable,
+    `#!/bin/sh\ncase " $* " in *" worktree add "*${only}*) : > '${join(dir, 'started')}'; sleep ${seconds} & child=$!; trap 'kill $child; exit 143' TERM; wait $child;; esac\nexec '${gitExecutable}' "$@"\n`,
+    { mode: 0o700 }
+  )
+  return executable
+}
+it('creates a worktree whose checkout outlasts the general git deadline', async () => {
+  const s = setup()
+  const p = await registered(s)
+  Object.defineProperty(s.core.resources, 'git', {
+    value: new GitRunner(5000, 512 * 1024, slowCheckout(s.dir, 6)),
+  })
+  const created = (await s.request('workspace.create', {
+    project_id: p.project_id,
+    branch: 'large',
+  })) as any
+  await s.core.resources.jobs.drain()
+  expect(await s.request('workspace.get', { workspace_id: created.workspace_id })).toMatchObject({
+    state: 'ready',
+  })
+})
+it('does not wait for a long checkout on shutdown and finishes it after the restart', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const git = s.core.resources.git
+  Object.defineProperty(s.core.resources, 'git', {
+    value: new GitRunner(15000, 512 * 1024, slowCheckout(s.dir, 600)),
+  })
+  const created = (await s.request('workspace.create', {
+    project_id: p.project_id,
+    branch: 'large',
+  })) as any
+  const running = s.core.resources.jobs.drain()
+  while (!existsSync(join(s.dir, 'started'))) await new Promise((r) => setTimeout(r, 20))
+  s.core.resources.jobs.stopGraceMs = 100
+  await s.core.resources.stop()
+  await running
+  expect(s.core.resources.jobs.get(created.job_id).state).toBe('running')
+  s.core.close()
+  cores.splice(cores.indexOf(s.core), 1)
+  const reopened = new NodeCore(s.state, { git })
+  cores.push(reopened)
+  await reopened.resources.jobs.drain()
+  expect(reopened.resources.workspaces.get(created.workspace_id).state).toBe('ready')
+})
+it('leaves a checkout for the next start when requests in flight delay the shutdown', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const git = s.core.resources.git
+  Object.defineProperty(s.core.resources, 'git', {
+    value: new GitRunner(15000, 512 * 1024, slowCheckout(s.dir, 600)),
+  })
+  const created = (await s.request('workspace.create', {
+    project_id: p.project_id,
+    branch: 'large',
+  })) as any
+  const running = s.core.resources.jobs.drain()
+  while (!existsSync(join(s.dir, 'started'))) await new Promise((r) => setTimeout(r, 20))
+  // The daemon stops checkouts while it still waits for its channels, before it stops the jobs.
+  s.core.resources.git.interruptCheckouts()
+  await running
+  expect(s.core.resources.jobs.get(created.job_id).state).toBe('running')
+  await s.core.resources.stop()
+  s.core.close()
+  cores.splice(cores.indexOf(s.core), 1)
+  const reopened = new NodeCore(s.state, { git })
+  cores.push(reopened)
+  await reopened.resources.jobs.drain()
+  expect(reopened.resources.workspaces.get(created.workspace_id).state).toBe('ready')
+})
+it('creates worktrees elsewhere while checkouts of one repository are slow', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const second = join(s.dir, 'second')
+  mkdirSync(second)
+  git(second, 'init', '-b', 'main')
+  git(second, 'config', 'user.name', 'Fixture')
+  git(second, 'config', 'user.email', 'fixture@example.invalid')
+  writeFileSync(join(second, 'file'), 'text\n')
+  git(second, 'add', '.')
+  git(second, 'commit', '-m', 'fixture')
+  const other = (await s.request('project.register', { path: second, trust: 'untrusted' })) as any
+  Object.defineProperty(s.core.resources, 'git', {
+    value: new GitRunner(15000, 512 * 1024, slowCheckout(s.dir, 600, 'large')),
+  })
+  const jobs = s.core.resources.jobs
+  const create = async (project_id: string, branch: string) =>
+    (await s.request('workspace.create', { project_id, branch })) as any
+  // More of them than there are workers: they wait for each other, not for a worker.
+  const slow = []
+  for (let i = 0; i < 5; i++) slow.push(await create(p.project_id, 'large' + i))
+  const running = jobs.drain()
+  while (!existsSync(join(s.dir, 'started'))) await new Promise((r) => setTimeout(r, 20))
+  const late = await create(other.project_id, 'late')
+  expect(jobs.drain()).toBe(running)
+  await vi.waitFor(() => expect(jobs.get(late.job_id).state).toBe('succeeded'), 15000)
+  expect(slow.map((job) => jobs.get(job.job_id).state)).toEqual([
+    'running',
+    ...Array(4).fill('queued'),
+  ])
+  s.core.resources.git.interruptCheckouts()
+  await running
+  // An interrupted job waits for the next start; the same run does not try it again.
+  expect(jobs.get(slow[0].job_id).state).toBe('running')
+}, 40000)
+it('does not accept a checkout that git never finished', async () => {
+  const s = setup()
+  const p = await registered(s)
+  const created = (await s.request('workspace.create', {
+    project_id: p.project_id,
+    branch: 'cut-off',
+  })) as any
+  const jobs = s.core.resources.jobs
+  jobs.fault = () => {
+    throw new Error('killed')
+  }
+  // The branch comes first, then the worktree: git is killed inside the second.
+  await expect(jobs.drain()).rejects.toThrow('killed')
+  await expect(jobs.drain()).rejects.toThrow('killed')
+  jobs.fault = undefined
+  const path = s.core.resources.workspaces.get(created.workspace_id).path
+  const gitDir = git(path, 'rev-parse', '--absolute-git-dir').trim()
+  // What git leaves then: registered with its branch and HEAD, still locked, files missing.
+  writeFileSync(join(gitDir, 'locked'), 'initializing')
+  rmSync(join(path, '.hidden'))
+  await jobs.drain()
+  expect(jobs.get(created.job_id)).toMatchObject({
+    state: 'needs_attention',
+    error: 'unmanaged_workspace',
+  })
+  expect(s.core.resources.workspaces.get(created.workspace_id).state).toBe('needs_attention')
+})
 it('places branch-named worktrees beside the repository by default', async () => {
   const s = setup()
   const p = await registered(s)

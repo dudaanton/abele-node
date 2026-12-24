@@ -7,9 +7,16 @@ import type {
   ProcessProbe,
   ProviderRun,
 } from '@abele/provider-contract'
-import { ProcessSupervisor, systemProcessProbe } from '@abele/provider-claude'
+import {
+  ProcessSupervisor,
+  cleanupMarkedRun,
+  markedProcesses,
+  systemProcessProbe,
+} from '@abele/provider-claude'
+import { existsSync, realpathSync, rmSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { discoverAgents, readAgentConfig, AGENT_ID, AGENTS_FILE, type AcpAgent } from './agents.js'
+import { ACP_PROCESS_MARKER, acpScopes } from './scope.js'
 import { startAcpSession, ACP_PROTOCOL_VERSION } from './session.js'
 
 export interface AcpOptions {
@@ -29,6 +36,7 @@ const MODES = ['manual', 'bypassPermissions']
 export class AcpProviderAdapter {
   readonly configuration: Record<string, any>
   readonly liveAvailable = true
+  readonly detachable = false
   private agents: AcpAgent[] = []
   private readAt = 0
   private diagnostic: string | null = null
@@ -111,8 +119,13 @@ export class AcpProviderAdapter {
     if (settings.permission_mode !== undefined && !MODES.includes(settings.permission_mode))
       throw new Error('invalid_session_settings')
   }
-  async reconcile(evidence: ProcessIdentity[]) {
-    await ProcessSupervisor.cleanup(evidence, 300, this.probe)
+  async reconcile(evidence: ProcessIdentity[], directory?: string) {
+    // Runs of earlier releases have no marker, and a confirmed cleanup removes it.
+    if (!directory || !existsSync(directory))
+      return ProcessSupervisor.cleanup(evidence, 300, this.probe)
+    const marker = acpScopes.read(realpathSync(this.options.stateDir), directory)
+    await cleanupMarkedRun(evidence, () => markedProcesses(ACP_PROCESS_MARKER, marker), 300)
+    rmSync(directory, { recursive: true, force: true })
   }
   /** Delegated work runs one process per message; ACP agents are owner sessions only. */
   async startTurn(): Promise<ProviderRun> {
@@ -128,6 +141,7 @@ export class AcpProviderAdapter {
       {
         agent: { ...agent, executable: agent.executable },
         probe: this.probe,
+        stateDir: realpathSync(this.options.stateDir),
         ...(this.options.setupTimeoutMs ? { setupTimeoutMs: this.options.setupTimeoutMs } : {}),
         ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
       },

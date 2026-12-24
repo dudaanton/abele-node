@@ -1,6 +1,13 @@
 // The worker survives daemon loss long enough to terminate its independent Claude process group.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { descendants, identity, ProcessSupervisor, type ProcessIdentity } from './supervisor.js'
+import {
+  descendants,
+  identity,
+  ProcessSupervisor,
+  systemProcessProbe,
+  type ProcessIdentity,
+} from './supervisor.js'
+import { stillOwned, unchanged } from './evidence.js'
 import { cleanupRunIpc } from './ipc.js'
 import { dirname } from 'node:path'
 let child: ChildProcessWithoutNullStreams | undefined
@@ -20,11 +27,7 @@ async function stop(code = 1) {
     try {
       const expected = inventory.find((p) => p.pid === child!.pid)
       const actual = identity(child.pid)
-      if (
-        expected &&
-        actual?.fingerprint === expected.fingerprint &&
-        actual.group === expected.group
-      )
+      if (expected && actual && unchanged(expected, actual))
         inventory = [...inventory, ...descendants(child.pid)]
     } catch {}
   }
@@ -82,16 +85,10 @@ process.on('message', (raw: any) => {
         try {
           const expected = inventory.find((p) => p.pid === child!.pid)
           const actual = identity(child!.pid!)
-          if (
-            actual &&
-            expected &&
-            (actual.fingerprint !== expected.fingerprint || actual.group !== expected.group)
-          )
+          if (actual && expected && !unchanged(expected, actual))
             throw new Error('process_identity_changed')
           const fresh = actual ? descendants(child!.pid!) : []
-          const map = new Map(inventory.map((p) => [p.pid, p]))
-          for (const p of fresh) map.set(p.pid, p)
-          inventory = [...map.values()]
+          inventory = stillOwned(inventory, fresh, systemProcessProbe)
           send({ kind: 'inventory', evidence: inventory })
         } catch {
           void stop()

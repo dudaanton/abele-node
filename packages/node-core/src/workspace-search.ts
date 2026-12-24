@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import type { ResourceServices } from './resources.js'
 import { searchWorker } from './repository.js'
+import { isBinary } from './files.js'
 type Match = { path: string; line: number; text: string; content_id: string | null }
 interface Cursor {
   owner: string
@@ -47,7 +48,13 @@ export class WorkspaceSearchService {
       offset += entries.length
       let cursor: string | null = null
       if (offset < rows.length || scan) {
-        if (this.cursors.size >= 32) throw new ChannelError('resource_busy')
+        // Devices share the limit, so a long search gives up its own oldest page first.
+        if (this.cursors.size >= 32) {
+          const own = [...this.cursors].find(
+            ([, c]) => c.owner === actor.installation_id && c.workspace === id && c.key === key
+          )
+          this.cursors.delete(own?.[0] ?? this.cursors.keys().next().value!)
+        }
         cursor = randomUUID()
         this.cursors.set(cursor, {
           owner: actor.installation_id,
@@ -74,28 +81,40 @@ export class WorkspaceSearchService {
     const deadline = Date.now() + 5000,
       omissions = new Set<string>(),
       files: string[] = saved?.scan?.files ?? []
-    let inspected = 0
-    const walk = (path: string, depth: number) => {
+    let inspected = 0,
+      slice = performance.now()
+    // Listing and reading are synchronous: let other requests in between.
+    const breathe = async () => {
+      if (performance.now() - slice < 10) return
+      await new Promise((resolve) => setImmediate(resolve))
+      slice = performance.now()
+    }
+    const walk = async (path: string, depth: number): Promise<void> => {
       if (depth > 32 || inspected++ >= 10000 || files.length >= 10000 || Date.now() > deadline) {
         omissions.add('scan limit')
         return
       }
-      let after: string | undefined
-      do {
-        const listing = this.r.files.list(id, path, after, 256)
-        for (const e of listing.entries) {
-          if (e.name.toLowerCase() === '.git') continue
-          if (e.kind === 'directory') walk(e.path, depth + 1)
-          else if (e.kind === 'file') files.push(e.path)
-          if (files.length >= 10000 || Date.now() > deadline) {
-            omissions.add('scan limit')
-            return
+      try {
+        await breathe()
+        for await (const batch of this.r.files.batches(id, path)) {
+          for (const e of batch) {
+            if (e.name.toLowerCase() === '.git') continue
+            if (e.kind === 'directory') await walk(e.path, depth + 1)
+            else if (e.kind === 'file') files.push(e.path)
+            if (files.length >= 10000 || Date.now() > deadline) {
+              omissions.add('scan limit')
+              return
+            }
           }
+          await breathe()
         }
-        after = listing.next ?? undefined
-      } while (after)
+      } catch (e) {
+        const gone = e instanceof ChannelError && ['not_found', 'unsafe_path'].includes(e.code)
+        if (!path || !gone) throw e
+        omissions.add('folder changed during the search')
+      }
     }
-    if (!saved) walk('', 0)
+    // Started before the walk, which yields, so that searches in progress stay counted.
     const worker = new Worker(searchWorker, {
       eval: true,
       resourceLimits: { maxOldGenerationSizeMb: 32, stackSizeMb: 2 },
@@ -136,6 +155,8 @@ export class WorkspaceSearchService {
       line = saved?.scan?.line ?? 0,
       bytes = 0
     try {
+      if (!saved) await walk('', 0)
+      if (this.stopped) throw new ChannelError('resource_busy')
       const init = await call({
         init: true,
         query: p.query,
@@ -147,6 +168,7 @@ export class WorkspaceSearchService {
       const filtered = await call({ filter_paths: files })
       for (; next < files.length; next++) {
         if (!filtered.included[next]) continue
+        await breathe()
         if (
           Date.now() > deadline ||
           scanned++ >= 1000 ||
@@ -158,25 +180,20 @@ export class WorkspaceSearchService {
         }
         this.check(actor, id)
         const path = files[next]!,
-          content = p.mode === 'filename' ? null : this.r.files.read(id, path)
-        if (
-          content?.binary ||
-          content?.too_large ||
-          (content?.size && content.size > 1024 * 1024)
-        ) {
+          content =
+            p.mode === 'filename' ? null : this.r.files.load(id, path, false, 1024 * 1024).bytes
+        // Skipped files cost a read too, so they count before they are skipped.
+        bytes += content?.length ?? 0
+        if (p.mode !== 'filename' && (!content || isBinary(content))) {
           omissions.add('binary or large file omitted')
           continue
         }
-        const text = content ? this.r.files.bytes(id, content.content_id!).toString('utf8') : ''
-        bytes += Buffer.byteLength(text)
+        const text = content?.toString('utf8') ?? ''
         const found = await call({ path, text, max: 1000 - rows.length, start: line })
+        const content_id =
+          content && found.matches.length ? this.r.files.remember(id, content) : null
         for (const match of found.matches)
-          rows.push({
-            path,
-            line: match.line,
-            text: match.text,
-            content_id: content?.content_id ?? null,
-          })
+          rows.push({ path, line: match.line, text: match.text, content_id })
         if (found.truncated) omissions.add('matches or line text truncated')
         line = found.next ?? 0
         if (found.next !== undefined) {

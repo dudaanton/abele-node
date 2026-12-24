@@ -91,7 +91,8 @@ Protocol capability `lsp_v1` exposes versioned `lsp.v1.status`, `install`, `open
 `definition`, `hover`, `references`, `symbols`, `diagnostics`, and `cancel`. Document methods
 take exactly one of `workspace_id` or `worktree_id`, and a relative `path`. Positions and
 ranges use zero-based UTF-16 offsets. `open` accepts optional full text and a monotonically
-increasing version; call it again to update a document. Without text, it reads the current
+increasing version; call it again to update a document. Each connection counts its own versions:
+agent turns and other clients do not advance them. Without text, it reads the current
 file using the existing confined file API. Symlinks and traversal are rejected. Definitions
 and references outside the root are omitted, including dependency definitions outside it.
 Server result URIs are canonicalized before confinement so macOS path aliases and case
@@ -104,7 +105,8 @@ Monorepos use the selected worktree as the server root and working directory. Ty
 discovers nested tsconfig files, shared extends and project references; a root solution
 config with `files: []` does not prevent analysis of an opened package file. Root-hoisted
 dependencies and workspace source-package links are supported. The 64-document limit counts
-open buffers per server, not the files in its project graph; the process limit counts
+open buffers per server, not the files in its project graph. At the limit, the least recently
+used file that no client has open is closed to make room; the process limit counts
 server/root pairs, not workspace packages. The 512 KiB limit applies to each opened document.
 
 Diagnostics are asynchronous pushes in the catalog stream (`lsp.diagnostics`) and a cached
@@ -120,7 +122,11 @@ installation's matching request. The typed `NodeClient.lsp` methods send cancell
 an optional `AbortSignal`. Calls are online-only and are never automatically retried.
 
 After an agent turn, the node refreshes open documents and files identified by edit tool
-events, plus up to 64 changed source files reported by Git (including shell edits). In plain
+events, plus up to 64 changed source files reported by Git (including shell edits). A document
+a client has unsaved changes in is analysed again with that text, never replaced by the file on
+disk. Text equal to the file, when it is sent or once it is saved, is not unsaved; when a client
+closes the file or disconnects, the unsaved text of another client or the file takes its place;
+a deleted file is closed and its diagnostics are cleared. In plain
 folders, shell edits to unopened files need a client open/query first. Diagnostics also appear
 as `session.update` notices in chats bound to that root. The run-bound `lsp` tool offers
 definition, hover, references, and diagnostics through the existing tool bridge. Pi consumes

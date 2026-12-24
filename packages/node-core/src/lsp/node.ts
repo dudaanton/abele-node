@@ -96,6 +96,14 @@ export class NodeLsp {
     this.roots.set(root, { id, repository, project })
     return root
   }
+  /** The save is done and reported by its caller; analysis never makes it fail. */
+  saved(id: string, path: string, repository = false) {
+    try {
+      this.service.saved(this.r.files.readRoot(id, repository), path)
+    } catch {
+      /* The next refresh compares again. */
+    }
+  }
   private trusted(root: string) {
     try {
       const ref = this.roots.get(root)

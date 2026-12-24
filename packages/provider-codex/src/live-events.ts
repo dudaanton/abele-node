@@ -3,6 +3,7 @@
 // shared session updates by the node's Codex mapper.
 export const LIVE = {
   delivered: 'live.input.delivered',
+  unsent: 'live.input.unsent',
   turnStarted: 'live.turn.started',
   turnCompleted: 'live.turn.completed',
   context: 'live.context',

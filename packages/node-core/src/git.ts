@@ -99,8 +99,19 @@ export class GitRunner {
     readonly timeoutMs = 15000,
     readonly outputBytes = 512 * 1024,
     readonly executable = '/usr/bin/git',
-    readonly metadataOutputBytes = 64 * 1024 * 1024
+    readonly metadataOutputBytes = 64 * 1024 * 1024,
+    /** Writing or deleting a whole checkout takes as long as the repository is large. */
+    readonly checkoutTimeoutMs = 10 * 60 * 1000,
+    /** How long a stopped checkout may take to clean up after itself before it is killed. */
+    readonly graceMs = 5000
   ) {}
+  private checkouts = new Set<() => void>()
+  private interrupted = false
+  /** For shutdown: stop checkouts in progress and start no more; callers get `git_interrupted`. */
+  interruptCheckouts() {
+    this.interrupted = true
+    for (const interrupt of this.checkouts) interrupt()
+  }
   /** Only metadata effects are serialized; reads and agent work remain independent. */
   serialize<T>(repository: string, work: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(repository) ?? Promise.resolve()
@@ -116,7 +127,7 @@ export class GitRunner {
   async run(
     cwd: string,
     command: GitCommand,
-    beforeEffect?: () => void,
+    beforeEffect?: () => void | Promise<void>,
     deadlineMs?: number,
     effect?: GitEffectLifecycle,
     record?: (row: string) => void
@@ -399,7 +410,13 @@ export class GitRunner {
     }
     const remaining = (this.deadlines.getStore() ?? Infinity) - Date.now()
     if (remaining <= 0) throw new ChannelError('git_timeout')
-    beforeEffect?.()
+    const checkout = command.kind === 'worktree.add' || command.kind === 'worktree.remove'
+    if (checkout && this.interrupted) throw new ChannelError('git_interrupted')
+    // Only an asynchronous check yields; a synchronous one still runs right before the start.
+    const checked = beforeEffect?.()
+    if (checked) await checked
+    // On a large tree that check takes seconds, and a shutdown may have come meanwhile.
+    if (checkout && this.interrupted) throw new ChannelError('git_interrupted')
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))
     )
@@ -473,6 +490,8 @@ export class GitRunner {
         : spawn(this.executable, argv, {
             cwd,
             shell: false,
+            // Git writes a checkout in a child of its own: one group, to stop both.
+            detached: checkout,
             stdio: [
               command.kind === 'blame' && command.contents ? 'pipe' : 'ignore',
               'pipe',
@@ -482,14 +501,17 @@ export class GitRunner {
           })
       let evidence: ProcessIdentity | undefined
       if (effect)
-        child.on('message', (message: unknown) => {
+        child.on('message', async (message: unknown) => {
           if ((message as { kind?: string }).kind !== 'ready' || evidence) return
           try {
             evidence = systemProcessProbe.identity(child.pid!)
             if (!evidence || evidence.pid !== evidence.group)
               throw new ChannelError('git_process_unconfirmed')
             effect.started(evidence)
-            beforeEffect?.()
+            const checked = beforeEffect?.()
+            if (checked) await checked
+            // The deadline or a shutdown may have stopped the worker during the check.
+            if (failure || !child.connected) return
             child.send!({
               kind: 'start',
               executable: this.executable,
@@ -525,8 +547,7 @@ export class GitRunner {
       const collectBounded = (chunk: Buffer, stdout: boolean) => {
         bytes += chunk.byteLength
         if (bytes > limit) {
-          failure = 'output_limit'
-          child.kill('SIGKILL')
+          stop('output_limit')
         } else if (stdout) {
           if (!record) chunks.push(chunk)
           else {
@@ -584,23 +605,49 @@ export class GitRunner {
       }
       child.stdout!.on('data', (b: Buffer) => collect(b, true))
       child.stderr!.on('data', (b: Buffer) => collect(b, false))
+      // A caller's budget decides whether a checkout starts, never when it is cut off halfway.
+      let forced: NodeJS.Timeout | undefined
+      const signal = (name: 'SIGTERM' | 'SIGKILL') => {
+        // The effect worker passes the request to its git, and disconnecting stops that as well.
+        if (effect) return child.kill(name)
+        try {
+          return process.kill(-child.pid!, name)
+        } catch {
+          return child.kill(name)
+        }
+      }
+      const stop = (reason: string) => {
+        failure ??= reason
+        if (!checkout) return child.kill('SIGKILL')
+        if (forced) return
+        forced = setTimeout(() => signal('SIGKILL'), this.graceMs)
+        // Asked to stop, git removes an unfinished checkout and the effect worker stops its git;
+        // killed, the one leaves its folder behind and the other a git nobody watches.
+        signal('SIGTERM')
+      }
+      const interrupt = () => stop('git_interrupted')
+      if (checkout) this.checkouts.add(interrupt)
       const timer = setTimeout(
-        () => {
-          failure = 'git_timeout'
-          child.kill('SIGKILL')
-        },
-        Math.min(
-          remaining,
-          deadlineMs ?? this.timeoutMs,
-          command.kind === 'blame' ? 5000 : this.timeoutMs
-        )
+        () => stop('git_timeout'),
+        checkout
+          ? (deadlineMs ?? this.checkoutTimeoutMs)
+          : Math.min(
+              remaining,
+              deadlineMs ?? this.timeoutMs,
+              command.kind === 'blame' ? 5000 : this.timeoutMs
+            )
       )
-      child.once('error', () => {
+      const settle = () => {
         clearTimeout(timer)
+        clearTimeout(forced)
+        this.checkouts.delete(interrupt)
+      }
+      child.once('error', () => {
+        settle()
         reject(new ChannelError('repository_unavailable'))
       })
       child.once('close', (code) => {
-        clearTimeout(timer)
+        settle()
         if (effect) {
           try {
             if (evidence && systemProcessProbe.groupMembers(evidence).length)

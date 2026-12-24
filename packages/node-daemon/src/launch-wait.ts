@@ -34,6 +34,9 @@ export function processAbsent(pid: number): boolean {
   }
 }
 
+/** Longer than launchd gives a stopping daemon (ExitTimeOut), so a slow stop is not a failed one. */
+export const STOP_WAIT_MS = 50_000
+
 export async function waitForLaunch(
   confirmed: () => boolean,
   failure: () => string,

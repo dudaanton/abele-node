@@ -41,6 +41,8 @@ export const RepositoryGitMethodSchemas = {
     .object({
       ...target,
       expected_head: head,
+      /** What was shown staged: refused with `stale_revision` once that is no longer the case. */
+      expected_observation_id: id.optional(),
       paths: paths.optional(),
       all: z.literal(true).optional(),
     })
@@ -59,6 +61,8 @@ export const RepositoryGitMethodSchemas = {
     .object({
       ...target,
       expected_head: head,
+      /** What was shown staged: refused with `stale_revision` once that is no longer the case. */
+      expected_observation_id: id.optional(),
       message: z
         .string()
         .min(1)

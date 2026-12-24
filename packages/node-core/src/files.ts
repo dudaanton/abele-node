@@ -9,8 +9,10 @@ import {
   readSync,
   readdirSync,
 } from 'node:fs'
+import { readdir } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
+import { PreparedRequests } from './prepared-requests.js'
 import {
   RelativePathSchema,
   DiffSnapshotSchema,
@@ -22,7 +24,17 @@ import {
 } from '@abele/node-protocol'
 import type { ResourceServices } from './resources.js'
 import { decodeGit } from './git.js'
+import { RepositoryObjectCache } from './object-cache.js'
 const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+export const isBinary = (bytes: Uint8Array) => {
+  if (bytes.includes(0)) return true
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return false
+  } catch {
+    return true
+  }
+}
 const maxContent = 16 * 1024 * 1024
 const same = (
   a: NonNullable<ReturnType<typeof lstatSync>>,
@@ -32,6 +44,7 @@ const same = (
 /** Symlinks are metadata only, including links within the workspace. */
 export class WorkspaceFileService {
   beforeOpen?: () => void
+  private matched = new RepositoryObjectCache(16 * 1024 * 1024, 4096)
   constructor(private r: ResourceServices) {}
   root(id: string, repository = false) {
     if (repository) return this.r.repository.fileRoot(id)
@@ -108,8 +121,10 @@ export class WorkspaceFileService {
     return this.fileTarget(root, path)
   }
   stat(id: string, path: string) {
-    const root = this.root(id),
-      target = this.checked(root, path, true),
+    return this.entry(this.root(id), path)
+  }
+  private entry(root: string, path: string) {
+    const target = this.checked(root, path, true),
       s = lstatSync(target)
     return {
       name: path.split('/').at(-1)!,
@@ -136,7 +151,7 @@ export class WorkspaceFileService {
     const entries = []
     let size = 0
     for (const name of names.slice(0, limit)) {
-      const entry = this.stat(id, path ? path + '/' + name : name)
+      const entry = this.entry(root, path ? path + '/' + name : name)
       size += Buffer.byteLength(JSON.stringify(entry))
       if (size > 128 * 1024) break
       entries.push(entry)
@@ -145,7 +160,57 @@ export class WorkspaceFileService {
       throw new ChannelError('unsafe_path')
     return { entries, next: entries.length < names.length ? (entries.at(-1)?.name ?? null) : null }
   }
+  /**
+   * A folder's entries in small batches, for a caller that yields between them. The names are
+   * read once; the folder is checked again before each batch, and what is gone by then is left out.
+   */
+  async *batches(id: string, path: string, size = 16) {
+    const target = this.checked(this.root(id), path),
+      before = lstatSync(target)
+    if (!before.isDirectory()) throw new ChannelError('unsafe_path')
+    const read = await readdir(target, { encoding: 'buffer' }).catch(() => {
+      throw new ChannelError('not_found')
+    })
+    const names = read.map((b) => decodeGit(b)).sort()
+    for (let i = 0; i < names.length; i += size) {
+      const root = this.root(id)
+      if (
+        this.checked(root, path) !== target ||
+        realpathSync(target) !== target ||
+        !same(before, lstatSync(target))
+      )
+        throw new ChannelError('unsafe_path')
+      yield names.slice(i, i + size).flatMap((name) => {
+        try {
+          return [this.entry(root, path ? path + '/' + name : name)]
+        } catch (e) {
+          if (e instanceof ChannelError && e.code === 'not_found') return []
+          throw e
+        }
+      })
+    }
+  }
   read(id: string, path: string, repository = false) {
+    const { size, bytes } = this.load(id, path, repository)
+    return bytes
+      ? this.retain(id, path, bytes, repository)
+      : FileContentSchema.parse({
+          workspace_id: id,
+          path,
+          content_id: null,
+          size,
+          binary: false,
+          large: true,
+          too_large: true,
+        })
+  }
+  /** One consistent version of a file, kept nowhere; no bytes when it is over the limit. */
+  load(
+    id: string,
+    path: string,
+    repository = false,
+    limit = maxContent
+  ): { size: number; bytes: Buffer | null } {
     const root = this.readRoot(id, repository),
       target = this.checked(root, path),
       before = lstatSync(target)
@@ -169,16 +234,7 @@ export class WorkspaceFileService {
         !same(s, fresh)
       )
         throw new ChannelError('unsafe_path')
-      if (s.size > maxContent)
-        return FileContentSchema.parse({
-          workspace_id: id,
-          path,
-          content_id: null,
-          size: s.size,
-          binary: false,
-          large: true,
-          too_large: true,
-        })
+      if (s.size > limit) return { size: s.size, bytes: null }
       const bytes = Buffer.alloc(s.size)
       let count = 0
       while (count < bytes.length) {
@@ -197,7 +253,7 @@ export class WorkspaceFileService {
         !same(end, lstatSync(target))
       )
         throw new ChannelError('stale_revision')
-      return this.retain(id, path, bytes, repository)
+      return { size: s.size, bytes }
     } catch (e) {
       if (e instanceof ChannelError) throw e
       throw new ChannelError('unsafe_path')
@@ -205,13 +261,14 @@ export class WorkspaceFileService {
       if (fd !== undefined) closeSync(fd)
     }
   }
+  /** Lets a search result be opened by its content ID for a while, without storing the file. */
+  remember(id: string, bytes: Buffer) {
+    const content_id = hash(bytes)
+    this.matched.set(id + ':' + content_id, bytes)
+    return content_id
+  }
   retain(id: string, path: string, bytes: Uint8Array, repository = false) {
-    let binary = bytes.includes(0)
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    } catch {
-      binary = true
-    }
+    const binary = isBinary(bytes)
     const content_id = hash(bytes)
     if (repository) this.r.repository.retainEdited(id, bytes)
     else
@@ -235,8 +292,9 @@ export class WorkspaceFileService {
     const row = this.r.core.db
       .prepare('SELECT content FROM workspace_contents WHERE workspace_id=? AND content_id=?')
       .get(id, content) as { content: Uint8Array } | undefined
-    if (!row) throw new ChannelError('not_found')
-    return Buffer.from(row.content)
+    const bytes = row ? Buffer.from(row.content) : this.matched.get(id + ':' + content)
+    if (!bytes) throw new ChannelError('not_found')
+    return bytes
   }
   content(id: string, content: string, offset: number, length: number) {
     const bytes = this.bytes(id, content)
@@ -346,12 +404,31 @@ export class GitViewService {
   }
 }
 export class ReviewBatchService {
-  constructor(private r: ResourceServices) {}
+  private prepared: PreparedRequests
+  constructor(private r: ResourceServices) {
+    this.prepared = new PreparedRequests(r, 'review')
+  }
   async submit(actor: AuthorityContext, raw: ReviewBatch, operation?: string) {
     const batch = ReviewBatchSchema.parse(raw),
       core = this.r.core
     const previous = core.operationReceipt(actor, 'review.submit', batch, operation)
-    if (previous) return previous.result
+    if (previous) return this.prepared.answer(previous.result)
+    return this.prepared.run(
+      actor,
+      batch.session_id,
+      'review.submit',
+      batch,
+      operation!,
+      (stopped) => this.admit(actor, batch, operation, stopped)
+    )
+  }
+  private async admit(
+    actor: AuthorityContext,
+    batch: ReviewBatch,
+    operation: string | undefined,
+    stopped: () => boolean
+  ) {
+    const core = this.r.core
     // A stale displayed binding is a durable refusal even if it also invalidated the anchors.
     if (this.r.targets.refusal(batch.session_id, batch.expected_target))
       return core.commitOperation(actor, 'review.submit', batch, operation, () => {
@@ -404,7 +481,9 @@ export class ReviewBatchService {
         .join('\n')
     if (Buffer.byteLength(text) > 32768) throw new ChannelError('output_limit')
     return core.commitOperation(actor, 'review.submit', batch, operation, () => {
-      // Snapshot capture yields; recheck inside admission, before anchor/binding validation.
+      // Snapshot capture yields. An owner's input lifts a Stop, but not one that came after it.
+      if (stopped()) return this.prepared.refusal(batch.session_id)
+      // Recheck inside admission, before anchor/binding validation.
       const refusal = this.r.targets.refusal(batch.session_id, batch.expected_target)
       if (refusal) return refusal
       if (core.session(batch.session_id).workspace_id !== session.workspace_id)

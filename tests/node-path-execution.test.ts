@@ -496,7 +496,12 @@ it('isolates an exited live process with unconfirmed cleanup from other sessions
   expect(s.core.resources.targets.leasedPath(s.folder)).toBe(true)
   s.provider.fake.reconcile = async () => {}
   await Promise.resolve()
+  // The failed attempt is followed by a pause of a second.
   await s.core.execution.drain()
+  expect(s.core.resources.targets.leasedPath(s.folder)).toBe(true)
+  const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1001)
+  await s.core.execution.drain()
+  later.mockRestore()
   await expect.poll(() => s.core.resources.targets.leasedPath(s.folder)).toBe(false)
 })
 for (const repository of [false, true])

@@ -52,6 +52,7 @@ export class CodexProviderAdapter {
   get liveAvailable() {
     return this.ready
   }
+  readonly detachable = false
   readonly configuration: Record<string, any>
   protected executable?: CodexExecutable
   private readonly homeSelection: CodexHome

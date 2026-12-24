@@ -71,6 +71,38 @@ function readJson<T>(path: string): T | undefined {
   }
 }
 
+type LocalVar = { key: string; value?: string }
+/** One of an environment's two files as text; undefined only when there is none. Anything that
+ * cannot be read stops here: taken for an empty environment, the next save would wipe it. */
+function readEnvText(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    return fail('http_environment_unreadable')
+  }
+}
+function parseEnv<V>(text: string | undefined): { vars?: V[]; step_header?: boolean } {
+  if (text === undefined) return {}
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    // Below: it is not an object either.
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return fail('http_environment_unreadable')
+  const { vars } = value as { vars?: unknown }
+  if (vars !== undefined && !Array.isArray(vars)) fail('http_environment_unreadable')
+  return value
+}
+
+/** What a client read, to be told apart from what is on disk when it saves. */
+const revisionOf = (...files: (string | undefined)[]) =>
+  createHash('sha256')
+    .update(JSON.stringify(files.map((text) => text ?? null)))
+    .digest('hex')
+
 function readJsonl<T>(path: string): T[] {
   if (!existsSync(path)) return []
   const out: T[] = []
@@ -194,14 +226,29 @@ export class HttpStore {
   }
 
   get(id: string): HttpRequestDoc {
+    return this.read(id).request
+  }
+
+  /** A request and the revision of the very bytes it was read from. */
+  read(id: string): { request: HttpRequestDoc; revision: string } {
     const file = this.inside(id)
     if (!existsSync(file)) fail('http_request_not_found')
     if (statSync(file).size > REQUEST_MAX) fail('http_request_too_large')
-    return parseRequestFile(readFileSync(file, 'utf8'), basename(id).slice(0, -5))
+    const text = readFileSync(file, 'utf8')
+    return {
+      request: parseRequestFile(text, basename(id).slice(0, -5)),
+      revision: revisionOf(text),
+    }
   }
 
-  save(id: string, doc: HttpRequestDoc, options: { from?: string; create?: boolean } = {}) {
+  /** With `revision`, only over the text the client read; the same text again is no conflict. */
+  save(
+    id: string,
+    doc: HttpRequestDoc,
+    options: { from?: string; create?: boolean; revision?: string } = {}
+  ) {
     if (inEnv(id) || (options.from && inEnv(options.from))) fail('http_bad_path')
+    const text = writeRequestFile(doc)
     this.ensure()
     const file = this.inside(id)
     const moving = options.from && options.from !== id
@@ -210,9 +257,14 @@ export class HttpStore {
     // The same file by another case of its name, where the file system ignores case: a rename.
     const recase = from !== undefined && existsSync(file) && sameFile(from, file)
     if ((options.create || moving) && existsSync(file) && !recase) fail('http_request_exists')
+    if (options.revision !== undefined) {
+      const source = from ?? file
+      const current = existsSync(source) ? readFileSync(source, 'utf8') : undefined
+      if (current !== text && revisionOf(current) !== options.revision) fail('http_conflict')
+    }
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     if (recase) renameSync(from, file)
-    writeAtomic(file, writeRequestFile(doc))
+    writeAtomic(file, text)
     if (from) {
       if (!recase) rmSync(from, { force: true })
       // Its history follows it.
@@ -223,7 +275,7 @@ export class HttpStore {
         renameSync(was, now)
       }
     }
-    return { id }
+    return { id, revision: revisionOf(text) }
   }
 
   delete(id: string) {
@@ -255,13 +307,18 @@ export class HttpStore {
   }
 
   environment(name: string): HttpEnvironmentDoc {
+    return this.readEnvironment(name).environment
+  }
+
+  /** An environment and the revision of both its files, as read for it. */
+  readEnvironment(name: string): { environment: HttpEnvironmentDoc; revision: string } {
     const file = this.inside(envFile(name))
     if (!existsSync(file)) fail('http_environment_not_found')
-    const saved = readJson<{ vars?: HttpVar[]; step_header?: boolean }>(file) ?? {}
-    const local =
-      readJson<{ vars?: { key: string; value?: string }[] }>(this.inside(envFile(name, true)))
-        ?.vars ?? []
-    const vars = (Array.isArray(saved.vars) ? saved.vars : [])
+    const savedText = readEnvText(file)
+    const localText = readEnvText(this.inside(envFile(name, true)))
+    const saved = parseEnv<HttpVar>(savedText)
+    const local = parseEnv<LocalVar>(localText).vars ?? []
+    const vars = (saved.vars ?? [])
       .filter((v) => v && typeof v.key === 'string' && v.key)
       .map((v) => {
         const own = local.find((l) => l.key === v.key)
@@ -275,23 +332,31 @@ export class HttpStore {
       })
     const localKeys = local.filter((l) => vars.some((v) => v.key === l.key)).map((l) => l.key)
     return {
-      name,
-      vars,
-      ...(saved.step_header ? { step_header: true } : {}),
-      ...(localKeys.length ? { local: localKeys } : {}),
+      environment: {
+        name,
+        vars,
+        ...(saved.step_header ? { step_header: true } : {}),
+        ...(localKeys.length ? { local: localKeys } : {}),
+      },
+      revision: revisionOf(savedText, localText),
     }
   }
 
   /** Writes an environment; a value kept in the local file stays there, a secret is never written. */
-  saveEnvironment(env: Omit<HttpEnvironmentDoc, 'local'>) {
-    const savedFile = envFile(env.name)
+  saveEnvironment(env: Omit<HttpEnvironmentDoc, 'local' | 'revision'>, revision?: string) {
+    const savedFile = this.inside(envFile(env.name))
+    const localFile = this.inside(envFile(env.name, true))
+    const savedText = readEnvText(savedFile)
+    const localText = readEnvText(localFile)
+    parseEnv(savedText)
+    const local = parseEnv<LocalVar>(localText).vars ?? []
+    if (revision !== undefined && revisionOf(savedText, localText) !== revision)
+      fail('http_conflict')
     this.ensure()
     mkdirSync(this.inside(ENV), { recursive: true, mode: 0o700 })
-    const localFile = this.inside(envFile(env.name, true))
-    const local = readJson<{ vars?: { key: string; value?: string }[] }>(localFile)?.vars ?? []
     const isLocal = (key: string) => local.some((l) => l.key === key)
     writeAtomic(
-      this.inside(savedFile),
+      savedFile,
       `${JSON.stringify(
         {
           vars: env.vars.map((v) => ({
@@ -322,7 +387,7 @@ export class HttpStore {
           2
         )}\n`
       )
-    return this.environment(env.name)
+    return this.readEnvironment(env.name)
   }
 
   deleteEnvironment(name: string) {

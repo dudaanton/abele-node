@@ -50,6 +50,12 @@ cannot be proved, preserving quarantine semantics. The original cause survives i
 the terminal turn event and the accompanying `session.error` message. No new event
 fields or outcome values are required by this change.
 
+An unconfirmed cleanup holds only its own session and target. The node retries it after 1 s,
+then at growing pauses up to 60 s, and journals each reason once. When the node stops it ends
+every other session first, prints `process_cleanup_unconfirmed` with the run ids it could not
+confirm, and leaves their records for the next start. A recorded process id that now belongs to
+another process counts as ended; that process is never signalled.
+
 ## Rename
 
 `session.rename` takes `{ session_id, title }` and requires an `operation_id`.

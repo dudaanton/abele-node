@@ -147,7 +147,9 @@ export class TraceRunWriter {
   private readonly records = new Set<Promise<unknown>>()
   constructor(
     private readonly dir: string,
-    private readonly meta: TraceRunMeta
+    private readonly meta: TraceRunMeta,
+    /** The run is written for the last time: from now on it is only a file. */
+    private readonly released: () => void = () => {}
   ) {}
   get id() {
     return this.meta.id
@@ -167,6 +169,12 @@ export class TraceRunWriter {
     )
       return
     this.meta.points = structuredClone(points)
+    writeAtomic(join(this.dir, 'run.json'), JSON.stringify(this.meta, null, 2))
+  }
+
+  /** The run's description is this writer's until it closes, so a new name comes through it. */
+  rename(name: string) {
+    this.meta.name = name
     writeAtomic(join(this.dir, 'run.json'), JSON.stringify(this.meta, null, 2))
   }
 
@@ -250,10 +258,17 @@ export class TraceRunWriter {
     this.meta.steps = this.committed
     this.meta.bytes = this.size
     try {
-      await writeAtomicAsync(join(this.dir, 'run.json'), JSON.stringify(this.meta, null, 2))
+      let name: string
+      do {
+        name = this.meta.name
+        await writeAtomicAsync(join(this.dir, 'run.json'), JSON.stringify(this.meta, null, 2))
+        // Renamed while this was being written: write the name that came last.
+      } while (this.meta.name !== name)
     } catch (error) {
       // An ended run can be deleted while its last metadata write is draining.
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(this.dir)) throw error
+    } finally {
+      this.released()
     }
   }
 
@@ -287,6 +302,7 @@ export class TraceRunWriter {
     // Only the recorder's own empty writer can be discarded, never a nonempty run.
     if (!this.count) {
       rmSync(this.dir, { recursive: true, force: true })
+      this.released()
       return true
     }
     return false
@@ -299,8 +315,13 @@ export class TraceRunWriter {
     this.meta.steps = this.committed
     this.meta.bytes = this.size
     writeAtomic(join(this.dir, 'run.json'), JSON.stringify(this.meta, null, 2))
+    this.released()
   }
 }
+
+/** Runs being written now, by folder: the store that renames one need not be the store that
+ * created it, as choosing another runs folder replaces the store. */
+const writing = new Map<string, TraceRunWriter>()
 
 export class TraceStore {
   private worker?: Worker
@@ -462,7 +483,9 @@ export class TraceStore {
     }
     writeAtomic(join(dir, 'run.json'), JSON.stringify(meta, null, 2))
     writeFileSync(join(dir, 'timeline.jsonl'), '', { mode: 0o600 })
-    return new TraceRunWriter(dir, meta)
+    const writer = new TraceRunWriter(dir, meta, () => writing.delete(dir))
+    writing.set(dir, writer)
+    return writer
   }
 
   private meta(id: string): TraceRunMeta {
@@ -507,6 +530,8 @@ export class TraceStore {
   rename(id: string, name: string) {
     const meta = this.meta(id)
     meta.name = name.trim().slice(0, 200) || meta.name
+    const writer = writing.get(this.dir(id))
+    if (writer) return writer.rename(meta.name)
     writeAtomic(join(this.dir(id), 'run.json'), JSON.stringify(meta, null, 2))
   }
 

@@ -4,13 +4,16 @@ import { spawn, type ChildProcess } from 'node:child_process'
 let child: ChildProcess | undefined
 let started = false
 let killTimer: NodeJS.Timeout | undefined
-process.on('disconnect', () => {
+const stop = () => {
   if (!child) process.exit(0)
   if (child.exitCode === null && child.signalCode === null) {
     child.kill('SIGTERM')
     killTimer = setTimeout(() => child?.kill('SIGKILL'), 100)
   }
-})
+}
+process.on('disconnect', stop)
+// The node asks for the same when the effect overruns its deadline or the node shuts down.
+process.on('SIGTERM', stop)
 process.on('message', (raw: unknown) => {
   const m = raw as {
     kind?: string

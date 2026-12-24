@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, existsSync } from 'node:fs'
+import { readFileSync, realpathSync, existsSync, statSync } from 'node:fs'
 import { extname, relative, isAbsolute, resolve, join, dirname, sep } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { totalmem } from 'node:os'
@@ -12,7 +12,25 @@ type Document = {
   text: string
   version: number
   languageId: string
-  owners: Set<string>
+  /** Clients that have it open. `version` is the client's own count, which it alone raises;
+   * `unsaved` is the text it sent while the disk held another, so the disk does not speak for it.
+   * The client that sent text last is last in the map. */
+  owners: Map<string, { version?: number; unsaved?: string }>
+}
+/** The unsaved text sent last, by any client but `except`. */
+const unsavedText = (doc: Document | undefined, except?: string | null) =>
+  [...(doc?.owners ?? [])]
+    .filter(([id, state]) => id !== except && state.unsaved !== undefined)
+    .at(-1)?.[1].unsaved
+/** Compares sizes first: this runs for every text a client types. */
+function onDisk(target: string, text: string) {
+  try {
+    return (
+      statSync(target).size === Buffer.byteLength(text) && readFileSync(target, 'utf8') === text
+    )
+  } catch {
+    return false
+  }
 }
 type Slot = {
   root: string
@@ -642,6 +660,34 @@ export class LspService {
     })
     this.pullDiagnostics(slot, doc)
   }
+  private sendChange(slot: Slot, doc: Document) {
+    slot.connection.notify('textDocument/didChange', {
+      textDocument: {
+        uri: pathToFileURL(resolve(slot.root, doc.path)).href,
+        version: doc.version,
+      },
+      contentChanges: [{ text: doc.text }],
+    })
+    this.pullDiagnostics(slot, doc)
+  }
+  private readDisk(root: string, path: string, target: string) {
+    return this.options.read ? this.options.read(root, path) : readFileSync(target, 'utf8')
+  }
+  /** Text the disk holds by now is not unsaved any more, whoever sent it. */
+  private forgetSaved(root: string, path: string, target: string) {
+    const states = [...this.slots.values()]
+      .filter((slot) => slot.root === root)
+      .flatMap((slot) => [...(slot.docs.get(path)?.owners.values() ?? [])])
+    for (const text of new Set(states.map((state) => state.unsaved)))
+      if (text !== undefined && onDisk(target, text))
+        for (const state of states) if (state.unsaved === text) state.unsaved = undefined
+  }
+  /** A file was saved through the node: from here on the disk speaks for the text it holds. */
+  saved(root: string, path: string) {
+    root = realpathSync(root)
+    path = this.documentPath(root, path)
+    this.forgetSaved(root, path, this.options.check(root, path))
+  }
   private async active<T>(root: string, work: () => Promise<T>) {
     this.activity.set(root, (this.activity.get(root) ?? 0) + 1)
     for (const slot of this.slots.values()) if (slot.root === root) this.touch(slot)
@@ -709,8 +755,19 @@ export class LspService {
     if (signal?.aborted) throw new Error('cancelled')
     await this.enforceTrust(root)
     const target = this.options.check(root, path)
-    text ??= this.options.read ? this.options.read(root, path) : readFileSync(target, 'utf8')
-    if (Buffer.byteLength(text) > 512 * 1024) throw new Error('lsp_document_limit')
+    const sent = text
+    // Judged when it arrives: the file may change while a server starts.
+    const unsaved = sent !== undefined && !onDisk(target, sent) ? sent : undefined
+    this.forgetSaved(root, path, target)
+    const disk = () => this.readDisk(root, path, target)
+    if (
+      ![...this.slots.values()].some(
+        (slot) => slot.root === root && unsavedText(slot.docs.get(path), owner) !== undefined
+      )
+    )
+      text ??= disk()
+    if (text !== undefined && Buffer.byteLength(text) > 512 * 1024)
+      throw new Error('lsp_document_limit')
     const extension = extname(path).slice(1)
     const languages = (Object.keys(servers) as Language[]).filter(
       (l) =>
@@ -786,10 +843,20 @@ export class LspService {
       await waitFor(slot.ready, signal)
       if (signal?.aborted) throw new Error('cancelled')
       if (!this.allowed(root, language)) throw new Error('untrusted_folder')
-      if (slot.docs.size >= 64 && !slot.docs.has(path)) throw new Error('lsp_document_limit')
+      if (slot.docs.size >= 64 && !slot.docs.has(path)) {
+        // Files analysed after agent turns make room; what a client has open is never closed.
+        const oldest = [...slot.docs.values()].find((doc) => !doc.owners.size)
+        if (!oldest) throw new Error('lsp_document_limit')
+        this.dropDocument(slot, oldest.path)
+      }
       const previous = slot.docs.get(path)
-      const next = version ?? (previous?.version ?? 0) + 1
-      if (previous && next <= previous.version) throw new Error('stale_revision')
+      const mine = owner === null ? undefined : previous?.owners.get(owner)
+      if (version !== undefined && mine?.version !== undefined && version <= mine.version)
+        throw new Error('stale_revision')
+      // The server's count is the node's own: clients count apart, and turns add to it.
+      const next = (previous?.version ?? 0) + 1
+      // A client's unsaved text is analysed again as it is; the disk never replaces it.
+      const content = sent ?? unsavedText(previous, owner) ?? (text ??= disk())
       const languageId =
         extension === 'tsx'
           ? 'typescriptreact'
@@ -802,17 +869,17 @@ export class LspService {
                 : language === 'bash'
                   ? 'shellscript'
                   : language
-      const owners = previous?.owners ?? new Set<string>()
-      if (owner !== null) owners.add(owner)
-      const doc = { path, text, version: next, languageId, owners }
+      const owners: Document['owners'] = previous?.owners ?? new Map()
+      if (owner !== null) {
+        if (sent !== undefined) owners.delete(owner)
+        owners.set(owner, { version: version ?? mine?.version, unsaved })
+      }
+      const doc = { path, text: content, version: next, languageId, owners }
+      // Last in the map is the one used last.
+      slot.docs.delete(path)
       slot.docs.set(path, doc)
-      if (previous) {
-        slot.connection.notify('textDocument/didChange', {
-          textDocument: { uri: pathToFileURL(target).href, version: next },
-          contentChanges: [{ text }],
-        })
-        this.pullDiagnostics(slot, doc)
-      } else this.sendOpen(slot, doc)
+      if (previous) this.sendChange(slot, doc)
+      else this.sendOpen(slot, doc)
       opened.push(language)
     }
     return { servers: opened }
@@ -837,7 +904,29 @@ export class LspService {
   }
   private closeOwnedDocument(slot: Slot, path: string, owner: string) {
     const doc = slot.docs.get(path)
-    if (!doc || !doc.owners.delete(owner) || doc.owners.size) return
+    if (!doc || !doc.owners.delete(owner)) return
+    if (doc.owners.size) {
+      this.showRemaining(slot, doc)
+      return
+    }
+    this.dropDocument(slot, path)
+    this.touch(slot)
+  }
+  /** The text of a client that left is not analysed under the names of those who stay. */
+  private showRemaining(slot: Slot, doc: Document) {
+    try {
+      const text =
+        unsavedText(doc) ??
+        this.readDisk(slot.root, doc.path, this.options.check(slot.root, doc.path))
+      if (text === doc.text || Buffer.byteLength(text) > 512 * 1024) return
+      doc.text = text
+      doc.version++
+      this.sendChange(slot, doc)
+    } catch {
+      /* The file is gone, or the server crashed: a refresh or the restart settles it. */
+    }
+  }
+  private dropDocument(slot: Slot, path: string) {
     slot.docs.delete(path)
     slot.deferredDiagnostics?.delete(path)
     try {
@@ -848,7 +937,6 @@ export class LspService {
       /* crashed */
     }
     this.setDiagnostics(slot, path, [])
-    this.touch(slot)
   }
   async query(
     root: string,
@@ -882,7 +970,10 @@ export class LspService {
     if (signal?.aborted) throw new Error('cancelled')
     // A querying connection owns an existing buffer just as it owns an implicitly opened one.
     for (const slot of this.slots.values())
-      if (slot.root === root) slot.docs.get(path)?.owners.add(owner)
+      if (slot.root === root) {
+        const owners = slot.docs.get(path)?.owners
+        if (owners && !owners.has(owner)) owners.set(owner, {})
+      }
     if (![...this.slots.values()].some((s) => s.root === root && s.docs.has(path)))
       await this.open(root, path, undefined, undefined, signal, owner)
     if (method === 'diagnostics') {
@@ -970,8 +1061,25 @@ export class LspService {
     const paths = new Set(
       [...this.slots.values()].filter((s) => s.root === root).flatMap((s) => [...s.docs.keys()])
     )
-    for (const path of paths)
-      if (!skip.has(path)) await this.open(root, path, undefined, undefined, undefined, null)
+    for (const path of paths) {
+      if (skip.has(path)) continue
+      try {
+        await this.open(root, path, undefined, undefined, undefined, null)
+      } catch (error) {
+        const { code, message } = error as NodeJS.ErrnoException
+        const reason = code ?? message
+        if (['not_found', 'ENOENT'].includes(reason)) {
+          // Deleted or renamed: its errors go with it, whoever had it open.
+          for (const slot of this.slots.values())
+            if (slot.root === root && slot.docs.has(path)) {
+              this.dropDocument(slot, path)
+              this.touch(slot)
+            }
+        } else if (!['unsafe_path', 'output_limit', 'lsp_document_limit'].includes(reason))
+          // The server's own failure: trying every other file would restart it for each.
+          throw error
+      }
+    }
   }
   async stop() {
     this.closed = true

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { recordedProcess } from '@abele/provider-claude'
 import { NodeCore } from '../packages/node-core/src/index.js'
 const dirs: string[] = [],
   cores: NodeCore[] = []
@@ -120,9 +121,13 @@ it('keeps an unconfirmed/live-process fence, exposes its reason and lets the pro
   const intent = JSON.parse(
     (core.db.prepare('SELECT body FROM repository_deletions').get() as { body: string }).body
   )
+  // Release 0.4.88 compares `fingerprint` as text with what its own `ps` prints; `start` is ours.
+  expect(intent.process.fingerprint).not.toMatch(/^utc:/)
+  expect(intent.process.start).toMatch(/^utc:/)
+  const live = recordedProcess(intent.process)
   core.resources.repository.deletionProbe = {
-    identity: () => intent.process,
-    groupMembers: () => [intent.process],
+    identity: () => live,
+    groupMembers: () => [live],
   }
   expect(
     await core.request(actor, 'repository.v1.worktree.delete', s.params, 'crash-delete')
@@ -173,8 +178,8 @@ it.each(['rpc', 'repository'] as const)(
       (core.db.prepare('SELECT body FROM repository_deletions').get() as { body: string }).body
     )
     core.resources.repository.deletionProbe = {
-      identity: () => body.process,
-      groupMembers: () => [body.process],
+      identity: () => recordedProcess(body.process),
+      groupMembers: () => [recordedProcess(body.process)],
     }
     await core.resources.ready
     const actor = core.authority.authenticate(s.token.token)

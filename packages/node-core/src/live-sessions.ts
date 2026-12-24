@@ -16,18 +16,77 @@ import type {
   LiveSessionSink,
   ProviderEvent,
 } from '@abele/provider-contract'
+import { recordedProcess } from '@abele/provider-claude'
 import type { NodeCore } from './index.js'
 import type { ProviderSessions } from './claude.js'
 import type { ProviderAdapter } from './providers.js'
+import { Shutdown } from './shutdown.js'
 import { updateInProgress, tryRunAdmission } from './update-lock.js'
 import { DebuggerRunBinding } from './debugger/run.js'
 import { RunTargetTools } from './run-target-tools.js'
+import { cleanupFailed, newCleanupRetry, type CleanupRetry } from './cleanup-retry.js'
 import { SessionMessageTools, messageContent, messageRefusal } from './session-messages.js'
 
 type Input = Record<string, string | number | null>
 type Task = { task_id: string; task_type: string | null; description: string | null }
 type Effective = Required<SessionSettings>
+type Schedule = {
+  call: string
+  id?: string
+  /** When a one-shot schedule fires; absent for a recurring one, which only a deletion ends. */
+  due?: number
+  /** The turn it started is running. */
+  fired?: true
+}
 const actor = { kind: 'node' } as const
+/** The CLI may fire a one-shot schedule up to this much before its time. */
+const CRON_EARLY_MS = 90_000
+/** Values one cron field allows, or undefined when it is not understood. */
+const cronField = (field: string, min: number, max: number) => {
+  const values = new Set<number>()
+  for (const part of field.split(',')) {
+    const m = /^(?:\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part)
+    if (!m) return
+    const from = m[1] === undefined ? min : Number(m[1])
+    const to = m[2] !== undefined ? Number(m[2]) : m[1] === undefined || m[3] ? max : from
+    const step = Number(m[3] ?? 1)
+    if (from < min || to > max || from > to || !step) return
+    for (let v = from; v <= to; v += step) values.add(v)
+  }
+  return values
+}
+/** The first local minute after `now` a cron expression names, within a year. */
+const cronNext = (expression: unknown, now: number) => {
+  const fields = typeof expression === 'string' ? expression.trim().split(/\s+/) : []
+  if (fields.length !== 5) return
+  const [minutes, hours, days, months, weekdays] = [
+    cronField(fields[0]!, 0, 59),
+    cronField(fields[1]!, 0, 23),
+    cronField(fields[2]!, 1, 31),
+    cronField(fields[3]!, 1, 12),
+    cronField(fields[4]!, 0, 7),
+  ]
+  if (!minutes || !hours || !days || !months || !weekdays) return
+  const day = new Date(now)
+  day.setHours(0, 0, 0, 0)
+  for (let n = 0; n <= 366; n++, day.setDate(day.getDate() + 1)) {
+    const inMonth = days.has(day.getDate())
+    const inWeek = weekdays.has(day.getDay()) || (day.getDay() === 0 && weekdays.has(7))
+    // Cron takes either day when both are restricted.
+    const either = fields[2] !== '*' && fields[4] !== '*'
+    if (!months.has(day.getMonth() + 1) || !(either ? inMonth || inWeek : inMonth && inWeek))
+      continue
+    for (const hour of [...hours].sort((a, b) => a - b))
+      for (const minute of [...minutes].sort((a, b) => a - b)) {
+        const at = new Date(day)
+        at.setHours(hour, minute)
+        if (at.getTime() > now) return at.getTime()
+      }
+  }
+  return
+}
+/** How long one pass waits for the starts it began before it goes on without them. */
+const START_WAIT_MS = 500
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const DEFAULT_CONTINUATION = 'продолжай'
 /** Events that change what another node needs to take a process over. */
@@ -45,6 +104,7 @@ const SAVED_ON = new Set([
  * provider-neutral spelling a new provider uses. */
 const LIFECYCLE: Record<string, string> = {
   'live.input.delivered': 'claude.input.delivered',
+  'live.input.unsent': 'claude.input.unsent',
   'live.turn.started': 'claude.turn.started',
   'live.turn.completed': 'claude.turn.completed',
   'live.context': 'claude.context',
@@ -70,6 +130,7 @@ interface Slot {
   unwritten?: Set<string>
   cleanupPending?: boolean
   cleaning?: Promise<void>
+  retry?: CleanupRetry
   session_id: string
   run_id: string
   principal: string
@@ -79,6 +140,10 @@ interface Slot {
   turn?: { turn_id: string; trigger: string; started_at: string }
   tasks: Task[]
   crons: number
+  /** What is known of the schedules in `crons`; one without an entry counts until it is deleted. */
+  schedules?: Schedule[]
+  /** Deletions asked for and not answered yet: the call and the schedule it names. */
+  unscheduling?: { call: string; id: string }[]
   wakeUntil: number
   context: LiveSessionState['context']
   compacting: boolean
@@ -86,9 +151,14 @@ interface Slot {
   compaction?: { principal: string; continue: boolean }
   continueAfterTurn?: { principal: string; text: string }
   settings: LiveSessionSettings
+  /** The owner's choices this process last took. The mode in `settings` can differ from this one
+   * because the agent changed it itself. */
+  asked?: Pick<Effective, 'permission_mode' | 'messaging'>
   startedAt: number
   idleSince: number
   stopReason?: string
+  /** Ends a start that has not produced a process to stop yet. */
+  starting?: AbortController
   /** Left running for the next node to adopt. */
   detaching?: boolean
   cwd: string
@@ -101,12 +171,15 @@ type Saved = Pick<
   | 'turn'
   | 'tasks'
   | 'crons'
+  | 'schedules'
+  | 'unscheduling'
   | 'wakeUntil'
   | 'context'
   | 'compacting'
   | 'compaction'
   | 'continueAfterTurn'
   | 'settings'
+  | 'asked'
   | 'startedAt'
   | 'cwd'
 >
@@ -124,6 +197,9 @@ export class LiveSessions {
   private slots = new Map<string, Slot>()
   private failures = new Map<string, { count: number; until: number }>()
   private restartPending = new Set<string>()
+  /** Starts under way by session, each with the first message it delivers. */
+  private starts = new Map<string, Promise<void>>()
+  private startError?: { error: unknown }
   readonly idleMs: number
   readonly maxLive: number
   private retryMs: number
@@ -202,21 +278,40 @@ export class LiveSessions {
       throw new ChannelError('invalid_params')
     }
   }
-  /** After configure commits: apply what the running process can switch now. */
+  /** After configure commits: apply what the running process can switch now. A process still
+   * starting is brought up to date by its start, before anything is sent to it. */
   applied(session_id: string, before: Effective, after: Effective) {
     const slot = this.slots.get(session_id)
-    if (!slot?.live) return
+    if (slot?.live) void this.reconcileSettings(slot, before, after)
+  }
+  /** Brings a process from the settings it has to the ones the owner chose. The requests are
+   * written at once, ahead of any message sent afterwards; settles when they are answered. */
+  private async reconcileSettings(slot: Slot, before: Effective, after: Effective) {
+    const { session_id } = slot
+    const live = slot.live!
+    const requests: Promise<unknown>[] = []
     if (before.model !== after.model)
-      void slot.live
-        .control('set_model', { model: after.model })
-        .then(() => (slot.settings = { ...slot.settings, model: after.model }))
-        .catch(() => this.restartPending.add(session_id))
+      requests.push(
+        live
+          .control('set_model', { model: after.model })
+          .then(() => (slot.settings = { ...slot.settings, model: after.model }))
+          .catch(() => this.restartPending.add(session_id))
+      )
     // A mode the process did not take must not stay in force: end it, the next input restarts it.
     if (before.permission_mode !== after.permission_mode)
-      void slot.live
-        .control('set_permission_mode', { mode: after.permission_mode })
-        .then(() => (slot.settings = { ...slot.settings, permission_mode: after.permission_mode }))
-        .catch(() => void this.stop(session_id, 'settings_not_applied').catch(() => {}))
+      requests.push(
+        live
+          .control('set_permission_mode', { mode: after.permission_mode })
+          .then(() => {
+            slot.settings = { ...slot.settings, permission_mode: after.permission_mode }
+            slot.asked = { ...slot.asked!, permission_mode: after.permission_mode }
+          })
+          .catch(() => {
+            // Left running for the next node, which compares the settings again.
+            if (slot.detaching) return
+            return this.stop(session_id, 'settings_not_applied').catch(() => {})
+          })
+      )
     // The tools a process offers are fixed when it starts; calls check the grant every time.
     if (
       before.effort !== after.effort ||
@@ -224,6 +319,7 @@ export class LiveSessions {
       before.messaging !== after.messaging
     )
       this.restartPending.add(session_id)
+    await Promise.all(requests)
   }
   get size() {
     return this.slots.size
@@ -297,28 +393,61 @@ export class LiveSessions {
     slot.stopReason ??= reason
     if (slot.state !== 'starting') slot.state = 'stopping'
     if (slot.live) await slot.live.stop(reason).catch(() => {})
+    else slot.starting?.abort()
     await slot.completion
-    await slot.cleaning
-    if (slot.cleanupPending) await this.reconcileExited(slot)
+    await slot.cleaning?.catch(() => {})
+    if (slot.cleanupPending) await this.clean(slot)
   }
-  async stopAll() {
-    await Promise.all([...this.slots.keys()].map((s) => this.stop(s, 'node_stopping')))
-    while ([...this.slots.values()].some((slot) => slot.state === 'starting')) await delay(20)
-    await Promise.all([...this.slots.keys()].map((s) => this.stop(s, 'node_stopping')))
+  /** A cleanup that cannot be confirmed keeps its slot, and holds up no other session. */
+  async stopAll(shutdown = new Shutdown()) {
+    await Promise.allSettled([...this.slots.keys()].map((s) => this.stop(s, 'node_stopping')))
+    while (this.startingSlots().length && shutdown.left(0.72)) await delay(20)
+    await Promise.allSettled(
+      [...this.slots.values()]
+        .filter((slot) => !slot.cleanupPending)
+        .map((slot) => this.stop(slot.session_id, 'node_stopping'))
+    )
+    await Promise.allSettled(this.starts.values())
+  }
+  /** Runs whose processes are not confirmed gone; their records stay for the next start. */
+  unconfirmed() {
+    return [...this.slots.values()].filter((slot) => slot.cleanupPending).map((slot) => slot.run_id)
   }
   /** The node goes away and leaves its processes running; the next one adopts them. */
-  async detachAll() {
-    while ([...this.slots.values()].some((slot) => slot.state === 'starting')) await delay(20)
-    await Promise.all(
-      [...this.slots.values()].map(async (slot) => {
-        if (slot.state === 'stopping' || !slot.live?.detach)
-          return this.stop(slot.session_id, 'node_stopping')
-        slot.detaching = true
-        this.core.obsidianTools.suspendRun(slot.run_id)
-        await slot.live.detach()
-        await slot.completion
-      })
-    )
+  async detachAll(shutdown = new Shutdown()) {
+    const leaving = new Map<Slot, Promise<void>>()
+    const leave = (slot: Slot) => {
+      if (!leaving.has(slot)) leaving.set(slot, this.leave(slot))
+      return leaving.get(slot)!
+    }
+    for (;;) {
+      const starting = this.startingSlots()
+      const late = !shutdown.left(0.6)
+      for (const slot of starting) {
+        // Its start has no use when it cannot be left running. One that only waits for its settings
+        // is ready to be left: the next node compares them again.
+        const { provider } = this.core.session(slot.session_id)
+        if (late || slot.live || this.adapter(provider)?.detachable === false)
+          leave(slot).catch(() => {})
+      }
+      if (late || !starting.length) break
+      await delay(20)
+    }
+    // A message on its way into a session.
+    await shutdown.phase('starts', 0.6, () => Promise.allSettled(this.starts.values()))
+    await Promise.allSettled([...this.slots.values()].map(leave))
+    await Promise.allSettled(this.starts.values())
+  }
+  private async leave(slot: Slot) {
+    if (slot.state === 'stopping' || !slot.live?.detach)
+      return this.stop(slot.session_id, 'node_stopping')
+    slot.detaching = true
+    this.core.obsidianTools.suspendRun(slot.run_id)
+    await slot.live.detach()
+    await slot.completion
+  }
+  private startingSlots() {
+    return [...this.slots.values()].filter((slot) => slot.state === 'starting')
   }
   /** Inside the boot: a run whose process an earlier node left running, ready to be taken over. */
   adoptable(row: ProviderRun) {
@@ -338,6 +467,27 @@ export class LiveSessions {
       if (target.project.trust !== 'trusted' || target.path !== saved.cwd) return false
     } catch {
       return false
+    }
+    // Earlier releases could keep waiting for a compaction, or call it running, after its turn.
+    if (
+      !saved.turn &&
+      !this.core.db
+        .prepare("SELECT 1 FROM inputs WHERE run_id=? AND state IN ('dispatching','delivered')")
+        .get(run_id)
+    ) {
+      saved.compaction = undefined
+      if (saved.compacting) {
+        saved.compacting = false
+        this.core.append(session_id, 'compaction.completed', actor, {
+          run_id,
+          result: 'failed',
+          trigger: null,
+          pre_tokens: null,
+          post_tokens: null,
+          duration_ms: null,
+          error: null,
+        })
+      }
     }
     const slot: Slot = {
       ...saved,
@@ -393,6 +543,18 @@ export class LiveSessions {
         reattached: true,
       })
     )
+    // What the earlier node had not applied yet. Its record may not say which mode the owner had
+    // asked for; then only a process that asks about nothing is certainly not to be kept so.
+    const after = this.effective(session_id)
+    slot.asked ??= {
+      permission_mode:
+        saved.settings.permission_mode === 'bypassPermissions'
+          ? 'bypassPermissions'
+          : after.permission_mode,
+      messaging: after.messaging,
+    }
+    const { model, effort, account } = saved.settings as Effective
+    void this.reconcileSettings(slot, { ...after, model, effort, account, ...slot.asked }, after)
     return true
   }
   /** Inside the boot: what an earlier node's process left behind when nobody could take it over. */
@@ -421,6 +583,35 @@ export class LiveSessions {
       ...(saved?.tasks.length ? { lost_tasks: saved.tasks } : {}),
     })
   }
+  /** Inside the boot: its processes could not be confirmed gone. The slot holds the session and its
+   * target, and the drain retries, exactly as when a running node cannot confirm a cleanup. */
+  quarantine(row: ProviderRun) {
+    const saved = row.live_state ? (JSON.parse(row.live_state) as Saved) : undefined
+    const { model, effort, account, permission_mode } = this.effective(row.session_id)
+    const retry = newCleanupRetry()
+    cleanupFailed(retry)
+    this.slots.set(row.session_id, {
+      principal: '',
+      cwd: '',
+      startedAt: Date.now(),
+      settings: { model, effort, account, permission_mode },
+      ...saved,
+      session_id: row.session_id,
+      run_id: row.run_id,
+      state: 'stopping',
+      cleanupPending: true,
+      retry,
+      turn: undefined,
+      tasks: [],
+      crons: 0,
+      wakeUntil: 0,
+      context: null,
+      compacting: false,
+      compaction: undefined,
+      continueAfterTurn: undefined,
+      idleSince: Date.now(),
+    })
+  }
   /** The text written into the process for one input. */
   private content(input: Input): LiveInput['content'] {
     return messageContent(JSON.parse(String(input.body)))
@@ -432,12 +623,15 @@ export class LiveSessions {
       turn: slot.turn,
       tasks: slot.tasks,
       crons: slot.crons,
+      schedules: slot.schedules,
+      unscheduling: slot.unscheduling,
       wakeUntil: slot.wakeUntil,
       context: slot.context,
       compacting: slot.compacting,
       compaction: slot.compaction,
       continueAfterTurn: slot.continueAfterTurn,
       settings: slot.settings,
+      asked: slot.asked,
       startedAt: slot.startedAt,
       cwd: slot.cwd,
     }
@@ -495,7 +689,7 @@ export class LiveSessions {
     const { session_id, run_id } = slot
     return {
       ...(slot.debugger ? { debugger: slot.debugger } : {}),
-      processes: (evidence) => this.owner.persistProcesses(run_id, evidence),
+      processes: (evidence, complete) => this.owner.persistProcesses(run_id, evidence, complete),
       ipc: (directory) =>
         this.core.transaction(() =>
           this.core.db
@@ -610,13 +804,27 @@ export class LiveSessions {
       void this.stop(victim.session_id, holder ? 'target_needed' : 'process_limit').catch(() => {})
     return !!victim
   }
+  /** One attempt at a time; a failed one makes the drain wait longer before the next. */
+  private clean(slot: Slot) {
+    return (slot.cleaning ??= this.reconcileExited(slot)
+      .catch((error) => {
+        cleanupFailed((slot.retry ??= newCleanupRetry()))
+        throw error
+      })
+      .finally(() => {
+        slot.cleaning = undefined
+      }))
+  }
   private async reconcileExited(slot: Slot) {
     const adapter = this.adapter(this.core.session(slot.session_id).provider)
     const row = this.core.db
       .prepare('SELECT processes,ipc_path FROM provider_runs WHERE run_id=?')
       .get(slot.run_id) as { processes: string; ipc_path: string | null }
     if (!adapter) throw new Error('provider_reconciliation_required')
-    await adapter.reconcile(JSON.parse(row.processes), row.ipc_path ?? undefined)
+    await adapter.reconcile(
+      JSON.parse(row.processes).map(recordedProcess),
+      row.ipc_path ?? undefined
+    )
     this.core.transaction(() => {
       this.core.db
         .prepare("UPDATE provider_runs SET state='settled' WHERE run_id=?")
@@ -635,11 +843,9 @@ export class LiveSessions {
   async drain(stopping: boolean) {
     for (const slot of this.slots.values()) {
       if (!slot.cleanupPending || slot.cleaning) continue
-      slot.cleaning = this.reconcileExited(slot)
-        .catch(() => {})
-        .finally(() => {
-          slot.cleaning = undefined
-        })
+      if (slot.retry && Date.now() < slot.retry.until) continue
+      // The failure that quarantined it is journaled already.
+      void this.clean(slot).catch(() => {})
     }
     this.maintain()
     if (stopping || updateInProgress(this.core.stateDir)) return
@@ -647,9 +853,11 @@ export class LiveSessions {
       .prepare("SELECT * FROM inputs WHERE state IN ('accepted','queued') ORDER BY ordinal")
       .all() as Input[]
     const seen = new Set<string>()
+    const begun: Promise<void>[] = []
     for (const input of rows) {
       const session_id = String(input.session_id)
-      if (seen.has(session_id) || !this.handles(session_id)) continue
+      // A start delivers its session's first message itself; nothing may overtake it.
+      if (seen.has(session_id) || this.starts.has(session_id) || !this.handles(session_id)) continue
       const slot = this.slots.get(session_id)
       seen.add(session_id)
       if (slot?.state === 'idle' || slot?.state === 'running') {
@@ -663,8 +871,30 @@ export class LiveSessions {
         this.makeRoom(Date.now())
         continue
       }
-      await this.start(input)
+      begun.push(this.begin(session_id, input))
     }
+    // Most starts are quick. One that is not goes on by itself: it holds up no other session.
+    if (begun.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        Promise.all(begun),
+        new Promise((resolve) => (timer = setTimeout(resolve, START_WAIT_MS))),
+      ])
+      clearTimeout(timer)
+    }
+    const failed = this.startError
+    this.startError = undefined
+    if (failed) throw failed.error
+  }
+  /** Never rejects: an error a start could not record itself fails the next pass instead. */
+  private begin(session_id: string, input: Input) {
+    const task = this.start(input)
+      .catch((error: unknown) => {
+        this.startError ??= { error }
+      })
+      .finally(() => this.starts.delete(session_id))
+    this.starts.set(session_id, task)
+    return task
   }
   private async dispatch(slot: Slot, input: Input) {
     // A letter owns its whole turn. Include dispatching inputs: the provider may
@@ -743,7 +973,14 @@ export class LiveSessions {
         )
       })
     } finally {
-      unwritten.delete(input_id)
+      // Stopped before it was written: this node itself knows that it was never sent.
+      if (unwritten.delete(input_id))
+        this.core.transaction(() => {
+          const { state } = this.core.db
+            .prepare('SELECT state FROM inputs WHERE input_id=?')
+            .get(input_id) as Input
+          if (state === 'delivery_unknown') this.unsent(slot, [input_id])
+        })
     }
   }
   private async start(first: Input) {
@@ -773,9 +1010,11 @@ export class LiveSessions {
         account: settings.account,
         permission_mode: settings.permission_mode,
       },
+      asked: { permission_mode: settings.permission_mode, messaging: settings.messaging },
       startedAt: Date.now(),
       idleSince: Date.now(),
       cwd: '',
+      starting: new AbortController(),
     }
     this.slots.set(session_id, slot)
     let leased = false
@@ -860,10 +1099,15 @@ export class LiveSessions {
           codex_network_enabled: target.project.codex_network_enabled,
           settings: slot.settings,
           permission_ttl_ms: Number(adapter.configuration.session_permission_ttl_ms ?? 30 * 60000),
+          signal: slot.starting!.signal,
         },
         this.sink(slot, alive)
       )
       slot.completion = slot.live.done.then((result) => this.exited(slot, result))
+      // The owner may have changed the settings since the start took them.
+      if (!slot.stopReason) await this.reconcileSettings(slot, settings, this.effective(session_id))
+      // Left to the next node meanwhile, which also sends what waits.
+      if (slot.detaching) return
       if (slot.stopReason) await slot.live.stop(slot.stopReason).catch(() => {})
       else {
         slot.state = 'idle'
@@ -889,11 +1133,15 @@ export class LiveSessions {
       let cleaned = true
       if (persisted)
         await adapter
-          .reconcile(JSON.parse(persisted.processes), persisted.ipc_path ?? undefined)
+          .reconcile(
+            JSON.parse(persisted.processes).map(recordedProcess),
+            persisted.ipc_path ?? undefined
+          )
           .catch(() => (cleaned = false))
       this.core.transaction(() => {
         const code = error instanceof ChannelError ? error.code : 'provider_failed'
-        {
+        // A start the node ended is not a failure of the message; an owner's Stop cancelled it.
+        if (!slot.stopReason) {
           // Startup did not return a live session, so this input was never sent.
           const current = this.core.db
             .prepare('SELECT * FROM inputs WHERE input_id=?')
@@ -910,7 +1158,10 @@ export class LiveSessions {
         this.core.append(session_id, 'session.process', actor, {
           run_id,
           state: 'exited',
-          reason: (error instanceof Error ? error.message : code).slice(0, 256),
+          reason: (slot.stopReason ?? (error instanceof Error ? error.message : code)).slice(
+            0,
+            256
+          ),
         })
         if (persisted && cleaned)
           this.core.db
@@ -918,7 +1169,7 @@ export class LiveSessions {
             .run(run_id)
         if (leased && cleaned) this.core.resources.targets.settle(session_id, run_id)
       })
-      this.backoff(session_id)
+      if (!slot.stopReason) this.backoff(session_id)
       if (!cleaned && persisted) {
         slot.state = 'stopping'
         slot.cleanupPending = true
@@ -1012,6 +1263,40 @@ export class LiveSessions {
         message: `Provider cleanup is unconfirmed; this execution target remains busy. Reason: ${terminalReason}`,
       })
     } else if (this.slots.get(session_id) === slot) this.slots.delete(session_id)
+  }
+  /** The provider still held these when the owner stopped it: the agent never saw them. The stop
+   * itself could only mark them unknown. Every client knows `cancelled` and keeps the text. */
+  private unsent(slot: Slot, input_ids: string[]) {
+    const { session_id, run_id } = slot
+    let count = 0
+    for (const input_id of input_ids) {
+      const input = this.core.db
+        .prepare(
+          "SELECT * FROM inputs WHERE input_id=? AND run_id=? AND state IN ('dispatching','delivery_unknown')"
+        )
+        .get(input_id, run_id) as Input | undefined
+      if (!input) continue
+      count++
+      this.core.transition(input, 'cancelled')
+      this.core.append(session_id, 'run.interrupted', actor, {
+        input_id,
+        reason: 'stopped_by_owner',
+        outcome: 'not_dispatched',
+      })
+    }
+    if (count)
+      this.core.append(session_id, 'session.update', actor, {
+        run_id,
+        update: {
+          kind: 'notice',
+          level: 'warning',
+          code: 'input_not_sent',
+          text:
+            count === 1
+              ? 'Not sent: a message was still waiting when you stopped the agent. Send it again if you need it.'
+              : `Not sent: ${count} messages were still waiting when you stopped the agent. Send them again if you need them.`,
+        },
+      })
   }
   private record(slot: Slot, event: ProviderEvent) {
     this.core.transaction(() => {
@@ -1120,6 +1405,10 @@ export class LiveSessions {
             }
           return
         }
+        case 'claude.input.unsent': {
+          this.unsent(slot, (Array.isArray(d.input_ids) ? d.input_ids : []).map(String))
+          return
+        }
         case 'claude.turn.started': {
           if (this.core.ownerStopRefusal(session_id))
             queueMicrotask(() => {
@@ -1132,6 +1421,7 @@ export class LiveSessions {
             started_at: new Date().toISOString(),
           }
           slot.state = slot.state === 'stopping' ? 'stopping' : 'running'
+          this.scheduleFired(slot)
           this.core.append(session_id, 'turn.started', actor, {
             run_id,
             turn_id: slot.turn.turn_id,
@@ -1184,6 +1474,21 @@ export class LiveSessions {
             if (prompt.state === 'pending' && prompt.run_id === run_id)
               this.core.resolvePrompt(prompt, 'invalidated', 'deny', null)
           slot.turn = undefined
+          // The turn is over: a compaction that did not report by now has nothing more to say.
+          slot.compaction = undefined
+          if (slot.compacting) {
+            slot.compacting = false
+            this.core.append(session_id, 'compaction.completed', actor, {
+              run_id,
+              result: 'failed',
+              trigger: null,
+              pre_tokens: null,
+              post_tokens: null,
+              duration_ms: null,
+              error: null,
+            })
+          }
+          this.scheduleEnded(slot)
           if (slot.state === 'running') slot.state = 'idle'
           slot.idleSince = Date.now()
           if (outcome === 'success') this.failures.delete(session_id)
@@ -1261,8 +1566,7 @@ export class LiveSessions {
           return
         }
         case 'claude.tool.call': {
-          if (d.name === 'CronCreate') slot.crons++
-          if (d.name === 'CronDelete') slot.crons = Math.max(0, slot.crons - 1)
+          this.scheduleAsked(slot, d)
           if (d.name === 'ScheduleWakeup') {
             const seconds = Number((d.input as Record<string, unknown>)?.delaySeconds)
             if (Number.isFinite(seconds) && seconds > 0)
@@ -1270,9 +1574,66 @@ export class LiveSessions {
           }
           break
         }
+        case 'claude.tool.result': {
+          if (this.scheduleAnswered(slot, d)) this.save(slot)
+          break
+        }
       }
       this.owner.appendProviderEvent(session_id, run_id, event)
     }
+  }
+  /** A schedule counts from the call on, so that nothing ends the process before the answer. */
+  private scheduleAsked(slot: Slot, d: ProviderEvent['data']) {
+    const call = typeof d.tool_use_id === 'string' ? d.tool_use_id : undefined
+    const input = (d.input ?? {}) as Record<string, unknown>
+    if (d.name === 'CronCreate') {
+      slot.crons++
+      const due = input.recurring === false ? cronNext(input.cron, Date.now()) : undefined
+      if (call) (slot.schedules ??= []).push({ call, ...(due === undefined ? {} : { due }) })
+    }
+    if (d.name === 'CronDelete' && call)
+      (slot.unscheduling ??= []).push({ call, id: String(input.id ?? '') })
+  }
+  private scheduleAnswered(slot: Slot, d: ProviderEvent['data']) {
+    const schedule = slot.schedules?.find((s) => s.call === d.tool_use_id)
+    if (schedule) {
+      if (d.is_error) this.unschedule(slot, schedule)
+      else {
+        const text = typeof d.content === 'string' ? d.content : JSON.stringify(d.content ?? '')
+        schedule.id = /\b[0-9a-f]{8}\b/.exec(text)?.[0]
+      }
+      return true
+    }
+    const deletion = slot.unscheduling?.find((u) => u.call === d.tool_use_id)
+    if (!deletion) return false
+    slot.unscheduling = slot.unscheduling!.filter((u) => u !== deletion)
+    // One already counted out, as fired, is not subtracted twice.
+    if (!d.is_error) {
+      const known = slot.schedules?.find((s) => s.id === deletion.id)
+      if (known || slot.crons > (slot.schedules?.length ?? 0)) this.unschedule(slot, known)
+    }
+    return true
+  }
+  /** A turn nobody asked for, at or after its time, is a one-shot schedule firing: it is over.
+   * Without such a turn it still counts, since a machine that slept fires it later. */
+  private scheduleFired(slot: Slot) {
+    if (!['command', 'unknown'].includes(slot.turn!.trigger)) return
+    const now = Date.now()
+    const due = (slot.schedules ?? [])
+      .filter((s) => s.due !== undefined && now >= s.due - CRON_EARLY_MS)
+      .sort((a, b) => a.due! - b.due!)[0]
+    if (due) due.fired = true
+  }
+  private scheduleEnded(slot: Slot) {
+    const fired = slot.schedules?.find((s) => s.fired)
+    if (!fired) return
+    this.unschedule(slot, fired)
+    // Had the turn been something else, the schedule would fire within moments of its end.
+    slot.wakeUntil = Math.max(slot.wakeUntil, Date.now() + 60_000)
+  }
+  private unschedule(slot: Slot, schedule?: Schedule) {
+    slot.crons = Math.max(0, slot.crons - 1)
+    if (schedule) slot.schedules = slot.schedules!.filter((s) => s !== schedule)
   }
   /** After a requested compaction the session goes on by itself, as the owner's own input. */
   private continuation(session_id: string, next: { principal: string; text: string }) {

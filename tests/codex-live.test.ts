@@ -164,6 +164,30 @@ it('stops a turn mid-way and keeps the process for the next message', async () =
   }
 })
 
+it('never runs what waited behind a turn the owner stopped', async () => {
+  const t = setup()
+  try {
+    const live = await t.open()
+    live.send({ input_id: 'first', content: 'hold' })
+    await wait(() => t.of('live.input.delivered').length === 1)
+    live.send({ input_id: 'waiting', content: '/compact' })
+    await new Promise((r) => setTimeout(r, 50))
+    void live.interrupt()
+    live.send({ input_id: 'after', content: 'after' })
+    await wait(() => t.of('live.turn.completed').length === 2)
+    expect(t.of('live.turn.completed').map((e) => [e.data.input_ids, e.data.outcome])).toEqual([
+      [['first'], 'interrupted'],
+      [['after'], 'success'],
+    ])
+    expect(t.of('live.input.unsent').map((e) => e.data.input_ids)).toEqual([['waiting']])
+    expect(t.of('live.input.delivered').map((e) => e.data.input_id)).toEqual(['first', 'after'])
+    expect(t.of('live.turn.started').map((e) => e.data.trigger)).toEqual(['input', 'input'])
+    await live.stop()
+  } finally {
+    t.cleanup()
+  }
+}, 30000)
+
 it('compacts on /compact, runs skills from the command list and resumes the thread in a new process', async () => {
   const t = setup()
   try {

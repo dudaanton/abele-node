@@ -60,3 +60,15 @@ it('never removes a replacement lock while probing a dead owner', () => {
   expect(updateInProgress(state)).toBe(true)
   expect(readFileSync(lock, 'utf8')).toBe(record)
 })
+it('reclaims the fence of a killed updater whose PID another process has now', () => {
+  writeFileSync(
+    lock,
+    JSON.stringify({ pid: process.pid, id: 'killed', start_identity: 'an earlier start' })
+  )
+  expect(updateInProgress(state)).toBe(false)
+  expect(existsSync(lock)).toBe(false)
+  const release = acquireUpdateLock(state)
+  expect(JSON.parse(readFileSync(lock, 'utf8')).start_identity).toBeTruthy()
+  expect(updateInProgress(state)).toBe(true)
+  release()
+})

@@ -39,7 +39,7 @@ import {
   closeSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { daemonProcessPresent, waitForLaunch } from './launch-wait.js'
+import { daemonProcessPresent, STOP_WAIT_MS, waitForLaunch } from './launch-wait.js'
 import {
   startDaemon,
   readRuntime,
@@ -594,7 +594,8 @@ async function main() {
               return launchMissing(last) && !recordedPresent()
             },
             () =>
-              `launch_agent_stop_unconfirmed: ${last.stderr || last.stdout || result.stderr}; recorded pid=${recordedPid ?? 'none'}`
+              `launch_agent_stop_unconfirmed: ${last.stderr || last.stdout || result.stderr}; recorded pid=${recordedPid ?? 'none'}`,
+            STOP_WAIT_MS
           )
           if (result.status !== 0) completedInstallerAction('stopped-service', plist)
         } else if (!launchMissing(before)) throw new Error('launch_agent_stop_unconfirmed')
@@ -607,7 +608,8 @@ async function main() {
         }
         await waitForLaunch(
           () => !recordedPresent(),
-          () => 'launch_agent_stop_unconfirmed: recorded daemon pid still present'
+          () => 'launch_agent_stop_unconfirmed: recorded daemon pid still present',
+          STOP_WAIT_MS
         )
         service_unloaded = true
       }
@@ -628,6 +630,7 @@ async function main() {
       // Discovery metadata is local-only; keep the existing status JSON field set stable.
       const publicRuntime = { ...running }
       delete publicRuntime.node_name
+      delete publicRuntime.start_identity
       const report = {
         running: !!running,
         mode: installationMode(runtimeRoot, state),
@@ -1023,7 +1026,7 @@ async function main() {
           'darwin',
           JSON.parse(process.env.ABELE_SERVICE_ARGUMENT_OVERRIDES ?? '{}')
         )
-      const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${command.map((v) => '<string>' + escape(v) + '</string>').join('')}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>WorkingDirectory</key><string>${escape(state)}</string><key>EnvironmentVariables</key><dict><key>PATH</key><string>${escape([...(codexPath ? [dirname(codexPath)] : []), dirname(claudePath), dirname(process.execPath), join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(':'))}</string><key>HOME</key><string>${escape(homedir())}</string>${process.env.CODEX_HOME ? `<key>CODEX_HOME</key><string>${escape(resolve(process.env.CODEX_HOME))}</string>` : ''}</dict><key>StandardOutPath</key><string>${escape(join(logs, 'stdout.log'))}</string><key>StandardErrorPath</key><string>${escape(join(logs, 'stderr.log'))}</string></dict></plist>\n`
+      const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${command.map((v) => '<string>' + escape(v) + '</string>').join('')}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ExitTimeOut</key><integer>45</integer><key>WorkingDirectory</key><string>${escape(state)}</string><key>EnvironmentVariables</key><dict><key>PATH</key><string>${escape([...(codexPath ? [dirname(codexPath)] : []), dirname(claudePath), dirname(process.execPath), join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(':'))}</string><key>HOME</key><string>${escape(homedir())}</string>${process.env.CODEX_HOME ? `<key>CODEX_HOME</key><string>${escape(resolve(process.env.CODEX_HOME))}</string>` : ''}</dict><key>StandardOutPath</key><string>${escape(join(logs, 'stdout.log'))}</string><key>StandardErrorPath</key><string>${escape(join(logs, 'stderr.log'))}</string></dict></plist>\n`
       if (existsSync(destination)) accessSync(destination, constants.W_OK)
       const temporary = mkdtempSync(join(dirname(destination), '.abele-plist-write-'))
       try {

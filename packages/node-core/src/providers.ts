@@ -32,6 +32,9 @@ export interface ProviderAdapter {
   readonly liveAvailable?: boolean
   /** Providers that host several agents: whether this one can be started here. */
   agentAvailable?(agent: string): boolean
+  /** False: a node that stops ends these sessions, also while they start. Otherwise each session
+   * tells by its `detach`. */
+  readonly detachable?: boolean
   startSession?(context: LiveSessionContext, sink: LiveSessionSink): Promise<LiveSession>
   sessionDefaults?(): LiveSessionSettings
   /** Throws for a model, effort, mode or account name this node cannot launch. */
