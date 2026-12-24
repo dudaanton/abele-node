@@ -96,7 +96,8 @@ anything is written or answered, every secret is replaced by `••••` wher
 or percent-encoded: in the address, the headers, the body, the answer's headers and body, and an
 error's words. In a send with any key, `Authorization`, `Cookie`, `X-Api-Key` and the like are
 kept blanked whole when no key shows in them as written, since one may be there encoded (Basic).
-Only `http:` and `https:` addresses are sent to.
+Only `http:` and `https:` addresses are sent to. `GET` and `HEAD` go without a body: one given is
+left out, and the kept request says so in `note` instead of listing it.
 
 Outcomes:
 

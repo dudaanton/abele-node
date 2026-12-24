@@ -536,3 +536,42 @@ it('unregisters a vanished project with retained managed workspace provenance', 
   expect(s.core.resources.workspaces.get(work.workspace_id).workspace_id).toBe(work.workspace_id)
   expect(await s.request('project.list', {})).toEqual([])
 })
+it.each(['resource_busy', 'unauthorized'])(
+  'releases an external worktree whose deletion was refused at the last moment: %s',
+  async (code) => {
+    const s = await setup(),
+      external = join(s.dir, 'external')
+    git(s.folder, 'worktree', 'add', '-b', 'side', external)
+    await s.request('project.repository_settings', {
+      project_id: s.project.project_id,
+      external_read: true,
+    })
+    const target = (
+      await s.request('repository.v1.worktrees', { project_id: s.project.project_id })
+    ).entries.find((e: any) => e.kind === 'external').worktree_id
+    const params = async () => {
+      const { revision } = await s.request('repository.v1.observe', { worktree_id: target })
+      return {
+        worktree_id: target,
+        expected_head: revision.head,
+        expected_observation_id: revision.observation_id,
+      }
+    }
+    // The first check passes; the last one, with the process already waiting, does not.
+    const { targets } = s.core.resources
+    const check = targets.checkDeletionReservation.bind(targets)
+    let checks = 0
+    vi.spyOn(targets, 'checkDeletionReservation').mockImplementation((...args) => {
+      if (++checks === 2) throw new ChannelError(code)
+      return check(...args)
+    })
+    await expect(s.request('repository.v1.worktree.delete', await params())).rejects.toThrow(code)
+    expect(checks).toBe(2)
+    expect(existsSync(external)).toBe(true)
+    for (const table of ['repository_deletions', 'execution_target_reservations'])
+      expect(s.core.db.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 })
+    expect(await s.request('repository.v1.worktree.delete', await params())).toMatchObject({
+      state: 'deleted',
+    })
+  }
+)

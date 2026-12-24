@@ -63,3 +63,15 @@ it('maps SDK partial snapshots to linear-sized deltas within worker/journal limi
   })
   expect(final.data.message.content[0].text).toBe(text)
 })
+
+it('does not repeat every message of a long run in its last event', () => {
+  const messages = Array.from({ length: 60 }, (_, i) => ({
+    role: 'toolResult',
+    toolCallId: `call-${i}`,
+    content: [{ type: 'text', text: 'x'.repeat(50_000) }],
+  }))
+  const event = new PiEventMapper().map({ type: 'agent_end', messages, willRetry: false })
+  expect(event).toEqual({ type: 'pi.agent_end', data: { willRetry: false, message_count: 60 } })
+  // The input stays as the SDK's other listeners see it.
+  expect(messages).toHaveLength(60)
+})

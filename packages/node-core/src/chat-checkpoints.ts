@@ -23,7 +23,8 @@ import {
   type ChatRestoreRequest,
   type ChatCheckpointsRequest,
 } from '@abele/node-protocol'
-import { canonical, type NodeCore } from './index.js'
+import type { NodeCore } from './index.js'
+import { canonical } from './canonical.js'
 import { PreparedRequests } from './prepared-requests.js'
 import {
   captureNative,

@@ -40,7 +40,7 @@ writeFileSync(
 writeFileSync(join(paths.state, 'secret'), 'synthetic-state-secret', { mode: 0o600 })
 writeFileSync(join(paths.sibling, 'secret'), 'synthetic-sibling-secret', { mode: 0o600 })
 symlinkSync(paths.sibling, join(paths.workspace, 'escape'))
-generateAndVerifySchemas(executable, root)
+await generateAndVerifySchemas(executable, root)
 const measured = []
 async function inspection(projectConfig, expectedRejection) {
   writeFileSync(join(paths.workspace, '.codex/config.toml'), projectConfig, { mode: 0o600 })

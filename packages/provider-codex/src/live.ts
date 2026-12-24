@@ -363,6 +363,8 @@ export async function startCodexLiveSession(
         native_session_id: opened.thread_id,
         workspace_path: paths.workspace,
         policy_fingerprint: policyFingerprint(paths),
+        // The record this launch was checked against; an older one is replaced by the above.
+        resumed_policy_fingerprint: context.native_binding?.policy_fingerprint ?? null,
         model: opened.model,
       },
     })

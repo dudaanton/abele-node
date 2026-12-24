@@ -141,6 +141,9 @@ function inspectExecutable(requested: string, options: CodexDiscoveryOptions) {
     })
   const version = run(['--version']),
     help = run(['app-server', '--help'])
+  // No answer in time says nothing about what this Codex supports.
+  if ([version, help].some((r) => (r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT'))
+    throw new Error('codex_executable_timeout')
   const detectedVersion = /^codex-cli (\d+\.\d+\.\d+)$/.exec(version.stdout?.trim() ?? '')?.[1]
   // Codex runs its tools through this helper and looks for it beside itself; without it every
   // tool call fails inside the turn while the model still answers.

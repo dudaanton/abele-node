@@ -119,6 +119,12 @@ export class ProcessSnapshot implements ProcessProbe {
       throw new Error('process_identity_changed')
     return this.running((member) => member.group === leader.group)
   }
+  /** Whether all that is left of a group is zombies, which the kernel still counts as the group.
+   * A group that is not listed proves nothing: its processes may be hidden. */
+  onlyZombies(group: number) {
+    const members = [...this.rows.values()].filter((row) => row.group === group)
+    return members.length > 0 && members.every((row) => row.state.startsWith('Z'))
+  }
   descendants(root: number): ProcessIdentity[] {
     const children = new Map<number, number[]>()
     for (const { pid, parent } of this.rows.values())

@@ -10,7 +10,7 @@ import {
   type TargetChangedRefusal,
   type Project,
 } from '@abele/node-protocol'
-import { canonical } from './index.js'
+import { canonical } from './canonical.js'
 import type { ResourceServices } from './resources.js'
 import { stableFingerprint, stableStamp, wireFingerprint } from './filesystem-identity.js'
 export interface ResolvedExecutionTarget {

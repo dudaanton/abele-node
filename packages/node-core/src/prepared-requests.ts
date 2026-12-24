@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
-import { canonical, type NodeCore } from './index.js'
+import type { NodeCore } from './index.js'
+import { canonical } from './canonical.js'
 
 /** Owner requests that prepare for a while and then admit a message. An owner's message lifts
  * a Stop, but a request must never lift one that was accepted after the request arrived. */

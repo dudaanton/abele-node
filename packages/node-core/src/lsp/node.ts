@@ -21,10 +21,14 @@ export class NodeLsp {
   }
   async releaseRoot(root: string) {
     this.roots.delete(root)
+    this.ids.delete(root)
     await this.service.releaseRoot(root)
   }
   readonly service: LspService
   private roots = new Map<string, { id: string; repository: boolean; project: string }>()
+  /** Whether each id a root was asked for by is a worktree's. A client knows its folder by the id
+   * it used itself, so what is published of a root goes out under every one. */
+  private ids = new Map<string, Map<string, boolean>>()
   private requests = new Map<string, AbortController>()
   private connections = new Map<AbortSignal, { owner: string; release: () => void }>()
   private stopped = false
@@ -51,42 +55,35 @@ export class NodeLsp {
       },
       diagnostics: (root, path, diagnostics) => {
         if (this.stopped) return
-        const ref = this.roots.get(root)
-        if (!ref) return
+        const names = this.names(root)
+        if (!names.length) return
         r.core.transaction(() => {
-          r.core.append(
-            'catalog',
-            'lsp.diagnostics',
-            { kind: 'node' },
-            {
-              ...(ref.repository ? { worktree_id: ref.id } : { workspace_id: ref.id }),
-              path,
-              diagnostics,
-            }
-          )
+          for (const name of names)
+            r.core.append(
+              'catalog',
+              'lsp.diagnostics',
+              { kind: 'node' },
+              { ...name, path, diagnostics }
+            )
         })
       },
       error: (root, message) => {
         console.warn('[Abele LSP]', { root, message })
-        const ref = this.roots.get(root)
         if (!this.stopped)
-          r.core.transaction(() =>
-            r.core.append(
-              'catalog',
-              'lsp.status',
-              { kind: 'node' },
-              {
-                ...(ref
-                  ? ref.repository
-                    ? { worktree_id: ref.id }
-                    : { workspace_id: ref.id }
-                  : {}),
-                message,
-              }
-            )
-          )
+          r.core.transaction(() => {
+            const names = this.names(root)
+            for (const name of names.length ? names : [{}])
+              r.core.append('catalog', 'lsp.status', { kind: 'node' }, { ...name, message })
+          })
       },
     })
+  }
+  private names(root: string): ({ workspace_id: string } | { worktree_id: string })[] {
+    const ref = this.roots.get(root)
+    const ids = this.ids.get(root) ?? (ref ? [[ref.id, ref.repository] as const] : [])
+    return [...ids].map(([id, repository]) =>
+      repository ? { worktree_id: id } : { workspace_id: id }
+    )
   }
   root(id: string, repository = false) {
     const root = this.r.files.readRoot(id, repository)
@@ -94,6 +91,7 @@ export class NodeLsp {
       ? this.r.repository.executionIdentity(id).project_id
       : this.r.workspaces.get(id).project_id
     this.roots.set(root, { id, repository, project })
+    this.ids.set(root, (this.ids.get(root) ?? new Map()).set(id, repository))
     return root
   }
   /** The save is done and reported by its caller; analysis never makes it fail. */
@@ -326,6 +324,7 @@ export class NodeLsp {
     this.stopped = true
     this.edited.clear()
     this.roots.clear()
+    this.ids.clear()
     for (const [signal, { release }] of this.connections)
       signal.removeEventListener('abort', release)
     this.connections.clear()

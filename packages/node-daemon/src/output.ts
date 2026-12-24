@@ -13,6 +13,8 @@ const shown = (value: unknown) => (value == null ? 'unknown' : line(value))
 function provider(name: string, value: unknown) {
   const p = record(value)
   const model = line(p.model ?? record(p.configuration).model ?? 'Codex default')
+  if (p.readiness === 'failed_for_now')
+    return `Codex: the last check did not finish (${line(p.diagnostic)}); the next message repeats it (model: ${model}) — run: abele-node doctor`
   if (p.available === true)
     return `${name}: available (${shown(p.provider_version)})${name === 'Codex' ? `; model: ${model}` : ''}`
   if (name === 'Codex') {
@@ -191,7 +193,7 @@ export function humanOutput(
           : `OK Service: ${r.launch_agent ? 'LaunchAgent installed' : 'no LaunchAgent; use foreground start or your service manager'}`,
         ...['Claude', 'pi', ...(r.codex ? ['Codex'] : [])].map((name) => {
           const p = record(r[name.toLowerCase()])
-          return `${p.available === true ? 'OK' : 'PROBLEM'} ${provider(name, p)}`
+          return `${p.available === true && p.readiness !== 'failed_for_now' ? 'OK' : 'PROBLEM'} ${provider(name, p)}`
         }),
         ...(r.codex ? codexLoginLines(record(r.codex)) : []),
         `${!paired.endpoint || t.node_mapping === true ? 'OK' : 'PROBLEM'} ${remote(r)}${paired.endpoint && t.node_mapping !== true ? '; fix: verify Tailscale prerequisites and enable Serve' : ''}`,

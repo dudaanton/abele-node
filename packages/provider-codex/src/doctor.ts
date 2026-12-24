@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import {
@@ -30,7 +31,17 @@ export interface CodexDoctorReport {
   gates?: ReturnType<typeof codexExecutionGates>
 }
 
-export function generateAndVerifySchemas(executable: CodexExecutable, directory: string) {
+const run = promisify(execFile)
+const verified = new Set<string>()
+/** The protocol belongs to the executable: one that was verified is only compared again. */
+export async function ensureSchemas(executable: CodexExecutable, directory: string) {
+  const { version, sha256, interpreter } = executable
+  const identity = JSON.stringify([executable.executable, version, sha256, interpreter])
+  if (verified.has(identity)) return executable.recheck()
+  await generateAndVerifySchemas(executable, directory)
+  verified.add(identity)
+}
+export async function generateAndVerifySchemas(executable: CodexExecutable, directory: string) {
   for (const experimental of [false, true]) {
     const out = join(directory, experimental ? 'experimental' : 'stable')
     const args = [
@@ -41,17 +52,24 @@ export function generateAndVerifySchemas(executable: CodexExecutable, directory:
       out,
     ]
     executable.recheck()
-    const result = spawnSync(
-      executable.interpreter ?? executable.executable,
-      executable.interpreter ? [executable.executable, ...args] : args,
-      {
-        env: { PATH: dirname(process.execPath), HOME: directory, CODEX_HOME: directory },
-        encoding: 'utf8',
-        timeout: 10000,
-        maxBuffer: 256 * 1024,
-      }
-    )
-    if (result.status !== 0) throw new Error('codex_schema_generation_failed')
+    try {
+      await run(
+        executable.interpreter ?? executable.executable,
+        executable.interpreter ? [executable.executable, ...args] : args,
+        {
+          env: { PATH: dirname(process.execPath), HOME: directory, CODEX_HOME: directory },
+          encoding: 'utf8',
+          timeout: 10000,
+          maxBuffer: 256 * 1024,
+        }
+      )
+    } catch (error) {
+      // Only the timeout ends it with a signal and no code of its own.
+      const { killed, code } = error as { killed?: boolean; code?: unknown }
+      throw new Error(
+        killed && !code ? 'codex_executable_timeout' : 'codex_schema_generation_failed'
+      )
+    }
   }
   // Both closures must belong to one reviewed protocol. The handshake alone
   // cannot establish compatibility of approval and result contracts.
@@ -145,7 +163,7 @@ export async function doctorCodex(
       state: options.stateDir,
     }
     mkdirSync(paths.workspace, { mode: 0o700 })
-    generateAndVerifySchemas(executable, directory)
+    await ensureSchemas(executable, directory)
     const { model, ...checks } = await inspectCodex(executable, paths, () => {}, options.model)
     const gates = codexExecutionGates(platform, executable.version)
     const error =

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NodeCore } from '../../packages/node-core/src/index.js'
 import { DapSession } from '../../packages/node-core/src/debugger/driver.js'
 import { TracePoints, TraceRecorder } from '../../packages/node-core/src/trace/recorder.js'
-import { TraceStore } from '../../packages/node-core/src/trace/store.js'
+import { TraceRunWriter, TraceStore } from '../../packages/node-core/src/trace/store.js'
 import { wire } from '../debugger/dap-wire.js'
 import { target } from '../debugger/helpers.js'
 import { adapter } from './adapter.js'
@@ -949,6 +949,32 @@ describe('a run recorded over a debugger session', () => {
       expect(f.store.read(run).run.state).toBe('cut')
       expect(f.recorder.recording(f.session.id)).toBeUndefined()
     } finally {
+      await f.close()
+    }
+  })
+
+  it('waits on closing for a run that ended just before', async () => {
+    const f = await fixture(() => ({}))
+    try {
+      const dapId = await f.breakpoint('bp-1', 4)
+      f.points.set(f.session.id, [{ breakpoint_id: 'bp-1', take: [] }], [])
+      const detach = f.recorder.attach(f.session)
+      const run = f.recorder.recording(f.session.id)!.run_id
+      f.fake.hit([dapId])
+      await f.until(() => f.store.read(run).steps.length === 1)
+      const closeAsync = TraceRunWriter.prototype.closeAsync
+      vi.spyOn(TraceRunWriter.prototype, 'closeAsync').mockImplementation(async function (
+        this: TraceRunWriter,
+        ...args
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return closeAsync.apply(this, args)
+      })
+      detach()
+      await f.recorder.close()
+      expect(f.store.read(run).run.state).toBe('done')
+    } finally {
+      vi.restoreAllMocks()
       await f.close()
     }
   })

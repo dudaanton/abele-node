@@ -14,6 +14,9 @@ class Adapter extends CodexProviderAdapter {
   protected async inspect() {
     return this.report
   }
+  launch() {
+    return this.launchCheck()
+  }
 }
 it('enables only after successful doctor preflight and withdraws readiness on recheck failure', async () => {
   const adapter = new Adapter()
@@ -73,4 +76,58 @@ it('uses accepted sampled-inventory/marker parity, without treating live accepta
   expect(gates.find((g) => g.name === 'detached_descendants')).toMatchObject({ status: 'verified' })
   expect(gates.filter((g) => g.error)).toEqual([])
   expect(gates.find((g) => g.name === 'live_acceptance')?.status).toBe('unverified')
+})
+it.each([
+  'codex_rpc_timeout',
+  'codex_transport_closed',
+  'codex_executable_timeout',
+  'codex_process_inventory_unavailable:process_probe_unavailable',
+])('fails one launch on %s and checks again on the next one', async (diagnostic) => {
+  const adapter = new Adapter()
+  await adapter.prepare()
+  adapter.report = { available: false, diagnostic }
+  await expect(adapter.launch()).rejects.toThrow(diagnostic)
+  // The next message is still accepted; its own launch repeats the whole check.
+  expect(adapter.available).toBe(true)
+  expect(adapter.liveAvailable).toBe(true)
+  expect(adapter.capabilities()).toMatchObject({ diagnostic, readiness: 'failed_for_now' })
+  adapter.report = { available: true, diagnostic: 'ready' }
+  await adapter.launch()
+  expect(adapter.capabilities()).toMatchObject({ diagnostic: 'ready', readiness: 'ready' })
+})
+it('accepts messages after a boot whose check failed for now', async () => {
+  const adapter = new Adapter()
+  adapter.report = { available: false, diagnostic: 'codex_rpc_timeout' }
+  await adapter.prepare()
+  expect(adapter.available).toBe(true)
+})
+it.each(['codex_authentication_required', 'managed_remote_control_ban_missing'])(
+  'stays off after %s until the owner has the check repeated',
+  async (diagnostic) => {
+    const adapter = new Adapter()
+    await adapter.prepare()
+    adapter.report = { available: false, diagnostic }
+    await expect(adapter.launch()).rejects.toThrow(diagnostic)
+    expect(adapter.available).toBe(false)
+    expect(adapter.capabilities()).toMatchObject({ readiness: 'failed' })
+    adapter.report = { available: true, diagnostic: 'ready' }
+    expect(await adapter.prepare()).toBe(true)
+  }
+)
+it('keeps the last result until a new check is over, and the newest check decides', async () => {
+  const adapter = new Adapter()
+  await adapter.prepare()
+  const checks: ((report: any) => void)[] = []
+  Object.assign(adapter, { inspect: () => new Promise((done) => checks.push(done)) })
+  const older = adapter.launch(),
+    newer = adapter.prepare()
+  expect(adapter.available).toBe(true)
+  expect(adapter.capabilities()).toMatchObject({ readiness: 'checking', diagnostic: 'ready' })
+  checks[1]!({ available: false, diagnostic: 'codex_authentication_required' })
+  expect(await newer).toBe(false)
+  // The older launch has its own answer, which does not switch Codex on again.
+  checks[0]!({ available: true, diagnostic: 'ready' })
+  await older
+  expect(adapter.available).toBe(false)
+  expect(adapter.capabilities().diagnostic).toBe('codex_authentication_required')
 })

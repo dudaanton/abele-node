@@ -1,15 +1,12 @@
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 export { resourceDiagnostics } from './resource-diagnostics.js'
 import { tailNodeLog, checkLogOwner } from './node-log.js'
 import { ChatCheckpoints } from './chat-checkpoints.js'
 import { ObsidianTools } from './obsidian-tools.js'
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  localSelector,
-  localBootstrapMac,
-  type LocalChallenge,
   ChannelError,
   LIMITS,
   type JournalEvent,
@@ -20,31 +17,23 @@ import {
   PairingMethodSchemas,
   NodeEventSchema,
   SessionCommandsSchema,
-  SESSION_UPDATE_VERSION,
   MUTATIONS,
   type Method,
   SessionSchema,
-  DelegationGrantSchema,
-  DelegationAuthoritySchema,
-  type DelegationGrant,
   PromptSchema,
   InputStateSchema,
-  FakeStepSchema,
-  FAKE_CAPABILITIES,
   type Prompt,
-  type FakeStep,
   type ExpectedExecutionTarget,
   type TurnAdmissionResult,
   type SessionSettings,
 } from '@abele/node-protocol'
 
-import { DebuggerService, migrateDebugger } from './debugger/index.js'
+import { DebuggerService } from './debugger/index.js'
 import { DebuggerCoordinator } from './debugger/coordinator.js'
 import { DebuggerLaunches, type LaunchProfile } from './debugger/launch.js'
 import { JsDebugProfile as NativeJsProfile } from './debugger/js-profile.js'
 import { TraceService } from './trace/service.js'
 import { HttpService } from './http/service.js'
-import { migrateDebuggerControl, migrateDebuggerModes } from './debugger/storage.js'
 export { DebuggerCoordinator } from './debugger/coordinator.js'
 export { DebuggerAgentBinding, debuggerToolDefinitions } from './debugger/agent.js'
 export { DebuggerRunBinding } from './debugger/run.js'
@@ -67,6 +56,15 @@ export { JsDebugProfile } from './debugger/js-profile.js'
 export { DebuggerLaunches, type LaunchProfile, type LaunchedRun } from './debugger/launch.js'
 export type { JsLaunch, JsAttach } from './debugger/js-profile.js'
 import { canonicalStateDir } from './state.js'
+import { openDatabase } from './database.js'
+import { mutateSession } from './session-mutations.js'
+import { nodeCapabilities } from './capabilities.js'
+import { FakeProvider, runFakeInput } from './fake-provider.js'
+export { FakeProvider } from './fake-provider.js'
+import { canonical, digest } from './canonical.js'
+export { canonical } from './canonical.js'
+import { AuthorityService } from './authority.js'
+export { AuthorityService } from './authority.js'
 export { canonicalStateDir } from './state.js'
 export { CleanupUnconfirmed } from './cleanup-retry.js'
 export { SHUTDOWN_MS, CHECKOUT_GRACE_MS, Shutdown } from './shutdown.js'
@@ -110,178 +108,15 @@ import { nodeReleaseVersion } from './release.js'
 const NODE_RELEASE_VERSION = nodeReleaseVersion()
 
 type Row = Record<string, string | number | null>
+/** What one page of journal events may take: it must fit a response record too. */
+const PAGE_BYTES = LIMITS.record_bytes - 1024
+/** What one event may take. Releases up to 0.4.89 count a separator for the first event of a page
+ * too; an event that fills the page would stop its stream after a downgrade. */
+const EVENT_BYTES = PAGE_BYTES - 1
 const nodeActor = { kind: 'node' } as const
-const digest = (value: string) => createHash('sha256').update(value).digest('hex')
-export function canonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
-  if (value !== null && typeof value === 'object')
-    return (
-      '{' +
-      Object.entries(value)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => JSON.stringify(k) + ':' + canonical(v))
-        .join(',') +
-      '}'
-    )
-  return JSON.stringify(value)
-}
-/** All current local installations own all resources, but every boundary rechecks revocation. */
-export class AuthorityService {
-  private readonly invalidationListeners = new Set<() => void>()
-  subscribeInvalidation(listener: () => void) {
-    this.invalidationListeners.add(listener)
-    return () => {
-      this.invalidationListeners.delete(listener)
-    }
-  }
-  constructor(private db: DatabaseSync) {}
-  authenticate(token: string): AuthorityContext {
-    if (!/^[a-f0-9]{64}$/.test(token)) throw new ChannelError('unauthorized')
-    const row = this.db
-      .prepare('SELECT installation_id FROM installations WHERE token_hash=? AND revoked=0')
-      .get(digest(token)) as Row | undefined
-    if (!row) throw new ChannelError('unauthorized')
-    return { installation_id: String(row.installation_id), profile: 'local-token-v1' }
-  }
-  /** Hashes never leave this boundary; a selector is not accepted as authority. */
-  async localChallenge(
-    selector: string,
-    challenge: Omit<LocalChallenge, 'installation_id' | 'mac' | 'signature'>
-  ) {
-    const rows = this.db
-      .prepare('SELECT installation_id,token_hash FROM installations WHERE revoked=0')
-      .all() as Row[]
-    for (const row of rows) {
-      const hash = String(row.token_hash)
-      // Paired-only installations have a non-token sentinel in this column.
-      if (!/^[a-f0-9]{64}$/.test(hash)) continue
-      if ((await localSelector(hash)) !== selector) continue
-      const c: LocalChallenge = {
-        ...challenge,
-        installation_id: String(row.installation_id),
-        signature: '',
-        mac: '',
-      }
-      return {
-        challenge: c,
-        mac: async (signed: LocalChallenge) => {
-          this.check({ installation_id: c.installation_id, profile: 'local-token-v1' }, 'admit')
-          return localBootstrapMac(hash, signed)
-        },
-      }
-    }
-    throw new ChannelError('unauthorized')
-  }
-  /** Resolve an installation's current controller authority, retaining the exact paired key. */
-  forInstallation(installation_id: string): AuthorityContext {
-    const paired = this.db
-      .prepare('SELECT public_key FROM paired_devices WHERE installation_id=?')
-      .get(installation_id) as Row | undefined
-    const actor: AuthorityContext = paired
-      ? { installation_id, profile: 'paired-wss-v1', device_key: String(paired.public_key) }
-      : { installation_id, profile: 'local-token-v1' }
-    this.check(actor, 'retain_authority')
-    return actor
-  }
-  snapshot(actor: AuthorityContext) {
-    const explicit = actor.profile ? actor : this.forInstallation(actor.installation_id)
-    this.check(explicit, 'retain_authority')
-    return DelegationAuthoritySchema.parse(explicit)
-  }
-  /** Inside device revocation: a later claim of the same key cannot revive
-   * grants OR exact approvals that the revoked registration authored. */
-  invalidatePairedGrants(installation_id?: string) {
-    this.db
-      .prepare(
-        `UPDATE delegation_grants SET body=json_set(body,'$.revoked',json('true'))
-      WHERE (json_extract(body,'$.owner_authority.profile')='paired-wss-v1' AND (? IS NULL OR json_extract(body,'$.approved_by')=?))
-         OR (json_extract(body,'$.controller_authority.profile')='paired-wss-v1' AND (? IS NULL OR json_extract(body,'$.installation_id')=?))`
-      )
-      .run(
-        installation_id ?? null,
-        installation_id ?? null,
-        installation_id ?? null,
-        installation_id ?? null
-      )
-    this.db
-      .prepare(
-        `UPDATE debug_grants SET body=json_set(body,'$.revoked',json('true'))
-      WHERE (json_extract(body,'$.owner_authority.profile')='paired-wss-v1' AND (? IS NULL OR json_extract(body,'$.owner_authority.installation_id')=?))
-         OR (json_extract(body,'$.controller_authority.profile')='paired-wss-v1' AND (? IS NULL OR json_extract(body,'$.controller_authority.installation_id')=?))`
-      )
-      .run(
-        installation_id ?? null,
-        installation_id ?? null,
-        installation_id ?? null,
-        installation_id ?? null
-      )
-    this.db
-      .prepare(
-        `UPDATE debug_operations SET body=json_set(body,'$.approval_revoked',json('true'))
-        WHERE json_extract(body,'$.receipt.outcome')='pending'
-          AND json_extract(body,'$.approval_authority.profile')='paired-wss-v1'
-          AND (? IS NULL OR json_extract(body,'$.approval_authority.installation_id')=?)`
-      )
-      .run(installation_id ?? null, installation_id ?? null)
-    // Revocation may be inside an outer transaction. Publish only after that
-    // synchronous commit boundary, never from an intermediate authority row.
-    queueMicrotask(() => {
-      for (const listener of this.invalidationListeners) listener()
-    })
-  }
-  checkGrant(grant: DelegationGrant) {
-    const retained = (id: string, saved?: AuthorityContext) => {
-      if (saved) {
-        if (saved.installation_id !== id) throw new ChannelError('unauthorized')
-        this.check(saved, 'delegation_authority')
-      } else {
-        // Legacy grants never recorded a paired key. Do not guess which device approved them,
-        // or revive an old approval after re-enrollment; require a new explicit approval.
-        if (this.db.prepare('SELECT 1 FROM paired_devices WHERE installation_id=?').get(id))
-          throw new ChannelError('unauthorized')
-        this.check({ installation_id: id, profile: 'local-token-v1' }, 'delegation_authority')
-      }
-    }
-    if (grant.revoked) throw new ChannelError('unauthorized')
-    retained(grant.approved_by, grant.owner_authority)
-    retained(grant.installation_id, grant.controller_authority)
-  }
-  check(actor: AuthorityContext, _action: string, _resource?: string): void {
-    if (
-      !this.db
-        .prepare('SELECT 1 FROM installations WHERE installation_id=? AND revoked=0')
-        .get(actor.installation_id)
-    )
-      throw new ChannelError('unauthorized')
-    if (_resource) {
-      const mailbox = this.db
-        .prepare('SELECT principal_id,grant_id FROM delegations WHERE mailbox_stream_id=?')
-        .get(_resource) as Row | undefined
-      if (mailbox) {
-        const grant = this.db
-          .prepare('SELECT body FROM delegation_grants WHERE grant_id=?')
-          .get(String(mailbox.grant_id)) as Row
-        const body = DelegationGrantSchema.parse(JSON.parse(String(grant.body)))
-        if (
-          mailbox.principal_id !== actor.installation_id ||
-          body.revoked ||
-          !body.actions.includes('read')
-        )
-          throw new ChannelError('unauthorized')
-        this.checkGrant(body)
-      }
-    }
-    if (
-      actor.profile === 'paired-wss-v1' &&
-      (!actor.device_key ||
-        !this.db
-          .prepare(
-            "SELECT 1 FROM paired_devices WHERE installation_id=? AND public_key=? AND state='confirmed'"
-          )
-          .get(actor.installation_id, actor.device_key))
-    )
-      throw new ChannelError('unauthorized')
-  }
+export interface PublicationListener {
+  appended(stream: string): void
+  permissions(): void
 }
 export interface JournalStore {
   read(stream: string, after: number, limit?: number): JournalEvent[]
@@ -294,15 +129,6 @@ export interface SessionQueue {
 }
 export interface PromptService {
   prompts(session: string): Prompt[]
-}
-export class FakeProvider {
-  capabilities() {
-    return FAKE_CAPABILITIES
-  }
-  validate(script: unknown): FakeStep[] {
-    if (!Array.isArray(script)) throw new Error('invalid_script')
-    return script.map((s) => FakeStepSchema.parse(s))
-  }
 }
 export class NodeCore implements JournalStore, OperationStore, SessionQueue, PromptService {
   readonly obsidianTools: ObsidianTools
@@ -358,226 +184,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     stateDir = this.stateDir = canonicalStateDir(stateDir)
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     chmodSync(stateDir, 0o700)
-    this.db = new DatabaseSync(join(stateDir, 'node.sqlite'))
-    this.db.exec(
-      'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=3000;'
-    )
-    const version = Number((this.db.prepare('PRAGMA user_version').get() as Row).user_version)
-    if (version > 19) {
-      this.db.close()
-      throw new Error('unsupported_database_version')
-    }
-    if (version === 0)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE installations(installation_id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE streams(stream_id TEXT PRIMARY KEY, head_seq INTEGER NOT NULL DEFAULT 0 CHECK(head_seq>=0 AND head_seq<=9007199254740991));
-      CREATE TABLE sessions(session_id TEXT PRIMARY KEY REFERENCES streams(stream_id), body TEXT NOT NULL);
-      CREATE TABLE events(stream_id TEXT REFERENCES streams(stream_id), seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(stream_id,seq));
-      CREATE TABLE operations(principal_id TEXT REFERENCES installations(installation_id), operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id));
-      CREATE TABLE inputs(ordinal INTEGER PRIMARY KEY AUTOINCREMENT, input_id TEXT UNIQUE NOT NULL, session_id TEXT REFERENCES sessions(session_id), principal_id TEXT REFERENCES installations(installation_id), state TEXT NOT NULL, body TEXT NOT NULL, run_id TEXT, step INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE prompts(prompt_id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(session_id), run_id TEXT NOT NULL, body TEXT NOT NULL);
-      CREATE TABLE artifacts(artifact_id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(session_id), content BLOB NOT NULL);
-      INSERT INTO streams(stream_id) VALUES('catalog');
-      PRAGMA user_version=1; COMMIT;`)
-    if (version < 2)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE projects(project_id TEXT PRIMARY KEY, root_path TEXT UNIQUE NOT NULL, body TEXT NOT NULL, registered INTEGER NOT NULL DEFAULT 1);
-      CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id), state TEXT NOT NULL, body TEXT NOT NULL);
-      CREATE TABLE jobs(job_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id), workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), state TEXT NOT NULL, body TEXT NOT NULL);
-      CREATE TABLE workspace_leases(workspace_id TEXT PRIMARY KEY REFERENCES workspaces(workspace_id), session_id TEXT UNIQUE NOT NULL REFERENCES sessions(session_id));
-      PRAGMA user_version=2; COMMIT;`)
-    if (version < 3)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE provider_runs(run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(session_id), state TEXT NOT NULL, processes TEXT NOT NULL DEFAULT '[]', ipc_path TEXT);
-      CREATE INDEX prompts_session ON prompts(session_id,prompt_id);
-      CREATE INDEX prompts_run ON prompts(run_id);
-      PRAGMA user_version=3; COMMIT;`)
-    if (version < 4)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE prompt_deliveries(prompt_id TEXT PRIMARY KEY REFERENCES prompts(prompt_id), reservation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('reserved','consumed')));
-      PRAGMA user_version=4; COMMIT;`)
-    if (version < 5)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE workspace_contents(workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), content_id TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY(workspace_id,content_id));
-      CREATE TABLE diff_snapshots(diff_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), body TEXT NOT NULL);
-      PRAGMA user_version=5; COMMIT;`)
-    if (version < 6)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE file_mutations(principal_id TEXT NOT NULL REFERENCES installations(installation_id), operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id));
-      PRAGMA user_version=6; COMMIT;`)
-    if (version < 7)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE file_recoveries(ordinal INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), path TEXT NOT NULL, content_id TEXT NOT NULL, fingerprint TEXT NOT NULL, protected INTEGER NOT NULL DEFAULT 0, UNIQUE(workspace_id,path));
-      PRAGMA user_version=7; COMMIT;`)
-    if (version < 8)
-      this.db.exec(`BEGIN IMMEDIATE;
-      ALTER TABLE file_recoveries RENAME TO legacy_file_recoveries;
-      CREATE TABLE file_recovery_copies(ordinal INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), path TEXT UNIQUE NOT NULL, file_path TEXT NOT NULL, content_id TEXT NOT NULL, size INTEGER NOT NULL, legacy_path TEXT);
-      PRAGMA user_version=8; COMMIT;`)
-    if (version < 9) {
-      const legacy = this.db
-        .prepare('SELECT ordinal,workspace_id,path FROM legacy_file_recoveries')
-        .all()
-        .map((row) => ({ table: 'legacy_file_recoveries', ...row }))
-      const pending = this.db
-        .prepare('SELECT principal_id,operation_id,body FROM file_mutations')
-        .all() as { principal_id: string; operation_id: string; body: string }[]
-      const oldIntents = pending.flatMap((row) => {
-        let body: {
-          kind?: string
-          params?: { path?: string }
-          backup?: string
-          temporary?: string
-        } = {}
-        try {
-          body = JSON.parse(row.body)
-        } catch {
-          /* malformed intent also requires inspection */
-        }
-        return body?.kind === 'in_place'
-          ? []
-          : [
-              {
-                table: 'file_mutations',
-                principal_id: row.principal_id,
-                operation_id: row.operation_id,
-                paths: [body?.params?.path, body?.backup, body?.temporary].filter(Boolean),
-              },
-            ]
-      })
-      if (legacy.length || oldIntents.length) {
-        this.db.close()
-        throw new Error(
-          'Legacy recovery state requires manual inspection before startup: ' +
-            JSON.stringify([...legacy, ...oldIntents])
-        )
-      }
-      this.db.exec(
-        'BEGIN IMMEDIATE; DROP TABLE legacy_file_recoveries; PRAGMA user_version=9; COMMIT;'
-      )
-    }
-    if (version < 10)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE provider_native_sessions(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id), provider TEXT NOT NULL CHECK(provider='pi'), native_session_id TEXT NOT NULL, session_file TEXT UNIQUE NOT NULL);
-      INSERT INTO provider_native_sessions SELECT session_id,'pi',json_extract(body,'$.native_session_id'),json_extract(body,'$.native_session_file') FROM sessions WHERE json_extract(body,'$.provider')='pi' AND json_extract(body,'$.native_session_file') IS NOT NULL;
-      PRAGMA user_version=10; COMMIT;`)
-    if (version < 11)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE delegation_grants(grant_id TEXT PRIMARY KEY, body TEXT NOT NULL);
-      CREATE TABLE delegations(delegation_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL REFERENCES installations(installation_id), delegation_key TEXT NOT NULL, request_hash TEXT NOT NULL, grant_id TEXT NOT NULL REFERENCES delegation_grants(grant_id), session_id TEXT UNIQUE NOT NULL REFERENCES sessions(session_id), mailbox_stream_id TEXT UNIQUE NOT NULL REFERENCES streams(stream_id), body TEXT NOT NULL, create_receipt TEXT NOT NULL, result_text TEXT, UNIQUE(principal_id,delegation_key));
-      CREATE TABLE delegation_reports(delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id), run_id TEXT NOT NULL, report_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(delegation_id,run_id,report_id));
-      PRAGMA user_version=11; COMMIT;`)
-    if (version < 12)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE codex_thread_bindings(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id), thread_id TEXT NOT NULL UNIQUE, workspace_path TEXT NOT NULL, policy_fingerprint TEXT NOT NULL, model TEXT NOT NULL);
-      PRAGMA user_version=12; COMMIT;`)
-    if (version < 13) migrateDebugger(this.db)
-    if (version < 14) migrateDebuggerControl(this.db)
-    if (version < 15) migrateDebuggerModes(this.db)
-    if (version < 16)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS deleted_sessions(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id));
-      PRAGMA user_version=16; COMMIT;`)
-    if (version < 17)
-      this.db.exec(`BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS claude_native_accounts(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id), account TEXT NOT NULL);
-      PRAGMA user_version=17; COMMIT;`)
-    if (version < 18) {
-      // What another node needs to take over a long-lived process this one left running.
-      const columns = new Set(
-        (this.db.prepare('PRAGMA table_info(provider_runs)').all() as Row[]).map((c) => c.name)
-      )
-      this.db.exec(`BEGIN IMMEDIATE;
-      ${columns.has('live') ? '' : 'ALTER TABLE provider_runs ADD COLUMN live TEXT;'}
-      ${columns.has('live_state') ? '' : 'ALTER TABLE provider_runs ADD COLUMN live_state TEXT;'}
-      ${columns.has('stream_offset') ? '' : 'ALTER TABLE provider_runs ADD COLUMN stream_offset INTEGER NOT NULL DEFAULT 0;'}
-      PRAGMA user_version=18; COMMIT;`)
-    }
-    if (version < 19)
-      this.db.exec(`BEGIN IMMEDIATE;
-      DROP TRIGGER IF EXISTS delegation_repair_insert;
-      DROP TRIGGER IF EXISTS delegation_repair_release;
-      DROP TRIGGER IF EXISTS delegation_repair_reserved;
-      ALTER TABLE workspace_leases RENAME TO workspace_leases_single;
-      CREATE TABLE workspace_leases(workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), session_id TEXT PRIMARY KEY REFERENCES sessions(session_id));
-      INSERT INTO workspace_leases SELECT * FROM workspace_leases_single;
-      DROP TABLE workspace_leases_single;
-      CREATE INDEX workspace_leases_workspace ON workspace_leases(workspace_id);
-      PRAGMA user_version=19; COMMIT;`)
-    // Historical rows must not participate in recovery or active-work lookups.
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS inputs_session_state ON inputs(session_id,state,ordinal);
-      CREATE INDEX IF NOT EXISTS inputs_run_state ON inputs(run_id,state,ordinal);
-      CREATE INDEX IF NOT EXISTS inputs_state ON inputs(state,ordinal);
-      CREATE INDEX IF NOT EXISTS provider_runs_active ON provider_runs(state,run_id) WHERE state='active';
-      CREATE INDEX IF NOT EXISTS prompts_pending ON prompts(prompt_id) WHERE json_extract(body,'$.state')='pending';
-      CREATE INDEX IF NOT EXISTS prompts_run_pending ON prompts(run_id,prompt_id) WHERE json_extract(body,'$.state')='pending';
-      CREATE INDEX IF NOT EXISTS prompts_session_state ON prompts(session_id,json_extract(body,'$.state'),prompt_id);
-      CREATE INDEX IF NOT EXISTS prompts_run_action ON prompts(run_id,json_extract(body,'$.action_digest'));
-      CREATE INDEX IF NOT EXISTS delegations_workspace ON delegations(json_extract(body,'$.workspace_id'));
-      CREATE INDEX IF NOT EXISTS delegations_active ON delegations(json_extract(body,'$.state'));
-      CREATE INDEX IF NOT EXISTS debug_operations_outcome ON debug_operations(json_extract(body,'$.receipt.outcome'));
-    `)
-    // A durable repair queue tracks only missing reservations; history stays off startup.
-    if (
-      !this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_lease_repairs'"
-        )
-        .get()
-    )
-      this.db.exec(`BEGIN IMMEDIATE;
-        CREATE TABLE delegation_lease_repairs(session_id TEXT PRIMARY KEY);
-        INSERT INTO delegation_lease_repairs SELECT session_id FROM delegations
-          WHERE json_extract(body,'$.workspace_id') IS NOT NULL
-          AND json_extract(body,'$.workspace_id') NOT IN (SELECT workspace_id FROM workspace_leases);
-        COMMIT;`)
-    // Reinstall dependencies after a lease-table rebuild, including an existing repair queue.
-    this.db.exec(`
-        CREATE TRIGGER IF NOT EXISTS delegation_repair_insert AFTER INSERT ON delegations
-          WHEN json_extract(new.body,'$.workspace_id') IS NOT NULL
-          AND NOT EXISTS(SELECT 1 FROM workspace_leases WHERE workspace_id=json_extract(new.body,'$.workspace_id'))
-          BEGIN INSERT OR IGNORE INTO delegation_lease_repairs VALUES(new.session_id); END;
-        CREATE TRIGGER IF NOT EXISTS delegation_repair_release AFTER DELETE ON workspace_leases
-          BEGIN INSERT OR IGNORE INTO delegation_lease_repairs SELECT session_id FROM delegations WHERE json_extract(body,'$.workspace_id')=old.workspace_id; END;
-        CREATE TRIGGER IF NOT EXISTS delegation_repair_reserved AFTER INSERT ON workspace_leases
-          BEGIN DELETE FROM delegation_lease_repairs WHERE session_id=new.session_id; END;
-        `)
-    // Additive execution intent store, like the auxiliary replay/checkpoint tables below.
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS session_owner_stops(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id), generation INTEGER NOT NULL CHECK(generation>0), stopped INTEGER NOT NULL CHECK(stopped IN (0,1)))'
-    )
-    // The agent's latest "/" list per session, so a client opening at the tail need not scan back.
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS session_commands(session_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, body TEXT NOT NULL)'
-    )
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS chat_restore_attempts(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id))'
-    )
-    // When a request that prepares for a while first arrived. An older node ignores this table.
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS prepared_requests(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, stops TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id))'
-    )
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS chat_checkpoints(checkpoint_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, body TEXT NOT NULL)'
-    )
-    // Backfill once, atomically. Listing must never load native logs or file snapshots.
-    if (
-      !this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_checkpoint_summaries'"
-        )
-        .get()
-    )
-      this.db.exec(`BEGIN IMMEDIATE;
-        CREATE TABLE chat_checkpoint_summaries(checkpoint_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL);
-        INSERT INTO chat_checkpoint_summaries SELECT checkpoint_id, session_id, json_extract(body,'$.seq'),
-          json_object('checkpoint_id',checkpoint_id,'input_id',json_extract(body,'$.input_id'),
-            'before_seq',json_extract(body,'$.seq'),'exclude_input_ids',json_extract(body,'$.exclude_input_ids'))
-          FROM chat_checkpoints;
-        CREATE INDEX chat_checkpoints_session_seq ON chat_checkpoint_summaries(session_id,seq);
-        COMMIT;`)
+    this.db = openDatabase(stateDir)
     const identity = this.db.prepare("SELECT value FROM meta WHERE key='node_id'").get() as
       Row | undefined
     this.node_id = identity ? String(identity.value) : randomUUID()
@@ -593,6 +200,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       this.http = new HttpService(this)
       this.authority.subscribeInvalidation(() => {
         if (!this.closed) this.debuggerControl.notifyPermissions()
+        this.permissionsChanged()
       })
       this.resources = resources = new ResourceServices(this, options.worktreeRoot, options.git)
       this.manager = new ManagerService(this, options.allowBypass === true)
@@ -669,6 +277,22 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
   unwatchedAt(stream: string) {
     return this.unwatched.get(stream) ?? 0
   }
+  private publications = new Set<PublicationListener>()
+  /**
+   * Tells when there may be something to publish, so a connection need not keep asking the journal.
+   * Only a hint, given inside the transaction that appends: look at the journal in a later turn,
+   * when that transaction has been committed or rolled back, and check authority there as ever.
+   */
+  subscribePublications(listener: PublicationListener) {
+    this.publications.add(listener)
+    return () => {
+      this.publications.delete(listener)
+    }
+  }
+  /** What an open connection may see could have become less; it must check again. */
+  permissionsChanged() {
+    for (const listener of this.publications) listener.permissions()
+  }
   protectFiles() {
     for (const file of readdirSync(this.stateDir))
       if (file.startsWith('node.sqlite')) chmodSync(join(this.stateDir, file), 0o600)
@@ -689,6 +313,8 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       this.protectFiles()
       this.db.close()
       this.closed = true
+      // Nothing more can be published: connections still open find that out now.
+      this.permissionsChanged()
     }
   }
   createToken(label: string) {
@@ -761,22 +387,21 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
           }
         : undefined
     if (userUpdate) data = { ...input, mapped: true }
-    const row = this.db
-      .prepare('UPDATE streams SET head_seq=head_seq+1 WHERE stream_id=? RETURNING head_seq')
-      .get(stream) as Row | undefined
-    if (!row) throw new ChannelError('not_found')
+    const seq = this.head(stream) + 1
     const event = NodeEventSchema.parse({
       kind: 'event',
       node_id: this.node_id,
       stream_id: stream,
-      seq: Number(row.head_seq),
+      seq,
       type,
       actor,
       at: new Date().toISOString(),
       data,
     })
-    if (Buffer.byteLength(JSON.stringify(event)) > LIMITS.record_bytes)
+    if (Buffer.byteLength(JSON.stringify(event)) > EVENT_BYTES)
       throw new ChannelError('record_too_large')
+    // Counted only once it is accepted: a number without an event is a gap no client gets past.
+    this.db.prepare('UPDATE streams SET head_seq=? WHERE stream_id=?').run(seq, stream)
     this.db
       .prepare('INSERT INTO events VALUES(?,?,?)')
       .run(stream, event.seq, JSON.stringify(event))
@@ -793,6 +418,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     if (type === 'run.started') this.delegations?.runStarted(stream)
     if (type === 'prompt.opened') this.delegations?.promptOpened(stream, data as Prompt)
     if (userUpdate) this.append(stream, 'session.update', actor, { update: userUpdate })
+    for (const listener of this.publications) listener.appended(stream)
     return event
   }
   head(stream: string): number {
@@ -816,9 +442,11 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
           event.data = wireManagerPrompt(event.data as Prompt)
         return event
       })
-      .filter((e) => {
-        bytes += Buffer.byteLength(JSON.stringify(e)) + 1
-        return bytes <= Math.min(LIMITS.page_bytes, LIMITS.record_bytes - 1024)
+      .filter((e, i) => {
+        // The first one always: releases up to 0.4.89 stored events a little over the limit, and
+        // an empty page would stop the stream there.
+        bytes += Buffer.byteLength(JSON.stringify(e)) + (i ? 1 : 0)
+        return !i || bytes <= PAGE_BYTES
       })
   }
   discovery() {
@@ -830,228 +458,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     }
   }
   capabilities() {
-    const claude = this.claude.capabilities()
-    return {
-      ...this.provider.capabilities(),
-      provider: 'node',
-      provider_version: '5',
-      providers: [
-        this.provider.capabilities(),
-        claude,
-        this.claude.capabilities('pi'),
-        this.claude.capabilities('acp'),
-        this.claude.capabilities('codex'),
-      ],
-      capabilities: {
-        'execution.policy.v1': {
-          status: 'supported' as const,
-          evidence:
-            'Call execution.policy.v1.enable with {} on each channel connection to receive extended project/session/delegation policy fields.',
-        },
-        'tool.permissions.v1': {
-          status: 'supported' as const,
-          evidence: 'persisted-session-delegation-mode-and-per-action-approval',
-        },
-        'session.owner-stop.v1': {
-          status: 'supported' as const,
-          evidence:
-            'session.owner-stop.v1.enable; durable-session-fence; generation-matched-session.owner_restart; owner-UI-only',
-        },
-        'codex.developer-environment.v1': {
-          status: 'supported' as const,
-          evidence: 'node-npm-worktree-git-external-caches-project-network-opt-in',
-        },
-        'obsidian.tools.v1': {
-          status: 'supported' as const,
-          evidence: 'durable-invocation-single-executor-claim-v1',
-        },
-        'obsidian.tools.questions.v1': {
-          status: 'supported' as const,
-          evidence: 'invocation-bound-durable-questionnaire-v1',
-        },
-        'obsidian.tools.delegate-host.v1': {
-          status: 'supported' as const,
-          evidence: 'root-budget-depth-branch-claim-and-history-v1',
-        },
-        device_disconnect: {
-          status: 'supported' as const,
-          evidence: 'authenticated-self-revocation',
-        },
-        pi_dependency_diagnostics: {
-          status: 'supported' as const,
-          evidence: 'explicit-startup-dependency-warning-once-per-session',
-        },
-        ...this.provider.capabilities().capabilities,
-        ...this.debugger.capabilities(),
-        ...(this.debugger.enabled
-          ? {
-              'debugger.access.v1': {
-                status: 'supported' as const,
-                evidence: 'debugger-access-request-v1; owner-decide; issuer-list-revoke-delete',
-              },
-            }
-          : {}),
-        ...this.trace.capabilities(),
-        ...this.http.capabilities(),
-        command_run_v1: {
-          status: 'supported',
-          evidence:
-            'command.v1.run/status/cancel; exact-durable-owner-prompt; trusted-target; bounded-streaming-output',
-        },
-        command_context_v1: {
-          status: 'supported',
-          evidence:
-            'command.context.v1.create/prepare/execute/status/cancel; provider-independent; parent-bound; ask-or-bypass',
-        },
-        node_log_v1: {
-          status: 'supported',
-          evidence: 'node.log.v1.tail; owner-only; bounded; redacted; fixed-state-log-files',
-        },
-        integration_context_v1: {
-          status: 'supported',
-          evidence:
-            'integration.context.v1.create/prepare/execute/status/cancel; parent-bound; exact-approval; ask-or-node-opted-bypass',
-        },
-        git_integrate_v1: {
-          status: 'supported',
-          evidence:
-            'git.v1.integrate; exact-durable-owner-prompt; expected-heads; ff-only; optional-conflict-aborting-rebase',
-        },
-        expected_target: {
-          status: 'supported',
-          evidence: 'atomic-target-admission: session.send; delegation.send; review.submit',
-        },
-        delegation_without_grant: {
-          status: 'supported',
-          evidence: 'installation-authority; parent_id-required; retained-controller-binding',
-        },
-        'session.rename': {
-          status: 'supported',
-          evidence: 'journaled-display-title; operation-receipts',
-        },
-        'session.delete': {
-          status: 'supported',
-          evidence: 'idle-only-catalog-removal; retained-journal; operation-receipts',
-        },
-        lsp_v1: {
-          status: 'supported',
-          evidence: 'lsp.v1; confined-stdio; definition; merged-diagnostics; private-installs',
-        },
-        session_updates: {
-          status: 'supported',
-          evidence: `session-update-v${SESSION_UPDATE_VERSION}; session.commands`,
-        },
-        session_letters_v1: {
-          status: 'supported',
-          evidence: 'session.send sender; isolated letter turns; input.reply',
-        },
-        long_lived_sessions: this.claude.adapterFor('claude')?.liveAvailable
-          ? {
-              status: 'supported',
-              evidence:
-                'session.configure; session.compact; session.stop; session.state; turn.*; session.process',
-            }
-          : { status: 'unsupported', reason: 'Claude CLI without streamed input, or turned off' },
-        session_survives_restart: this.claude.adapterFor('claude')?.liveAvailable
-          ? {
-              status: 'supported',
-              evidence: 'detached session host; adoption on start; session.process reattached',
-            }
-          : { status: 'unsupported', reason: 'Claude CLI without streamed input, or turned off' },
-        session_messages: this.claude.adapterFor('claude')?.liveAvailable
-          ? {
-              status: 'supported',
-              evidence:
-                'agent tools node_sessions, node_session_send; input.accepted from_session; session.message.sent; settings.messaging',
-            }
-          : { status: 'unsupported', reason: 'Claude CLI without streamed input, or turned off' },
-        repository_changes_v1: {
-          status: 'supported',
-          evidence:
-            'repository.v1.watch changes cursor; repository.changed numbered tree and git batches; explicit incomplete',
-        },
-        repository_watch_renewal_v1: {
-          status: 'supported',
-          evidence: 'repository.v1.watch subscription_id; independent leases; exact owned renewal',
-        },
-        workspace_changes_v1: {
-          status: 'supported',
-          evidence:
-            'workspace.watch changes cursor; workspace.files_changed numbered plain folder batches; explicit incomplete',
-        },
-        node_path_v2: {
-          empty_directories: true,
-          status: 'supported',
-          evidence:
-            'exact-folders; owner-picker; durable-init; observed-status; divergence; watch-selection',
-        },
-        node_path_worktrees: {
-          status: 'supported',
-          evidence: 'named-branch-create; owner-selection; preconditioned-nonforce-external-delete',
-        },
-        node_file_snippet_v1: {
-          status: 'supported',
-          evidence: 'bounded-snippets; expected-content; write-journal; replay; recovery',
-        },
-        node_path_file_operations: {
-          status: 'supported',
-          evidence:
-            'regular-files-and-confirmed-bounded-directory-trees; plain-root-workspaces-only; git-targets-repository-only; recovery; unknown-outcomes',
-        },
-        node_path_execution: {
-          status: 'supported',
-          evidence:
-            'identity-bound-owner-grants; root-plain-external-cwd; exclusive-execution-time-leases',
-        },
-        node_path_switching: {
-          status: 'supported',
-          evidence:
-            'expected-target-owner-switch; run-bound-pending-switch; confirmed-cleanup-boundary; unbound-native-sessions-only',
-        },
-        node_path_native_switching: {
-          status: 'unsupported',
-          reason: 'Provider-native continuation across targets requires explicit rebinding',
-        },
-        repository_read_v1: {
-          status: 'supported',
-          evidence: 'repository.v1; opaque-worktrees; frozen-objects; bounded-worker-search',
-        },
-        repository_editing_v1: {
-          status: 'supported',
-          evidence: 'durable-file-mutations; identity-bound-external-owner-approval',
-        },
-        repository_git_write_v1: {
-          status: 'supported',
-          evidence:
-            'repository.v1.git stage/unstage/discard/commit/update(rebase)/continue/abort/push(force-with-lease)/fetch/create_branch/info; editing-permission; durable-receipts; unknown-outcomes',
-        },
-        repository_git_observed_v1: {
-          status: 'supported',
-          evidence: 'repository.v1.git unstage/commit accept expected_observation_id',
-        },
-        repository_notifications_v1: {
-          status: 'supported',
-          evidence: 'leased-watchers-and-reconciliation-v1',
-        },
-        workspace_files: { status: 'supported', evidence: 'bounded-no-follow-files-v1' },
-        workspace_editing: { status: 'supported', evidence: 'preconditioned-in-place-writes-v2' },
-        immutable_diffs: { status: 'supported', evidence: 'persisted-patch-snapshots-v1' },
-        review_batches: { status: 'supported', evidence: 'validated-idempotent-input-v1' },
-        delegation: { status: 'supported', evidence: 'durable-granted-mailbox-v1' },
-        worker_reporting: {
-          status: 'supported',
-          evidence: 'structured-final-message-adapter-v1; provider embedding report tool',
-        },
-        execution:
-          this.claude.available || this.claude.isAvailable('pi')
-            ? {
-                status: 'supported',
-                evidence:
-                  'shared-supervised-providers-v1; inspect per-provider compatibility gates',
-              }
-            : this.provider.capabilities().capabilities.execution,
-      },
-    }
+    return nodeCapabilities(this)
   }
   prompt(id: string): Prompt {
     const row = this.db.prepare('SELECT body FROM prompts WHERE prompt_id=?').get(id) as
@@ -1442,8 +849,12 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         if (rows.length && !page.length) throw new ChannelError('output_limit')
         return page
       }
-      case 'stream.read':
-        return this.read(String(p.stream_id), Number(p.after_seq), Number(p.limit))
+      case 'stream.read': {
+        const page = this.read(String(p.stream_id), Number(p.after_seq), Number(p.limit))
+        if (Buffer.byteLength(JSON.stringify(page)) > PAGE_BYTES + 2)
+          throw new ChannelError('output_limit')
+        return page
+      }
       case 'stream.head':
         return { head_seq: this.head(String(p.stream_id)) }
       case 'artifact.read': {
@@ -1543,297 +954,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     ownerInput = false,
     allowProvisioningInput = false
   ): unknown {
-    const installationActor = {
-      kind: 'installation',
-      installation_id: actor.installation_id,
-    } as const
-    if (method === 'session.create') return this.acceptSession(actor, p)
-    const session = String(p.session_id)
-    this.head(session)
-    const currentSession = this.session(session)
-    if (method === 'session.rename') {
-      const updated = SessionSchema.parse({ ...currentSession, title: p.title })
-      this.db
-        .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-        .run(JSON.stringify(updated), session)
-      this.append(session, 'session.updated', installationActor, updated)
-      this.append('catalog', 'session.updated', installationActor, updated)
-      return updated
-    }
-    if (method === 'session.delete') {
-      return this.deleteSession(actor, session)
-    }
-    if (method === 'session.detach') {
-      this.resources.targets.detach(session)
-      if (this.delegations.isActive(session)) throw new ChannelError('resource_busy')
-      if (
-        this.db
-          .prepare("SELECT 1 FROM provider_runs WHERE session_id=? AND state='active'")
-          .get(session)
-      )
-        throw new ChannelError('resource_busy')
-      if (
-        this.db
-          .prepare(
-            "SELECT 1 FROM inputs WHERE session_id=? AND state IN ('accepted','queued','dispatching','delivered')"
-          )
-          .get(session)
-      )
-        throw new ChannelError('resource_busy')
-      const row = this.db
-        .prepare('SELECT body FROM sessions WHERE session_id=?')
-        .get(session) as Row
-      const updated = SessionSchema.parse({ ...JSON.parse(String(row.body)), workspace_id: null })
-      this.db.prepare('DELETE FROM workspace_leases WHERE session_id=?').run(session)
-      this.db
-        .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-        .run(JSON.stringify(updated), session)
-      this.append(session, 'session.updated', installationActor, updated)
-      this.append('catalog', 'session.updated', installationActor, updated)
-      return updated
-    }
-    if (method === 'session.configure') {
-      if (
-        !this.claude.live.handles(session) &&
-        this.db
-          .prepare(
-            "SELECT 1 FROM inputs WHERE session_id=? AND state IN ('accepted','queued','dispatching','delivered')"
-          )
-          .get(session)
-      )
-        throw new ChannelError('resource_busy')
-      // Choosing how a session's tools are authorized is execution authority, not display.
-      this.authority.check(actor, 'execute', session)
-      const settings = p.settings as SessionSettings
-      if (
-        !this.claude.live.handles(session) &&
-        Object.keys(settings).some((key) => key !== 'permission_mode')
-      )
-        throw new ChannelError('unsupported_method')
-      this.claude.live.validate(session, settings)
-      const before = this.claude.live.effective(session)
-      const updated = SessionSchema.parse({
-        ...currentSession,
-        settings: { ...(currentSession.settings ?? {}), ...settings },
-        tool_permissions: this.claude.permissionPolicy(currentSession.provider, {
-          ...(currentSession.settings ?? {}),
-          ...settings,
-          permission_mode:
-            settings.permission_mode ??
-            currentSession.settings?.permission_mode ??
-            currentSession.tool_permissions?.permission_mode ??
-            'manual',
-        }),
-      })
-      this.db
-        .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-        .run(JSON.stringify(updated), session)
-      this.append(session, 'session.updated', installationActor, updated)
-      this.append('catalog', 'session.updated', installationActor, updated)
-      this.delegations.permissionsChanged(session, updated.tool_permissions!)
-      const after = this.claude.live.effective(session)
-      queueMicrotask(() => this.claude.live.applied(session, before, after))
-      return updated
-    }
-    if (method === 'session.owner_restart') {
-      // Only the authenticated owner request boundary supplies a profile. Internal
-      // model bridges admit ordinary inputs, and never export this method.
-      if (!actor.profile) throw new ChannelError('unauthorized')
-      const current = this.session(session)
-      if (!current.owner_stopped || current.stop_generation !== p.stop_generation)
-        throw new ChannelError('stale_revision')
-      const refusal = this.resources.targets.refusal(
-        session,
-        p.expected_target as ExpectedExecutionTarget | undefined
-      )
-      if (refusal) return refusal
-      if (this.claude.hasExecution(session) && this.claude.live.state(session).process !== 'idle')
-        throw new ChannelError('resource_busy')
-      // Use the same atomic owner admission as legacy session.send.
-      const { stop_generation: _generation, ...input } = p
-      return this.mutate(actor, 'session.send', { ...input, script: [{ kind: 'echo' }] }, true)
-    }
-    if (method === 'session.stop') {
-      this.recordOwnerStop(session, actor)
-      this.append(session, 'session.stop_requested', installationActor, { session_id: session })
-      return this.claude.live.stopRequested(session)
-    }
-    if (method === 'session.compact') {
-      if (!this.claude.live.handles(session)) throw new ChannelError('unsupported_method')
-      const focus = typeof p.focus === 'string' ? p.focus.trim() : ''
-      return this.mutate(
-        actor,
-        'session.send',
-        {
-          session_id: session,
-          text: focus ? `/compact ${focus}` : '/compact',
-          observed_seq: this.head(session),
-          script: [{ kind: 'echo' }],
-          compact: true,
-          ...(typeof p.continue === 'boolean' ? { continue: p.continue } : {}),
-        },
-        ownerInput
-      )
-    }
-    if (method === 'session.send') {
-      const stopped = this.ownerStopRefusal(session)
-      // This flag comes only from the validated owner request/operation boundary.
-      // Delegations and model tools use acceptInput, even with the same authority.
-      if (stopped && !ownerInput) return stopped
-      if (this.chatCheckpoints.busy.has(session)) throw new ChannelError('resource_busy')
-      const refusal = this.resources.targets.refusal(
-        session,
-        p.expected_target as ExpectedExecutionTarget | undefined
-      )
-      if (refusal) return refusal
-      const current = this.session(session)
-      const workspace = current.workspace_id
-        ? this.resources.workspaces.get(current.workspace_id)
-        : undefined
-      if (
-        allowProvisioningInput &&
-        workspace?.kind === 'managed' &&
-        workspace.state === 'provisioning'
-      )
-        this.resources.repository.checkWorkspaceIdentity(workspace.project_id)
-      else this.resources.targets.checkSession(session)
-      if (current.workspace_id) this.resources.workspaces.assertLease(current.workspace_id, session)
-      if (current.provider !== 'fake') {
-        if (!current.workspace_id && !this.resources.targets.bound(session))
-          throw new ChannelError('workspace_required')
-        if (!this.claude.isAvailable(current.provider))
-          throw new ChannelError('provider_unavailable')
-        if (canonical(p.script) !== canonical([{ kind: 'echo' }]))
-          throw new ChannelError('invalid_params')
-      }
-      if (Number(p.observed_seq) > this.head(session)) throw new ChannelError('stale_revision')
-      if (stopped)
-        this.db.prepare('UPDATE session_owner_stops SET stopped=0 WHERE session_id=?').run(session)
-      const input_id = randomUUID()
-      const event = this.append(session, 'input.accepted', installationActor, {
-        input_id,
-        text: p.text,
-        observed_seq: p.observed_seq,
-        ...(p.sender ? { sender: p.sender } : {}),
-        // Written by another owner session through the node's own tool, never by a client.
-        ...(p.from_session ? { from_session: p.from_session } : {}),
-      })
-      this.db
-        .prepare(
-          'INSERT INTO inputs(input_id,session_id,principal_id,state,body) VALUES(?,?,?,?,?)'
-        )
-        .run(input_id, session, actor.installation_id, 'accepted', JSON.stringify(p))
-      const input = this.db.prepare('SELECT * FROM inputs WHERE input_id=?').get(input_id) as Row
-      this.transition(input, 'queued')
-      if (stopped) {
-        this.append(session, 'session.owner_stop', installationActor, {
-          session_id: session,
-          stop_generation: stopped.stop_generation,
-          owner_stopped: false,
-          reason: null,
-        })
-        this.delegations.ownerRestarted(session)
-      }
-      return { input_id, accepted_seq: event.seq }
-    }
-    if (method === 'prompt.answer') {
-      const row = this.db
-        .prepare('SELECT body FROM prompts WHERE prompt_id=? AND session_id=?')
-        .get(String(p.prompt_id), session) as Row | undefined
-      if (!row) throw new ChannelError('not_found')
-      const prompt = PromptSchema.parse(JSON.parse(String(row.body)))
-      if (
-        prompt.run_id !== p.run_id ||
-        prompt.revision !== p.revision ||
-        prompt.action_digest !== p.action_digest
-      )
-        throw new ChannelError('stale_revision')
-      if (prompt.state === 'expired' || prompt.state === 'invalidated')
-        throw new ChannelError('prompt_expired')
-      if (prompt.state === 'resolved') return wireManagerPrompt(prompt)
-      if (prompt.expires_at <= Date.now()) throw new ChannelError('prompt_expired')
-      if (prompt.kind === 'questionnaire') {
-        if (p.value !== undefined || (p.choice === 'deny' && p.answers !== undefined))
-          throw new ChannelError('invalid_params')
-        const answers = p.answers as Prompt['answers']
-        if (p.choice === 'allow') this.obsidianTools.validateQuestionnaireAnswer(prompt, answers)
-        return this.resolvePrompt(
-          prompt,
-          'resolved',
-          p.choice as 'allow' | 'deny',
-          actor.installation_id,
-          undefined,
-          answers
-        )
-      }
-      if (p.answers !== undefined) throw new ChannelError('invalid_params')
-      if (p.choice === 'allow') {
-        if (
-          prompt.kind === 'select' &&
-          (typeof p.value !== 'string' || !prompt.options?.includes(p.value))
-        )
-          throw new ChannelError('invalid_params')
-        if (prompt.kind === 'input' && typeof p.value !== 'string')
-          throw new ChannelError('invalid_params')
-        if (prompt.kind !== 'select' && prompt.kind !== 'input' && p.value !== undefined)
-          throw new ChannelError('invalid_params')
-      }
-      return this.resolvePrompt(
-        prompt,
-        'resolved',
-        p.choice as 'allow' | 'deny',
-        actor.installation_id,
-        p.choice === 'allow' && typeof p.value === 'string' ? p.value : undefined
-      )
-    }
-    if (method === 'input.cancel') {
-      const input = this.db
-        .prepare('SELECT * FROM inputs WHERE input_id=? AND session_id=?')
-        .get(String(p.input_id), session) as Row | undefined
-      if (!input) throw new ChannelError('not_found')
-      if (!['accepted', 'queued'].includes(String(input.state)))
-        throw new ChannelError('resource_busy')
-      this.transition(input, 'cancelled')
-      this.recordOwnerStop(session, actor)
-      this.claude.live.stopRequested(session)
-      this.append(session, 'run.interrupted', installationActor, {
-        input_id: input.input_id,
-        reason: 'stopped_by_owner',
-        outcome: 'not_dispatched',
-      })
-      return { input_id: p.input_id, state: 'cancelled' }
-    }
-    if (method === 'session.interrupt') {
-      // Rollback also removes this intent for an invalid/stale run. No external
-      // cleanup is scheduled until the run identity has been checked below.
-      this.recordOwnerStop(session, actor, false)
-      if (this.claude.live.interruptRequested(session, String(p.run_id))) {
-        return { run_id: p.run_id, state: 'interrupting' }
-      }
-      const input = this.db
-        .prepare(
-          "SELECT * FROM inputs WHERE session_id=? AND run_id=? AND state IN ('dispatching','delivered')"
-        )
-        .get(session, String(p.run_id)) as Row | undefined
-      if (!input) throw new ChannelError('stale_revision')
-      this.debuggerControl.revokeRunInTransaction(String(p.run_id))
-      this.transition(
-        input,
-        this.session(session).provider !== 'fake' ? 'delivery_unknown' : 'interrupted'
-      )
-      if (this.session(session).provider === 'fake')
-        this.resources.targets.settle(session, String(p.run_id))
-      this.append(session, 'run.interrupted', installationActor, {
-        run_id: p.run_id,
-        outcome: 'unknown',
-        reason: 'stopped_by_owner',
-      })
-      for (const prompt of this.pendingPrompts(session, String(p.run_id)))
-        if (prompt.state === 'pending' && prompt.run_id === p.run_id)
-          this.resolvePrompt(prompt, 'invalidated', 'deny', null)
-      return { run_id: p.run_id, state: 'interrupted' }
-    }
-    throw new ChannelError('unsupported_method')
+    return mutateSession(this, actor, method, p, ownerInput, allowProvisioningInput)
   }
   session(id: string) {
     return this.readSession(id, false)
@@ -1880,45 +1001,6 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
           stop_generation: session.stop_generation!,
         }
       : null
-  }
-  /** Inside the owner mutation transaction; independent of provider cleanup/outcomes. */
-  private recordOwnerStop(session_id: string, authority: AuthorityContext, interruptActive = true) {
-    const current = this.session(session_id)
-    const stop_generation = (current.stop_generation ?? 0) + 1
-    if (!Number.isSafeInteger(stop_generation)) throw new ChannelError('resource_busy')
-    this.db
-      .prepare(
-        'INSERT INTO session_owner_stops VALUES(?,?,1) ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation,stopped=1'
-      )
-      .run(session_id, stop_generation)
-    const actor = { kind: 'installation' as const, installation_id: authority.installation_id }
-    this.append(session_id, 'session.owner_stop', actor, {
-      session_id,
-      stop_generation,
-      owner_stopped: true,
-      reason: 'stopped_by_owner',
-    })
-    for (const input of this.db
-      .prepare(
-        "SELECT * FROM inputs WHERE session_id=? AND state IN ('accepted','queued','dispatching','delivered')"
-      )
-      .all(session_id) as Row[]) {
-      if (['accepted', 'queued'].includes(String(input.state))) this.transition(input, 'cancelled')
-      else if (input.state === 'dispatching' && this.claude.live.handles(session_id))
-        // May be awaiting a checkpoint or an acknowledgement. Never replay it
-        // when a fresh owner message releases the fence before that await ends.
-        this.transition(input, 'delivery_unknown')
-      else if (interruptActive && !this.claude.live.handles(session_id)) {
-        this.transition(input, current.provider === 'fake' ? 'interrupted' : 'delivery_unknown')
-        this.debuggerControl.revokeRunInTransaction(String(input.run_id))
-        if (current.provider === 'fake')
-          this.resources.targets.settle(session_id, String(input.run_id))
-      }
-    }
-    for (const prompt of this.pendingPrompts(session_id))
-      if (prompt.state === 'pending') this.resolvePrompt(prompt, 'invalidated', 'deny', null)
-    this.delegations.ownerStopped(session_id, stop_generation)
-    this.obsidianTools.cancelRunInTransaction(session_id, authority.installation_id)
   }
   transition(input: Row, state: string) {
     InputStateSchema.parse(state)
@@ -2009,161 +1091,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
           "SELECT session_id, MIN(ordinal) AS first FROM inputs WHERE state IN ('accepted','queued','dispatching','delivered') GROUP BY session_id ORDER BY first LIMIT 4"
         )
         .all() as Row[]
-      for (const s of sessions) {
-        const input = this.db
-          .prepare(
-            "SELECT * FROM inputs WHERE session_id=? AND state IN ('accepted','queued','dispatching','delivered') ORDER BY ordinal LIMIT 1"
-          )
-          .get(String(s.session_id)) as Row
-        InputStateSchema.parse(input.state)
-        if (
-          this.session(String(input.session_id)).provider !== 'fake' ||
-          this.workspaceProvisioning(String(input.session_id))
-        )
-          continue
-        const body = validateParams('session.send', JSON.parse(String(input.body))) as {
-          text: string
-          script: FakeStep[]
-          expected_target?: ExpectedExecutionTarget
-        }
-        if (input.state === 'queued' || input.state === 'accepted') {
-          try {
-            this.checkExecution(
-              String(input.principal_id),
-              String(input.session_id),
-              body.expected_target
-            )
-          } catch {
-            this.transition(input, 'cancelled')
-            continue
-          }
-          const binding = this.resources.targets.bound(String(input.session_id))
-          if (binding && !this.resources.targets.canLease(binding, String(input.session_id)))
-            continue
-          input.run_id = randomUUID()
-          if (
-            binding &&
-            !this.resources.targets.lease(binding, String(input.session_id), String(input.run_id))
-          )
-            continue
-          this.db
-            .prepare('UPDATE inputs SET run_id=? WHERE input_id=?')
-            .run(String(input.run_id), String(input.input_id))
-          this.transition(input, 'dispatching')
-          this.append(String(input.session_id), 'run.started', nodeActor, {
-            run_id: input.run_id,
-            input_id: input.input_id,
-          })
-          // FakeProvider evidence is deterministic and has no external side effects.
-          this.transition(input, 'delivered')
-        }
-        const actor = {
-          kind: 'provider',
-          provider: 'fake',
-          session_id: String(input.session_id),
-        } as const
-        const script = this.provider.validate(body.script)
-        let blocked = false,
-          failed = false
-        for (let step = Number(input.step); step < script.length; step++) {
-          const action = script[step]!
-          if (action.kind === 'hang') {
-            blocked = true
-            break
-          }
-          if (action.kind === 'fail') {
-            failed = true
-            break
-          }
-          if (action.kind === 'permission') {
-            const action_digest = digest(canonical({ run: input.run_id, step, action }))
-            const row = this.db
-              .prepare(
-                "SELECT body FROM prompts WHERE run_id=? AND json_extract(body,'$.action_digest')=? LIMIT 1"
-              )
-              .get(input.run_id!, action_digest)
-            let prompt = row ? PromptSchema.parse(JSON.parse(String(row.body))) : undefined
-            if (!prompt) {
-              prompt = PromptSchema.parse({
-                prompt_id: randomUUID(),
-                session_id: input.session_id,
-                run_id: input.run_id,
-                revision: 1,
-                action_digest,
-                expires_at: this.delegations.isActive(String(input.session_id))
-                  ? Number.MAX_SAFE_INTEGER
-                  : now + action.ttl_ms,
-                state: 'pending',
-                choice: null,
-                installation_id: null,
-                delivered: false,
-              })
-              this.db
-                .prepare('INSERT INTO prompts VALUES(?,?,?,?)')
-                .run(prompt.prompt_id, prompt.session_id, prompt.run_id, JSON.stringify(prompt))
-              this.append(prompt.session_id, 'prompt.opened', actor, prompt)
-            }
-            if (prompt.state === 'pending') {
-              blocked = true
-              break
-            }
-            prompt.delivered = true
-            this.db
-              .prepare('UPDATE prompts SET body=? WHERE prompt_id=?')
-              .run(JSON.stringify(prompt), prompt.prompt_id)
-            this.append(prompt.session_id, 'prompt.delivered', nodeActor, {
-              prompt_id: prompt.prompt_id,
-              run_id: prompt.run_id,
-              choice: prompt.choice,
-            })
-            if (prompt.choice !== 'allow') {
-              failed = true
-              break
-            }
-          } else {
-            const text = action.kind === 'echo' ? body.text : action.text
-            if (Buffer.byteLength(text) > 8192) {
-              const artifact_id = randomUUID()
-              this.db
-                .prepare('INSERT INTO artifacts VALUES(?,?,?)')
-                .run(artifact_id, String(input.session_id), Buffer.from(text))
-              this.append(String(input.session_id), 'content.delta', actor, {
-                run_id: input.run_id,
-                artifact_id,
-                size: Buffer.byteLength(text),
-              })
-            } else
-              this.append(String(input.session_id), 'content.delta', actor, {
-                run_id: input.run_id,
-                text,
-              })
-          }
-          this.db
-            .prepare('UPDATE inputs SET step=? WHERE input_id=?')
-            .run(step + 1, String(input.input_id))
-        }
-        if (!blocked) {
-          this.transition(input, failed ? 'failed' : 'completed')
-          this.resources.targets.settle(String(input.session_id), String(input.run_id))
-          this.append(String(input.session_id), failed ? 'run.failed' : 'run.completed', actor, {
-            run_id: input.run_id,
-          })
-          const reply = this.db
-            .prepare(
-              "SELECT seq FROM events WHERE stream_id=? AND json_extract(body,'$.type')='content.delta' AND json_extract(body,'$.data.run_id')=? ORDER BY seq DESC LIMIT 1"
-            )
-            .get(String(input.session_id), String(input.run_id)) as { seq: number } | undefined
-          this.append(String(input.session_id), 'input.reply', nodeActor, {
-            input_id: String(input.input_id),
-            run_id: String(input.run_id),
-            turn_id: String(input.run_id),
-            outcome: failed ? 'failed' : 'success',
-            final_reply: reply
-              ? { message_id: String(input.input_id), event_seqs: [reply.seq] }
-              : null,
-          })
-        }
-      }
+      for (const s of sessions) runFakeInput(this, String(s.session_id), now)
       this.delegations.settle()
     })
   }

@@ -1,3 +1,4 @@
+import { bounded } from './claude-updates.js'
 import type { SessionUpdate, SessionUpdateOf, ToolContent } from './session-update.js'
 
 /**
@@ -102,6 +103,10 @@ function resultText(result: unknown) {
 }
 
 export function piSessionUpdates(type: string, data: unknown): SessionUpdate[] {
+  return mapPi(type, data).map(bounded)
+}
+
+function mapPi(type: string, data: unknown): SessionUpdate[] {
   const d = obj(data)
   switch (type) {
     case 'pi.message.delta': {

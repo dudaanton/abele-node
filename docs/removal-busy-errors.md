@@ -70,3 +70,8 @@ retire its stale record even if managed worktrees remain on disk. Those worktree
 and their workspace leases are omitted from `holders` because they do not block
 stale removal. Execution leases, deletion reservations, and queued or running
 workspace jobs still block it and appear in `holders`.
+
+A `workspace.remove` job that ends as `failed` changed nothing: Git refused, for example
+because of an initialised submodule, or a file appeared after the check. `error` keeps the
+code, the workspace is `ready` again and removal can be asked for once more. Nothing is
+forced. The job ends as `needs_attention` when the worktree is no longer whole.

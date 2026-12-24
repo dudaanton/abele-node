@@ -1,3 +1,4 @@
+import { ChannelError } from '@abele/channel-protocol'
 import { readFileSync, realpathSync, existsSync, statSync } from 'node:fs'
 import { extname, relative, isAbsolute, resolve, join, dirname, sep } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
@@ -886,8 +887,13 @@ export class LspService {
   }
   closeDocument(root: string, path: string, owner = 'local') {
     root = realpathSync(root)
-    path = this.documentPath(root, path)
-    this.options.check(root, path)
+    try {
+      path = this.documentPath(root, path)
+      this.options.check(root, path)
+    } catch (error) {
+      // Deleted or renamed since it was opened: it is known by the path it was opened by.
+      if (!(error instanceof ChannelError) || error.code !== 'not_found') throw error
+    }
     // Cancel older acquisitions even when initialization has not created a document yet.
     for (const pending of this.pending)
       if (pending.root === root && pending.path === path && pending.owner === owner)

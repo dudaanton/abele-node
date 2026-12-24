@@ -18,7 +18,7 @@ import {
 } from '@abele/node-protocol'
 import type { ResourceServices } from './resources.js'
 import type { RepositoryTarget } from './repository.js'
-import { canonical } from './index.js'
+import { canonical } from './canonical.js'
 import { pathMetadata } from './worktree-monitor.js'
 import { OwnerGit, stripCredentials } from './git-owner.js'
 import { createBranch, fetchRemote } from './repository-git-refs.js'

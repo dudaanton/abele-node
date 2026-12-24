@@ -17,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { stableFingerprint } from '../packages/node-core/src/filesystem-identity.js'
+import { ChannelError } from '@abele/channel-protocol'
 import { GitRunner } from '../packages/node-core/src/git.js'
 import { FrameCodec } from '../packages/channel-protocol/src/index.js'
 
@@ -1459,4 +1460,68 @@ it('preserves an existing workspace binding when upgrading the single-session le
   )) as any
   reopened.resources.workspaces.assertLease(w.workspace_id, two.session_id)
   expect(reopened.node_id).toBe(s.core.node_id)
+})
+
+it('keeps a worktree with a submodule usable when git refuses to remove it', async () => {
+  const s = setup()
+  const library = join(s.dir, 'library')
+  mkdirSync(library)
+  git(library, 'init', '-b', 'main')
+  git(library, 'config', 'user.name', 'Fixture')
+  git(library, 'config', 'user.email', 'fixture@example.invalid')
+  writeFileSync(join(library, 'code'), 'library')
+  git(library, 'add', '.')
+  git(library, 'commit', '-m', 'library')
+  git(s.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', library, 'library')
+  git(s.repo, 'commit', '-m', 'submodule')
+  const p = await registered(s),
+    w = await provision(s, p.project_id)
+  git(w.path, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const removal = (await s.request('workspace.remove', { workspace_id: w.workspace_id })) as any
+    await s.core.resources.jobs.drain()
+    expect(await s.request('job.get', { job_id: removal.job_id })).toMatchObject({
+      state: 'failed',
+      error: 'git_failed',
+    })
+    expect(s.core.resources.workspaces.get(w.workspace_id).state).toBe('ready')
+    expect(existsSync(join(w.path, 'library/code'))).toBe(true)
+  }
+})
+it('removes a worktree on the next attempt after a file that appeared at the last moment', async () => {
+  const s = setup(),
+    p = await registered(s),
+    w = await provision(s, p.project_id)
+  const refused = (await s.request('workspace.remove', { workspace_id: w.workspace_id })) as any
+  writeFileSync(join(w.path, 'late'), 'late')
+  await s.core.resources.jobs.drain()
+  expect(await s.request('job.get', { job_id: refused.job_id })).toMatchObject({
+    state: 'failed',
+    error: 'workspace_dirty',
+  })
+  rmSync(join(w.path, 'late'))
+  const removal = (await s.request('workspace.remove', { workspace_id: w.workspace_id })) as any
+  await s.core.resources.jobs.drain()
+  expect(await s.request('job.get', { job_id: removal.job_id })).toMatchObject({
+    state: 'succeeded',
+  })
+  expect(existsSync(w.path)).toBe(false)
+})
+it('asks for attention when a failed removal has already deleted files', async () => {
+  const s = setup(),
+    p = await registered(s),
+    w = await provision(s, p.project_id)
+  const removal = (await s.request('workspace.remove', { workspace_id: w.workspace_id })) as any
+  const run = s.core.resources.git.run.bind(s.core.resources.git)
+  vi.spyOn(s.core.resources.git, 'run').mockImplementation(async (cwd, command, ...rest) => {
+    if (command.kind !== 'worktree.remove') return run(cwd, command, ...rest)
+    rmSync(join(w.path, '.hidden'))
+    throw new ChannelError('git_timeout')
+  })
+  await s.core.resources.jobs.drain()
+  expect(await s.request('job.get', { job_id: removal.job_id })).toMatchObject({
+    state: 'needs_attention',
+    error: 'git_timeout',
+  })
+  expect(s.core.resources.workspaces.get(w.workspace_id).state).toBe('needs_attention')
 })

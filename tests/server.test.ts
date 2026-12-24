@@ -5,7 +5,11 @@ import { setImmediate } from 'node:timers'
 import { NodeCore } from '@abele/node-core'
 import { RecordQueue, LocalChannelConnector } from '@abele/channel-client'
 import { NodeClient, MemoryClientStore } from '@abele/node-client'
-import { serveChannel, RecordScheduler } from '../packages/channel-server/src/index.js'
+import {
+  serveChannel,
+  RecordScheduler,
+  ACK_STALL_MS,
+} from '../packages/channel-server/src/index.js'
 import {
   localSelector,
   localTokenHash,
@@ -360,9 +364,16 @@ it('a no-ack slow consumer is bounded across all streams and cannot stall anothe
     const replies = sent.filter((frame) => frame.kind === 'response')
     expect(replies).toHaveLength(streams.length)
     expect(replies.every((frame) => !frame.error)).toBe(true)
-    // Preserve the original one-second bound, but measure channel time, not
-    // host scheduling latency. Auth/heartbeat expiry cannot satisfy closure.
+    // At the bound the channel waits for acknowledgements: it neither sends more nor hangs up.
     await vi.advanceTimersByTimeAsync(1000)
+    expect(closeReason).toBeUndefined()
+    expect(bytes).toBeLessThanOrEqual(LIMITS.unacked_bytes)
+    const paused = bytes
+    // A client that never acknowledges is still let go. Measure channel time, not
+    // host scheduling latency. Auth/heartbeat expiry cannot satisfy closure.
+    expect(ACK_STALL_MS).toBeLessThan(LIMITS.dead_ms)
+    await vi.advanceTimersByTimeAsync(ACK_STALL_MS)
+    expect(bytes).toBe(paused)
     expect(closeReason).toBe('publication_failed')
     expect(publishedStreams.size).toBeGreaterThan(1)
     expect(bytes).toBeGreaterThan(0)
@@ -430,6 +441,86 @@ it('malformed/oversized first records, unknown versions and text-shaped records 
     await server
     expect(frames.map((f) => f.kind)).toEqual(['authenticated'])
   } finally {
+    core.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  ['a client that acknowledges late', 200, true],
+  ['a client that acknowledges what changes nothing', 200, false],
+])('a backlog over the unacknowledged limit and %s', async (_, delay, progress) => {
+  const dir = mkdtempSync(resolve('.scratch/backlog-')),
+    core = new NodeCore(dir)
+  const queue = new RecordQueue(),
+    sent: RecordFrame[] = [],
+    received: number[] = []
+  let closeReason: string | undefined,
+    unacked = 0,
+    most = 0,
+    server: Promise<void> | undefined
+  const push = (value: unknown) => queue.push(FrameCodec.encode(value))
+  const transport: RecordTransport = {
+    receive: () => queue,
+    send: async (record) => {
+      const frame = FrameCodec.decode(record)
+      if (frame.kind !== 'event') return void sent.push(frame)
+      received.push(frame.seq)
+      most = Math.max(most, (unacked += record.byteLength))
+      setTimeout(() => {
+        if (closeReason) return
+        if (progress) unacked -= record.byteLength
+        push({
+          kind: 'request',
+          request_id: 'ack-' + frame.seq,
+          method: 'stream.ack',
+          params: { stream_id: frame.stream_id, seq: progress ? frame.seq : 0 },
+        })
+      }, delay)
+    },
+    close: async (reason) => {
+      closeReason ??= reason
+      queue.end()
+    },
+  }
+  try {
+    const token = core.createToken('phone'),
+      actor = core.authority.authenticate(token.token)
+    const { session_id } = core.request(actor, 'session.create', { title: 'long' }, 'create') as {
+      session_id: string
+    }
+    core.transaction(() => {
+      for (let i = 0; i < 85; i++)
+        core.append(session_id, 'fake.output', { kind: 'node' }, { text: 'x'.repeat(60_000) })
+    })
+    const head = core.head(session_id)
+    vi.useFakeTimers()
+    server = serveChannel(transport, core)
+    await authenticate(queue, sent, token.token)
+    await vi.advanceTimersByTimeAsync(0)
+    push({ kind: 'hello', version: { major: 0, minor: 0 } })
+    await vi.advanceTimersByTimeAsync(0)
+    push({
+      kind: 'request',
+      request_id: 'subscribe',
+      method: 'stream.subscribe',
+      params: { stream_id: session_id, after_seq: 0 },
+    })
+    const reads = vi.spyOn(core, 'read')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(closeReason).toBeUndefined()
+    expect(most).toBeLessThanOrEqual(LIMITS.unacked_bytes)
+    if (progress) expect(received).toEqual(Array.from({ length: head }, (_, i) => i + 1))
+    else {
+      // Waiting costs no replay of the page that does not fit.
+      expect(reads.mock.calls.length).toBeLessThan(50)
+      await vi.advanceTimersByTimeAsync(ACK_STALL_MS)
+      expect(closeReason).toBe('publication_failed')
+    }
+  } finally {
+    await transport.close('test_done')
+    await server
+    vi.useRealTimers()
     core.close()
     rmSync(dir, { recursive: true, force: true })
   }

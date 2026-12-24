@@ -16,6 +16,7 @@ import {
   unlinkSync,
   mkdirSync,
   chmodSync,
+  fchmodSync,
   linkSync,
   renameSync,
   rmdirSync,
@@ -39,7 +40,7 @@ import {
   type RepositoryWrite,
   type RepositoryRestore,
 } from '@abele/node-protocol'
-import { canonical } from './index.js'
+import { canonical } from './canonical.js'
 import type { ResourceServices } from './resources.js'
 
 export const FILE_RECOVERY_LIMITS = { count: 32, bytes: 16 * 1024 * 1024 } as const
@@ -438,16 +439,19 @@ export class FileMutationCoordinator {
         recheck()
         if (kind === 'mkdir') mkdirSync(anchored(destination!), { mode: 0o755 })
         else if (kind === 'copy') {
+          // A script stays executable, a private file private, whatever the umask of the node is.
+          const mode = fstatSync(sourceFd!).mode & 0o777
           destinationFd = openSync(
             anchored(destination!),
             constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-            0o644
+            mode
           )
           for (let offset = 0; offset < bytes.length;) {
             const n = writeSync(destinationFd, bytes, offset, bytes.length - offset)
             if (!n) throw new Error('short_file_write')
             offset += n
           }
+          fchmodSync(destinationFd, mode)
           fsyncSync(destinationFd)
         } else if (recase) {
           // Both spellings are one directory entry: a link cannot be made, nothing is overwritten.

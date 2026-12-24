@@ -29,7 +29,10 @@ afterEach(async () => {
 })
 function temp() {
   const root = mkdtempSync(join(tmpdir(), 'node-lsp-'))
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  // A server released as idle may still write its log here while it ends.
+  cleanups.push(() =>
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  )
   return root
 }
 it('releases servers and diagnostics for a removed worktree without stopping other roots', async () => {

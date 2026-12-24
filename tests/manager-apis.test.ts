@@ -14,6 +14,7 @@ import { resolve, join } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { OwnerGit } from '../packages/node-core/src/git-owner.js'
 import { ChannelError } from '@abele/channel-protocol'
+import { processSnapshots } from '@abele/provider-claude'
 import {
   CommandContextSchema,
   CommandContextRunSchema,
@@ -1365,3 +1366,154 @@ it('fast-forwards only the approved heads and refuses divergence or stale approv
   await f.approve(divergent)
   expect(await f.wait(divergent)).toMatchObject({ state: 'failed', reason: 'not_fast_forward' })
 })
+it(
+  'settles a command that exits and leaves a detached helper holding its output',
+  { timeout: processScenarioDeadline(1) },
+  async () => {
+    const f = await fixture()
+    const left = join(f.dir, 'helper.pid')
+    const helper = `const{spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'inherit'});c.unref();require('node:fs').writeFileSync(${JSON.stringify(left)},String(c.pid));console.log('started')`
+    const run = await f.request('command.v1.run', {
+      ...f.base,
+      argv: [process.execPath, '-e', helper],
+    })
+    await f.approve(run)
+    try {
+      const outcome = await Promise.race([
+        f.wait(run),
+        new Promise((resolve) => setTimeout(() => resolve('still running'), 10_000)),
+      ])
+      expect(outcome).toMatchObject({ state: 'exited', exit_code: 0, stdout: 'started\n' })
+      // The helper is a program of its own: it is left alone.
+      expect(process.kill(Number(readFileSync(left, 'utf8')), 0)).toBe(true)
+    } finally {
+      process.kill(Number(readFileSync(left, 'utf8')), 'SIGKILL')
+    }
+  }
+)
+it(
+  'waits for a background job of the command itself and keeps its output',
+  { timeout: processScenarioDeadline(1) },
+  async () => {
+    const f = await fixture()
+    const run = await f.request('command.v1.run', {
+      ...f.base,
+      command: '(sleep 2; echo later) & echo now',
+    })
+    await f.approve(run)
+    expect(await f.wait(run)).toMatchObject({ state: 'exited', stdout: 'now\nlater\n' })
+  }
+)
+it(
+  'keeps the deadline and the cancel of a background job that holds no output',
+  { timeout: processScenarioDeadline(1) },
+  async () => {
+    const f = await fixture()
+    const pids: number[] = []
+    const start = async (extra: object, name: string) => {
+      const file = join(f.dir, name)
+      const run = await f.request('command.v1.run', {
+        ...f.base,
+        command: `sleep 300 >/dev/null 2>&1 & echo $! > '${file}'; echo started`,
+        ...extra,
+      })
+      await f.approve(run)
+      await waitForProcessCondition(
+        () => existsSync(file) && readFileSync(file, 'utf8').endsWith('\n'),
+        'the background job starts'
+      )
+      pids.push(Number(readFileSync(file, 'utf8')))
+      return run
+    }
+    const gone = (pid: number) => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    }
+    try {
+      const timed = await start({ timeout_ms: 1500 }, 'timed.pid')
+      expect(await f.wait(timed)).toMatchObject({ state: 'timed_out', stdout: 'started\n' })
+      await waitForProcessCondition(() => gone(pids[0]!), 'the deadline ends the job')
+      const cancelled = await start({}, 'cancelled.pid')
+      await f.request('command.v1.cancel', {
+        session_id: f.session.session_id,
+        run_id: cancelled.run_id,
+      })
+      expect(await f.wait(cancelled)).toMatchObject({ state: 'cancelled', stdout: 'started\n' })
+      await waitForProcessCondition(() => gone(pids[1]!), 'the cancel ends the job')
+    } finally {
+      for (const pid of pids) if (!gone(pid)) process.kill(pid, 'SIGKILL')
+    }
+  }
+)
+it(
+  'does not call a command timed out that ended before its deadline, between two looks at it',
+  { timeout: processScenarioDeadline(1) },
+  async () => {
+    const f = await fixture()
+    // No look of the watch falls between the end of the job and the deadline.
+    const every = globalThis.setInterval
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      look: () => void,
+      ms?: number,
+      ...rest: []
+    ) => every(look, ms === 100 ? 4000 : ms, ...rest)) as typeof setInterval)
+    vi.spyOn(processSnapshots, 'next').mockReturnValue(new Promise(() => {}))
+    const run = await f.request('command.v1.run', {
+      ...f.base,
+      command: 'sleep 0.5 >/dev/null 2>&1 & echo started',
+      timeout_ms: 2000,
+    })
+    await f.approve(run)
+    expect(await f.wait(run)).toMatchObject({
+      state: 'exited',
+      exit_code: 0,
+      stdout: 'started\n',
+    })
+    expect(f.core.manager.resourceStats().timeouts).toBe(0)
+  }
+)
+/** A command that ends and leaves only a zombie in its group: the one that must reap it has moved
+ * to a group of its own and never does, as the first process of some containers. */
+const zombieGroup = (file: string) => [
+  '/usr/bin/perl',
+  '-e',
+  `my $holder = fork;
+   if (!$holder) {
+     open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null';
+     exit 0 unless fork;
+     setpgrp 0, 0;
+     sleep 300; exit 0;
+   }
+   open my $out, '>', $ARGV[0]; print $out $holder; close $out;
+   print "started\\n";`,
+  file,
+]
+it.each([
+  { found: 'by the watch', extra: {} },
+  { found: 'at the deadline', extra: { timeout_ms: 2000 } },
+])(
+  'ends a command whose group holds only zombies: $found',
+  { timeout: processScenarioDeadline(1) },
+  async ({ extra }) => {
+    const f = await fixture()
+    const file = join(f.dir, 'holder.pid')
+    if ('timeout_ms' in extra)
+      vi.spyOn(processSnapshots, 'next').mockReturnValue(new Promise(() => {}))
+    const run = await f.request('command.v1.run', { ...f.base, argv: zombieGroup(file), ...extra })
+    await f.approve(run)
+    try {
+      const outcome = await Promise.race([
+        f.wait(run),
+        new Promise((resolve) => setTimeout(() => resolve('still running'), 10_000)),
+      ])
+      expect(outcome).toMatchObject({ state: 'exited', exit_code: 0, stdout: 'started\n' })
+      expect(f.core.manager.resourceStats().timeouts).toBe(0)
+    } finally {
+      process.kill(Number(readFileSync(file, 'utf8')), 'SIGKILL')
+    }
+  }
+)

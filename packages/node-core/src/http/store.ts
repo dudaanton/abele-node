@@ -120,7 +120,14 @@ function readJsonl<T>(path: string): T[] {
 /** What a send kept besides its body: the request as it went, keys blanked, and the answer. */
 export interface HttpSendRecord {
   summary: HttpSendSummary
-  request: { method: string; url: string; headers: { key: string; value: string }[]; body?: string }
+  request: {
+    method: string
+    url: string
+    headers: { key: string; value: string }[]
+    body?: string
+    /** What was asked for and did not go out. */
+    note?: string
+  }
   response?: Omit<HttpResponseDoc, 'body' | 'more'>
   failed?: string
   unknown?: { reason: string; after_ms: number }
@@ -402,9 +409,24 @@ export class HttpStore {
   private historyDir(requestId: string | undefined) {
     return this.inside(`${HISTORY}/${historyKey(requestId)}`)
   }
+  /** The folder a kept send is in: the one its id names, or, once its request was renamed or
+   * moved, the one its history went to. */
   private sendDir(sendId: string) {
     if (!/^s[0-9a-f]{26}$/.test(sendId)) fail('http_send_not_found')
-    return this.inside(`${HISTORY}/${sendId.slice(1, 17)}`)
+    const own = this.inside(`${HISTORY}/${sendId.slice(1, 17)}`)
+    if (existsSync(join(own, `${sendId}.json`))) return own
+    let names: string[] = []
+    try {
+      names = readdirSync(this.inside(HISTORY))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    for (const name of names) {
+      if (!/^[0-9a-f]{16}$/.test(name)) continue
+      const dir = join(this.root, HISTORY, name)
+      if (existsSync(join(dir, `${sendId}.json`))) return this.inside(`${HISTORY}/${name}`)
+    }
+    return own
   }
 
   history(requestId: string, limit = HISTORY_KEEP): HttpSendSummary[] {

@@ -208,6 +208,8 @@ export async function startCodexTurn(
           native_session_id: native.thread_id,
           workspace_path: paths.workspace,
           policy_fingerprint: fingerprint,
+          // The record this launch was checked against; an older one is replaced by the above.
+          resumed_policy_fingerprint: turn.native_binding?.policy_fingerprint ?? null,
           model: native.model,
         },
       })

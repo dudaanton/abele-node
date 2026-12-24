@@ -6,6 +6,11 @@ import type {
   ToolContent,
 } from './session-update.js'
 
+// Protocol builds intentionally omit DOM types; this global is standard in browsers and Node.
+const { TextEncoder } = globalThis as unknown as {
+  TextEncoder: new () => { encode(text: string): Uint8Array }
+}
+
 /**
  * Claude's journal records (`claude.*`) as session updates. Pure and stateless: the node maps
  * each record as it is written, and a client replays a journal written before the node did.
@@ -169,14 +174,18 @@ export function claudeCommands(configuration: Data): SessionCommand[] {
   return commands
 }
 
-/** Fits an update into one journal record: inputs go first, then long content is cut. */
+/** Fits an update into one journal record: inputs go first, then long content is cut, then lists.
+ * The record has a limit in bytes, and one character may take three, or six when it is escaped. */
 export function bounded(update: SessionUpdate): SessionUpdate {
-  const size = () => JSON.stringify(update).length
-  if (size() <= 96 * 1024) return update
+  const fits = () => {
+    const json = JSON.stringify(update)
+    return json.length <= 96 * 1024 && new TextEncoder().encode(json).length <= 200 * 1024
+  }
+  if (fits()) return update
   if ('raw_input' in update) {
     const { raw_input: _drop, ...rest } = update
     update = rest as SessionUpdate
-    if (size() <= 96 * 1024) return update
+    if (fits()) return update
   }
   if ('content' in update && Array.isArray(update.content))
     update = {
@@ -191,6 +200,14 @@ export function bounded(update: SessionUpdate): SessionUpdate {
             }
           : { ...c, text: c.text.slice(0, 8192), truncated: true }
       ),
+    }
+  if ('text' in update && update.text.length > 16384)
+    update = { ...update, text: update.text.slice(0, 16384), truncated: true } as SessionUpdate
+  for (const key of ['locations', 'content', 'entries', 'commands', 'options'] as const)
+    while (!fits()) {
+      const list = (update as Record<string, unknown>)[key]
+      if (!Array.isArray(list) || !list.length) break
+      update = { ...update, [key]: list.slice(0, list.length >> 1) } as SessionUpdate
     }
   return update
 }

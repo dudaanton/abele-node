@@ -2,7 +2,8 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { TraceStore } from './store.js'
 import { traceRunPage, TraceService } from './service.js'
 const store = new TraceStore(workerData.root)
-parentPort!.on('message', ({ seq, operation, params: p }) => {
+parentPort!.on('message', ({ seq, operation, params: p, recording }) => {
+  store.recording = new Set(recording)
   try {
     parentPort!.postMessage({
       seq,

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { ChannelError } from '@abele/channel-protocol'
 import {
-  SessionSchema,
   type ExpectedExecutionTarget,
   type LiveSessionState,
   type SessionSettings,
@@ -14,13 +13,14 @@ import type {
   LiveSession,
   LiveSessionSettings,
   LiveSessionSink,
-  ProviderEvent,
 } from '@abele/provider-contract'
 import { recordedProcess } from '@abele/provider-claude'
 import type { NodeCore } from './index.js'
 import type { ProviderSessions } from './claude.js'
 import type { ProviderAdapter } from './providers.js'
 import { Shutdown } from './shutdown.js'
+import type { Scheduling } from './live-schedules.js'
+import { LiveJournal, type Saved } from './live-journal.js'
 import { updateInProgress, tryRunAdmission } from './update-lock.js'
 import { DebuggerRunBinding } from './debugger/run.js'
 import { RunTargetTools } from './run-target-tools.js'
@@ -29,94 +29,22 @@ import { SessionMessageTools, messageContent, messageRefusal } from './session-m
 
 type Input = Record<string, string | number | null>
 type Task = { task_id: string; task_type: string | null; description: string | null }
-type Effective = Required<SessionSettings>
-type Schedule = {
-  call: string
-  id?: string
-  /** When a one-shot schedule fires; absent for a recurring one, which only a deletion ends. */
-  due?: number
-  /** The turn it started is running. */
-  fired?: true
-}
+export type Effective = Required<SessionSettings>
 const actor = { kind: 'node' } as const
-/** The CLI may fire a one-shot schedule up to this much before its time. */
-const CRON_EARLY_MS = 90_000
-/** Values one cron field allows, or undefined when it is not understood. */
-const cronField = (field: string, min: number, max: number) => {
-  const values = new Set<number>()
-  for (const part of field.split(',')) {
-    const m = /^(?:\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part)
-    if (!m) return
-    const from = m[1] === undefined ? min : Number(m[1])
-    const to = m[2] !== undefined ? Number(m[2]) : m[1] === undefined || m[3] ? max : from
-    const step = Number(m[3] ?? 1)
-    if (from < min || to > max || from > to || !step) return
-    for (let v = from; v <= to; v += step) values.add(v)
-  }
-  return values
-}
-/** The first local minute after `now` a cron expression names, within a year. */
-const cronNext = (expression: unknown, now: number) => {
-  const fields = typeof expression === 'string' ? expression.trim().split(/\s+/) : []
-  if (fields.length !== 5) return
-  const [minutes, hours, days, months, weekdays] = [
-    cronField(fields[0]!, 0, 59),
-    cronField(fields[1]!, 0, 23),
-    cronField(fields[2]!, 1, 31),
-    cronField(fields[3]!, 1, 12),
-    cronField(fields[4]!, 0, 7),
-  ]
-  if (!minutes || !hours || !days || !months || !weekdays) return
-  const day = new Date(now)
-  day.setHours(0, 0, 0, 0)
-  for (let n = 0; n <= 366; n++, day.setDate(day.getDate() + 1)) {
-    const inMonth = days.has(day.getDate())
-    const inWeek = weekdays.has(day.getDay()) || (day.getDay() === 0 && weekdays.has(7))
-    // Cron takes either day when both are restricted.
-    const either = fields[2] !== '*' && fields[4] !== '*'
-    if (!months.has(day.getMonth() + 1) || !(either ? inMonth || inWeek : inMonth && inWeek))
-      continue
-    for (const hour of [...hours].sort((a, b) => a - b))
-      for (const minute of [...minutes].sort((a, b) => a - b)) {
-        const at = new Date(day)
-        at.setHours(hour, minute)
-        if (at.getTime() > now) return at.getTime()
-      }
-  }
-  return
-}
 /** How long one pass waits for the starts it began before it goes on without them. */
 const START_WAIT_MS = 500
+/** Most starts are quick. One that is not goes on by itself: it holds up no other session. */
+export async function startedSoon(begun: Promise<void>[]) {
+  if (!begun.length) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    Promise.all(begun),
+    new Promise((resolve) => (timer = setTimeout(resolve, START_WAIT_MS))),
+  ])
+  clearTimeout(timer)
+}
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const DEFAULT_CONTINUATION = 'продолжай'
-/** Events that change what another node needs to take a process over. */
-const SAVED_ON = new Set([
-  'claude.input.delivered',
-  'claude.turn.started',
-  'claude.turn.completed',
-  'claude.tasks',
-  'claude.context',
-  'claude.status',
-  'claude.compact.boundary',
-  'claude.tool.call',
-])
-/** pi and ACP agents report the same lifecycle under their own names; `live.*` is the
- * provider-neutral spelling a new provider uses. */
-const LIFECYCLE: Record<string, string> = {
-  'live.input.delivered': 'claude.input.delivered',
-  'live.input.unsent': 'claude.input.unsent',
-  'live.turn.started': 'claude.turn.started',
-  'live.turn.completed': 'claude.turn.completed',
-  'live.context': 'claude.context',
-  'live.status': 'claude.status',
-  'live.compact.boundary': 'claude.compact.boundary',
-  'pi.input.delivered': 'claude.input.delivered',
-  'pi.turn.started': 'claude.turn.started',
-  'pi.turn.completed': 'claude.turn.completed',
-  'pi.context': 'claude.context',
-  'pi.compact.boundary': 'claude.compact.boundary',
-  'pi.compact.summary': 'claude.compact.summary',
-}
 export interface LiveOptions {
   /** Idle grace after work finishes, independent of stream watchers; default 5 minutes, 0 never. */
   idleMs?: number
@@ -125,7 +53,7 @@ export interface LiveOptions {
   /** First wait before starting again after a process failed to start or died early. */
   retryMs?: number
 }
-interface Slot {
+export interface Slot extends Scheduling {
   /** Dispatch reserved in the journal, but still waiting for its checkpoint. */
   unwritten?: Set<string>
   cleanupPending?: boolean
@@ -139,12 +67,6 @@ interface Slot {
   completion?: Promise<void>
   turn?: { turn_id: string; trigger: string; started_at: string }
   tasks: Task[]
-  crons: number
-  /** What is known of the schedules in `crons`; one without an entry counts until it is deleted. */
-  schedules?: Schedule[]
-  /** Deletions asked for and not answered yet: the call and the schedule it names. */
-  unscheduling?: { call: string; id: string }[]
-  wakeUntil: number
   context: LiveSessionState['context']
   compacting: boolean
   /** The compaction input being consumed and whether its turn ends in a continuation. */
@@ -164,25 +86,6 @@ interface Slot {
   cwd: string
   debugger?: DebuggerToolBridge
 }
-/** What a node needs to take over a process an earlier node left running. */
-type Saved = Pick<
-  Slot,
-  | 'principal'
-  | 'turn'
-  | 'tasks'
-  | 'crons'
-  | 'schedules'
-  | 'unscheduling'
-  | 'wakeUntil'
-  | 'context'
-  | 'compacting'
-  | 'compaction'
-  | 'continueAfterTurn'
-  | 'settings'
-  | 'asked'
-  | 'startedAt'
-  | 'cwd'
->
 type ProviderRun = {
   run_id: string
   session_id: string
@@ -203,6 +106,7 @@ export class LiveSessions {
   readonly idleMs: number
   readonly maxLive: number
   private retryMs: number
+  private readonly journal: LiveJournal
   constructor(
     private core: NodeCore,
     private owner: ProviderSessions,
@@ -211,6 +115,10 @@ export class LiveSessions {
     this.idleMs = options.idleMs ?? 5 * 60_000
     this.maxLive = options.maxLive ?? 12
     this.retryMs = options.retryMs ?? 5000
+    this.journal = new LiveJournal(core, owner, {
+      effective: (session_id) => this.effective(session_id),
+      turnSucceeded: (session_id) => this.failures.delete(session_id),
+    })
   }
   private adapter(provider: string): ProviderAdapter | undefined {
     return this.owner.adapterFor(provider)
@@ -616,29 +524,6 @@ export class LiveSessions {
   private content(input: Input): LiveInput['content'] {
     return messageContent(JSON.parse(String(input.body)))
   }
-  /** Keep what another node needs to take this process over. Inside a transaction. */
-  private save(slot: Slot) {
-    const saved: Saved = {
-      principal: slot.principal,
-      turn: slot.turn,
-      tasks: slot.tasks,
-      crons: slot.crons,
-      schedules: slot.schedules,
-      unscheduling: slot.unscheduling,
-      wakeUntil: slot.wakeUntil,
-      context: slot.context,
-      compacting: slot.compacting,
-      compaction: slot.compaction,
-      continueAfterTurn: slot.continueAfterTurn,
-      settings: slot.settings,
-      asked: slot.asked,
-      startedAt: slot.startedAt,
-      cwd: slot.cwd,
-    }
-    this.core.db
-      .prepare('UPDATE provider_runs SET live_state=? WHERE run_id=?')
-      .run(JSON.stringify(saved), slot.run_id)
-  }
   /** The node's own tools for the agent in this process. */
   private bind(slot: Slot, workspace_id: string | null) {
     const { session_id, run_id } = slot
@@ -706,7 +591,7 @@ export class LiveSessions {
         this.core.db
           .prepare('UPDATE provider_runs SET stream_offset=? WHERE run_id=?')
           .run(offset, run_id),
-      event: (event) => this.record(slot, event),
+      event: (event) => this.journal.record(slot, event),
       permission: (action, signal) =>
         this.owner.ask(
           {
@@ -873,15 +758,7 @@ export class LiveSessions {
       }
       begun.push(this.begin(session_id, input))
     }
-    // Most starts are quick. One that is not goes on by itself: it holds up no other session.
-    if (begun.length) {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        Promise.all(begun),
-        new Promise((resolve) => (timer = setTimeout(resolve, START_WAIT_MS))),
-      ])
-      clearTimeout(timer)
-    }
+    await startedSoon(begun)
     const failed = this.startError
     this.startError = undefined
     if (failed) throw failed.error
@@ -979,7 +856,7 @@ export class LiveSessions {
           const { state } = this.core.db
             .prepare('SELECT state FROM inputs WHERE input_id=?')
             .get(input_id) as Input
-          if (state === 'delivery_unknown') this.unsent(slot, [input_id])
+          if (state === 'delivery_unknown') this.journal.unsent(slot, [input_id])
         })
     }
   }
@@ -1074,7 +951,7 @@ export class LiveSessions {
             resumed: !!session.native_session_id,
             native_session_id: session.native_session_id ?? null,
           })
-          this.save(slot)
+          this.journal.save(slot)
         })
       } finally {
         release()
@@ -1263,400 +1140,5 @@ export class LiveSessions {
         message: `Provider cleanup is unconfirmed; this execution target remains busy. Reason: ${terminalReason}`,
       })
     } else if (this.slots.get(session_id) === slot) this.slots.delete(session_id)
-  }
-  /** The provider still held these when the owner stopped it: the agent never saw them. The stop
-   * itself could only mark them unknown. Every client knows `cancelled` and keeps the text. */
-  private unsent(slot: Slot, input_ids: string[]) {
-    const { session_id, run_id } = slot
-    let count = 0
-    for (const input_id of input_ids) {
-      const input = this.core.db
-        .prepare(
-          "SELECT * FROM inputs WHERE input_id=? AND run_id=? AND state IN ('dispatching','delivery_unknown')"
-        )
-        .get(input_id, run_id) as Input | undefined
-      if (!input) continue
-      count++
-      this.core.transition(input, 'cancelled')
-      this.core.append(session_id, 'run.interrupted', actor, {
-        input_id,
-        reason: 'stopped_by_owner',
-        outcome: 'not_dispatched',
-      })
-    }
-    if (count)
-      this.core.append(session_id, 'session.update', actor, {
-        run_id,
-        update: {
-          kind: 'notice',
-          level: 'warning',
-          code: 'input_not_sent',
-          text:
-            count === 1
-              ? 'Not sent: a message was still waiting when you stopped the agent. Send it again if you need it.'
-              : `Not sent: ${count} messages were still waiting when you stopped the agent. Send them again if you need them.`,
-        },
-      })
-  }
-  private record(slot: Slot, event: ProviderEvent) {
-    this.core.transaction(() => {
-      this.apply(slot, event)
-      if (SAVED_ON.has(LIFECYCLE[event.type] ?? event.type)) this.save(slot)
-    })
-  }
-  private apply(slot: Slot, event: ProviderEvent) {
-    const { session_id, run_id } = slot
-    const d = event.data
-    {
-      switch (LIFECYCLE[event.type] ?? event.type) {
-        case 'pi.session.bound': {
-          const native = d.native_session_id,
-            file = d.native_session_file
-          const session = this.core.session(session_id)
-          if (typeof native !== 'string' || typeof file !== 'string')
-            throw new Error('invalid_pi_session_mapping')
-          if (native === session.native_session_id && file === session.native_session_file) break
-          const updated = SessionSchema.parse({
-            ...session,
-            native_session_id: native,
-            native_session_file: file,
-          })
-          this.core.db
-            .prepare(
-              "INSERT INTO provider_native_sessions(session_id,provider,native_session_id,session_file) VALUES(?,'pi',?,?) ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,session_file=excluded.session_file"
-            )
-            .run(session_id, native, file)
-          this.core.db
-            .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-            .run(JSON.stringify(updated), session_id)
-          this.core.append(session_id, 'session.updated', actor, updated)
-          this.core.append('catalog', 'session.updated', actor, updated)
-          break
-        }
-        case 'codex.session.bound': {
-          const session = this.core.session(session_id)
-          const thread = String(d.native_session_id)
-          this.owner.recordCodexBinding(session_id, thread, d)
-          if (session.native_session_id && session.native_session_id !== thread)
-            throw new Error('native_session_id_mismatch')
-          if (session.native_session_id === thread) break
-          const updated = SessionSchema.parse({ ...session, native_session_id: thread })
-          this.core.db
-            .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-            .run(JSON.stringify(updated), session_id)
-          this.core.append(session_id, 'session.updated', actor, updated)
-          this.core.append('catalog', 'session.updated', actor, updated)
-          break
-        }
-        case 'pi.compact.started': {
-          if (!slot.compacting) {
-            slot.compacting = true
-            this.core.append(session_id, 'compaction.started', actor, { run_id })
-          }
-          return
-        }
-        case 'pi.compact.failed': {
-          slot.compacting = false
-          slot.compaction = undefined
-          this.core.append(session_id, 'compaction.completed', actor, {
-            run_id,
-            result: 'failed',
-            trigger: (d.trigger as string | null) ?? null,
-            pre_tokens: null,
-            post_tokens: null,
-            duration_ms: null,
-            error: typeof d.error === 'string' ? d.error.slice(0, 256) : null,
-          })
-          return
-        }
-        case 'live.native':
-        case 'claude.init': {
-          const native =
-            event.type === 'live.native'
-              ? d.native_session_id
-              : (d.configuration as Record<string, unknown>)?.session_id
-          const session = this.core.session(session_id)
-          if (typeof native === 'string' && native !== session.native_session_id) {
-            const updated = SessionSchema.parse({ ...session, native_session_id: native })
-            this.core.db
-              .prepare('UPDATE sessions SET body=? WHERE session_id=?')
-              .run(JSON.stringify(updated), session_id)
-            this.core.append(session_id, 'session.updated', actor, updated)
-            this.core.append('catalog', 'session.updated', actor, updated)
-          }
-          if (event.type === 'live.native') return
-          break
-        }
-        case 'claude.input.delivered': {
-          const input = this.core.db
-            .prepare("SELECT * FROM inputs WHERE input_id=? AND run_id=? AND state='dispatching'")
-            .get(String(d.input_id), run_id) as Input | undefined
-          if (!input) return
-          this.core.transition(input, 'delivered')
-          const body = JSON.parse(String(input.body)) as {
-            text: string
-            compact?: boolean
-            continue?: boolean
-          }
-          if (body.compact || /^\/compact(\s|$)/.test(body.text))
-            slot.compaction = {
-              principal: String(input.principal_id),
-              continue: body.continue ?? this.effective(session_id).continue_after_compaction,
-            }
-          return
-        }
-        case 'claude.input.unsent': {
-          this.unsent(slot, (Array.isArray(d.input_ids) ? d.input_ids : []).map(String))
-          return
-        }
-        case 'claude.turn.started': {
-          if (this.core.ownerStopRefusal(session_id))
-            queueMicrotask(() => {
-              if (this.core.ownerStopRefusal(session_id))
-                void slot.live?.interrupt().catch(() => {})
-            })
-          slot.turn = {
-            turn_id: randomUUID(),
-            trigger: String(d.trigger ?? 'unknown').slice(0, 32),
-            started_at: new Date().toISOString(),
-          }
-          slot.state = slot.state === 'stopping' ? 'stopping' : 'running'
-          this.scheduleFired(slot)
-          this.core.append(session_id, 'turn.started', actor, {
-            run_id,
-            turn_id: slot.turn.turn_id,
-            trigger: slot.turn.trigger,
-          })
-          return
-        }
-        case 'claude.turn.completed': {
-          void this.core.resources.lsp.afterEdit(session_id)
-          const ids = (Array.isArray(d.input_ids) ? d.input_ids : []).map(String)
-          const turn_id = slot.turn?.turn_id ?? randomUUID()
-          const outcome = String(d.outcome) as 'success' | 'failed' | 'interrupted'
-          for (const id of ids) {
-            const input = this.core.db
-              .prepare(
-                "SELECT * FROM inputs WHERE input_id=? AND run_id=? AND state IN ('dispatching','delivered')"
-              )
-              .get(id, run_id) as Input | undefined
-            if (input)
-              this.core.transition(
-                input,
-                outcome === 'success'
-                  ? 'completed'
-                  : outcome === 'failed'
-                    ? 'failed'
-                    : 'interrupted'
-              )
-          }
-          this.core.append(session_id, 'turn.completed', actor, {
-            run_id,
-            turn_id,
-            outcome,
-            input_ids: ids,
-            subtype: (d.subtype as string | null) ?? null,
-            num_turns: (d.num_turns as number | null) ?? null,
-            duration_ms: (d.duration_ms as number | null) ?? null,
-            total_cost_usd: (d.total_cost_usd as number | null) ?? null,
-            terminal_reason: (d.terminal_reason as string | null) ?? null,
-          })
-          const final_reply = this.owner.finalReply(session_id, turn_id)
-          for (const input_id of ids)
-            this.core.append(session_id, 'input.reply', actor, {
-              input_id,
-              run_id,
-              turn_id,
-              outcome,
-              final_reply,
-            })
-          for (const prompt of this.core.pendingPrompts(session_id, run_id))
-            if (prompt.state === 'pending' && prompt.run_id === run_id)
-              this.core.resolvePrompt(prompt, 'invalidated', 'deny', null)
-          slot.turn = undefined
-          // The turn is over: a compaction that did not report by now has nothing more to say.
-          slot.compaction = undefined
-          if (slot.compacting) {
-            slot.compacting = false
-            this.core.append(session_id, 'compaction.completed', actor, {
-              run_id,
-              result: 'failed',
-              trigger: null,
-              pre_tokens: null,
-              post_tokens: null,
-              duration_ms: null,
-              error: null,
-            })
-          }
-          this.scheduleEnded(slot)
-          if (slot.state === 'running') slot.state = 'idle'
-          slot.idleSince = Date.now()
-          if (outcome === 'success') this.failures.delete(session_id)
-          const next = slot.continueAfterTurn
-          slot.continueAfterTurn = undefined
-          if (next && slot.state === 'idle') this.continuation(session_id, next)
-          return
-        }
-        case 'claude.tasks': {
-          slot.tasks = (Array.isArray(d.tasks) ? d.tasks : []).slice(0, 256).map((t: any) => ({
-            task_id: String(t?.task_id ?? '').slice(0, 256),
-            task_type: typeof t?.task_type === 'string' ? t.task_type.slice(0, 128) : null,
-            description: typeof t?.description === 'string' ? t.description.slice(0, 4096) : null,
-          }))
-          this.core.append(session_id, 'session.tasks', actor, { run_id, tasks: slot.tasks })
-          return
-        }
-        case 'claude.context': {
-          const { categories, ...numbers } = d as Record<string, any>
-          slot.context = {
-            ...(numbers as Omit<NonNullable<Slot['context']>, 'categories'>),
-            categories: Array.isArray(categories) ? categories : [],
-          }
-          this.core.append(session_id, 'session.context', actor, { run_id, ...slot.context })
-          return
-        }
-        case 'claude.status': {
-          if (typeof d.permission_mode === 'string')
-            slot.settings = { ...slot.settings, permission_mode: d.permission_mode }
-          if (d.status === 'compacting' && !slot.compacting) {
-            slot.compacting = true
-            this.core.append(session_id, 'compaction.started', actor, { run_id })
-          } else if (slot.compacting && d.status !== 'compacting' && d.compact_result) {
-            slot.compacting = false
-            if (d.compact_result !== 'success')
-              this.core.append(session_id, 'compaction.completed', actor, {
-                run_id,
-                result: 'failed',
-                trigger: null,
-                pre_tokens: null,
-                post_tokens: null,
-                duration_ms: null,
-                error: typeof d.compact_error === 'string' ? d.compact_error.slice(0, 256) : null,
-              })
-          }
-          break
-        }
-        case 'claude.compact.boundary': {
-          slot.compacting = false
-          this.core.append(session_id, 'compaction.completed', actor, {
-            run_id,
-            result: 'success',
-            trigger: (d.trigger as string | null) ?? null,
-            pre_tokens: (d.pre_tokens as number | null) ?? null,
-            post_tokens: (d.post_tokens as number | null) ?? null,
-            duration_ms: (d.duration_ms as number | null) ?? null,
-            error: null,
-          })
-          // Only a compaction someone asked for continues; an automatic one is mid-turn anyway.
-          if (slot.compaction && d.trigger !== 'auto') {
-            if (slot.compaction.continue)
-              slot.continueAfterTurn = {
-                principal: slot.compaction.principal,
-                text: this.effective(session_id).continuation_text,
-              }
-            slot.compaction = undefined
-          }
-          return
-        }
-        case 'claude.compact.summary': {
-          this.owner.appendProviderEvent(session_id, run_id, {
-            type: 'compaction.summary',
-            data: { text: d.text },
-          })
-          return
-        }
-        case 'claude.tool.call': {
-          this.scheduleAsked(slot, d)
-          if (d.name === 'ScheduleWakeup') {
-            const seconds = Number((d.input as Record<string, unknown>)?.delaySeconds)
-            if (Number.isFinite(seconds) && seconds > 0)
-              slot.wakeUntil = Math.max(slot.wakeUntil, Date.now() + (seconds + 60) * 1000)
-          }
-          break
-        }
-        case 'claude.tool.result': {
-          if (this.scheduleAnswered(slot, d)) this.save(slot)
-          break
-        }
-      }
-      this.owner.appendProviderEvent(session_id, run_id, event)
-    }
-  }
-  /** A schedule counts from the call on, so that nothing ends the process before the answer. */
-  private scheduleAsked(slot: Slot, d: ProviderEvent['data']) {
-    const call = typeof d.tool_use_id === 'string' ? d.tool_use_id : undefined
-    const input = (d.input ?? {}) as Record<string, unknown>
-    if (d.name === 'CronCreate') {
-      slot.crons++
-      const due = input.recurring === false ? cronNext(input.cron, Date.now()) : undefined
-      if (call) (slot.schedules ??= []).push({ call, ...(due === undefined ? {} : { due }) })
-    }
-    if (d.name === 'CronDelete' && call)
-      (slot.unscheduling ??= []).push({ call, id: String(input.id ?? '') })
-  }
-  private scheduleAnswered(slot: Slot, d: ProviderEvent['data']) {
-    const schedule = slot.schedules?.find((s) => s.call === d.tool_use_id)
-    if (schedule) {
-      if (d.is_error) this.unschedule(slot, schedule)
-      else {
-        const text = typeof d.content === 'string' ? d.content : JSON.stringify(d.content ?? '')
-        schedule.id = /\b[0-9a-f]{8}\b/.exec(text)?.[0]
-      }
-      return true
-    }
-    const deletion = slot.unscheduling?.find((u) => u.call === d.tool_use_id)
-    if (!deletion) return false
-    slot.unscheduling = slot.unscheduling!.filter((u) => u !== deletion)
-    // One already counted out, as fired, is not subtracted twice.
-    if (!d.is_error) {
-      const known = slot.schedules?.find((s) => s.id === deletion.id)
-      if (known || slot.crons > (slot.schedules?.length ?? 0)) this.unschedule(slot, known)
-    }
-    return true
-  }
-  /** A turn nobody asked for, at or after its time, is a one-shot schedule firing: it is over.
-   * Without such a turn it still counts, since a machine that slept fires it later. */
-  private scheduleFired(slot: Slot) {
-    if (!['command', 'unknown'].includes(slot.turn!.trigger)) return
-    const now = Date.now()
-    const due = (slot.schedules ?? [])
-      .filter((s) => s.due !== undefined && now >= s.due - CRON_EARLY_MS)
-      .sort((a, b) => a.due! - b.due!)[0]
-    if (due) due.fired = true
-  }
-  private scheduleEnded(slot: Slot) {
-    const fired = slot.schedules?.find((s) => s.fired)
-    if (!fired) return
-    this.unschedule(slot, fired)
-    // Had the turn been something else, the schedule would fire within moments of its end.
-    slot.wakeUntil = Math.max(slot.wakeUntil, Date.now() + 60_000)
-  }
-  private unschedule(slot: Slot, schedule?: Schedule) {
-    slot.crons = Math.max(0, slot.crons - 1)
-    if (schedule) slot.schedules = slot.schedules!.filter((s) => s !== schedule)
-  }
-  /** After a requested compaction the session goes on by itself, as the owner's own input. */
-  private continuation(session_id: string, next: { principal: string; text: string }) {
-    if (this.core.ownerStopRefusal(session_id)) return
-    const input_id = randomUUID()
-    const body = {
-      session_id,
-      text: next.text,
-      observed_seq: this.core.head(session_id),
-      script: [{ kind: 'echo' }],
-    }
-    this.core.append(session_id, 'input.accepted', actor, {
-      input_id,
-      text: next.text,
-      observed_seq: body.observed_seq,
-      continuation: true,
-    })
-    this.core.db
-      .prepare('INSERT INTO inputs(input_id,session_id,principal_id,state,body) VALUES(?,?,?,?,?)')
-      .run(input_id, session_id, next.principal, 'accepted', JSON.stringify(body))
-    const input = this.core.db
-      .prepare('SELECT * FROM inputs WHERE input_id=?')
-      .get(input_id) as Input
-    this.core.transition(input, 'queued')
   }
 }

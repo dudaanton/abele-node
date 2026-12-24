@@ -10,6 +10,7 @@ import { LocalChannelConnector, RequestChannel, reconnect } from '@abele/channel
 import { DebuggerClient } from './debugger.js'
 import { LspClient } from './lsp.js'
 import { ChatClient } from './chat.js'
+import { FollowedStreams, markUsed } from './streams.js'
 export { ChatClient } from './chat.js'
 export { LspClient, type LspRoot } from './lsp.js'
 export { DebuggerClient, parseDebuggerVariables } from './debugger.js'
@@ -178,6 +179,9 @@ export class MemoryClientStore implements ClientStore {
     return task
   }
 }
+/** The node's own answer, unlike a request whose outcome nobody knows. */
+const isRefusal = (error: unknown) =>
+  error instanceof ChannelError && !['disconnected', 'outcome_unknown'].includes(error.code)
 export class NodeClient {
   readonly lsp = new LspClient((method, params) => this.request(method, params))
   readonly chat = new ChatClient((method, params, operation) => {
@@ -211,6 +215,7 @@ export class NodeClient {
   /** The operation settle() asks for, while a host's own flush calls ours without passing it. */
   private settling?: string
   private listeners = new Set<(event: JournalEvent) => void>()
+  private streams = new FollowedStreams()
   constructor(
     readonly target: NodeConnection,
     readonly store: ClientStore,
@@ -244,10 +249,69 @@ export class NodeClient {
     this.attach(channel)
     this.channel!.start()
     this.debugger.reconnected()
-    const streams = await this.store.transaction((s) => Object.keys(s.cursors))
-    for (const stream of streams) await this.subscribe(stream)
+    await this.resume()
     // A git write may take minutes; the connection is of use before it, and what waits for it, ends.
     await this.drain((entry, blockers) => !isGitWrite(entry) && !blockers.some(isGitWrite))
+  }
+  /** Follows saved streams again, as many as the node takes; the rest wait to be opened. */
+  private async resume() {
+    const saved = await this.store.transaction((s) => Object.keys(s.cursors))
+    let followed = 0
+    for (const stream of this.streams.order(saved)) {
+      const after_seq = await this.cursor(stream)
+      // The host may have opened it, or others, meanwhile: never at the cost of those.
+      if (this.streams.has(stream)) continue
+      if (this.streams.full) break
+      try {
+        await this.follow(stream, after_seq)
+        followed++
+      } catch (error) {
+        const reason = error instanceof ChannelError ? error.code : ''
+        // One stream the node lost, or has less of than this device (a restored node), says
+        // nothing about the others. Its cursor stays, and whoever opens it is told.
+        if (!['not_found', 'resync_required', 'subscription_limit'].includes(reason)) throw error
+        RequestChannel.debug('[Abele node] saved stream not followed', { reason })
+        if (reason === 'subscription_limit') break
+      }
+    }
+    if (followed < saved.length)
+      RequestChannel.debug('[Abele node] saved streams', { saved: saved.length, followed })
+  }
+  /** No await before the requests are sent: the order here is the order on the wire. */
+  private follow(stream: string, after_seq: number): Promise<unknown> {
+    const { channel, streams } = this
+    if (!channel) return Promise.reject(new ChannelError('disconnected'))
+    const already = streams.has(stream)
+    for (const least of streams.add(stream))
+      channel.request('stream.unsubscribe', { stream_id: least }).catch((error: unknown) => {
+        const reason = error instanceof ChannelError ? error.code : 'failed'
+        RequestChannel.debug('[Abele node] stream not left', { reason })
+        if (this.channel === channel && isRefusal(error)) streams.restore(least)
+      })
+    return channel.request('stream.subscribe', { stream_id: stream, after_seq }).catch((error) => {
+      if (this.channel === channel && !already && isRefusal(error)) {
+        streams.remove(stream)
+        // A node that follows no more has no place for another one either.
+        if (error.code === 'subscription_limit') throw error
+        this.refill(channel).catch((failure: unknown) => {
+          const reason = failure instanceof ChannelError ? failure.code : 'failed'
+          RequestChannel.debug('[Abele node] stream not taken back', { reason })
+        })
+      }
+      throw error
+    })
+  }
+  /** Takes back what made room for a stream the node then refused, from its own cursor. */
+  private async refill(channel: RequestChannel) {
+    const { streams } = this
+    for (;;) {
+      const stream = streams.next()
+      if (stream === undefined) return
+      const after_seq = await this.cursor(stream)
+      if (this.channel !== channel || streams.full) return
+      // Whoever opened it meanwhile follows it already.
+      if (!streams.has(stream)) await this.follow(stream, after_seq)
+    }
   }
   /** For injected transport tests/adapters; connect() is the usual API. */
   attach(channel: AuthenticatedChannel) {
@@ -256,6 +320,7 @@ export class NodeClient {
     this.target.expected_node_id = channel.welcome.node_id
     const requests = new RequestChannel(channel)
     this.channel = requests
+    this.streams.reset()
     requests.onEvent = (event) => this.receive(event)
     requests.onClose = () => {
       if (this.channel === requests) {
@@ -328,6 +393,10 @@ export class NodeClient {
           s.cursors[event.stream_id] = event.seq
           return 'stored' as const
         })
+        for (const stream of new Set(
+          parsed.filter((_, i) => outcomes[i] === 'stored').map((p) => p.event.stream_id)
+        ))
+          markUsed(s.cursors, stream)
         const cursors: Record<string, number> = {}
         for (const { event } of parsed) cursors[event.stream_id] = s.cursors[event.stream_id] ?? 0
         return { outcomes, cursors }
@@ -353,7 +422,9 @@ export class NodeClient {
       parsed.filter((_, i) => result.outcomes[i] === 'gap').map((p) => p.event.stream_id)
     )
     try {
-      for (const [stream, seq] of Object.entries(result.cursors))
+      for (const [stream, seq] of Object.entries(result.cursors)) {
+        // Left to make room for another: the node wants no ack, and opening it asks again.
+        if (this.streams.hasLeft(stream)) continue
         await this.channel?.channel.transport.send(
           FrameCodec.encode({
             kind: 'request',
@@ -364,6 +435,7 @@ export class NodeClient {
               : { stream_id: stream, seq },
           })
         )
+      }
     } catch (error) {
       // The connection is gone; the next one subscribes from the stored cursors.
       RequestChannel.debug('[Abele node] stream ack not sent', {
@@ -392,14 +464,14 @@ export class NodeClient {
     if (!Number.isSafeInteger(result?.head_seq)) throw new ChannelError('invalid_result')
     return result.head_seq as number
   }
+  /**
+   * Follows a stream live from its saved cursor, now and after each reconnect. The node follows a
+   * limited number at once: beyond it, this takes the place of the one opened longest ago.
+   */
   async subscribe(stream: string) {
-    await this.store.transaction((s) => {
-      s.cursors[stream] ??= 0
-    })
-    return this.request('stream.subscribe', {
-      stream_id: stream,
-      after_seq: await this.cursor(stream),
-    })
+    this.streams.open(stream)
+    await this.store.transaction((s) => markUsed(s.cursors, stream))
+    return this.follow(stream, await this.cursor(stream))
   }
   request(method: string, params: unknown): Promise<unknown> {
     if (!this.channel) return Promise.reject(new ChannelError('disconnected'))

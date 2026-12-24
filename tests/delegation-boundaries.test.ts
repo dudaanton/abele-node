@@ -185,3 +185,31 @@ it('cannot widen approved actions/providers or read after revocation of the appr
       .state
   ).toBe('cancelled')
 })
+it('keeps a run going, and the first report, when a message repeats a report id with other text', async () => {
+  const f = fixture()
+  const child = await f.request('delegation.create', {
+    ...f.params,
+    script: [{ kind: 'permission' }, { kind: 'echo' }],
+  })
+  f.core.tick()
+  const run = f.core.prompts(child.session_id)[0]!.run_id
+  const said = (report: object) =>
+    f.core.transaction(() =>
+      f.core.delegations.observe(child.session_id, run, {
+        type: 'claude.message.final',
+        data: {
+          role: 'assistant',
+          content: '```abele-worker-report\n' + JSON.stringify(report) + '\n```',
+        },
+      })
+    )
+  said({ report_id: 'progress', kind: 'progress', text: 'first' })
+  expect(() => said({ report_id: 'progress', kind: 'progress', text: 'second' })).not.toThrow()
+  said({ report_id: 'next', kind: 'progress', text: 'third' })
+  expect(
+    f.core
+      .read(child.mailbox_stream_id, 0)
+      .filter((e) => e.type === 'delegation.progress')
+      .map((e) => (e.data as any).text)
+  ).toEqual(['first', 'third'])
+})

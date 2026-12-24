@@ -13,7 +13,7 @@ import { discoverCodex, requireManagedFile, type CodexExecutable } from './disco
 import { realpathSync, mkdtempSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, isAbsolute, resolve } from 'node:path'
-import { generateAndVerifySchemas, doctorCodex, type CodexDoctorReport } from './doctor.js'
+import { ensureSchemas, doctorCodex, type CodexDoctorReport } from './doctor.js'
 import { startCodexTurn } from './worker.js'
 import { startCodexLiveSession } from './live.js'
 import type { NativeBinding } from './thread.js'
@@ -42,15 +42,27 @@ export interface CodexOptions {
   permissionTtlMs?: number
   allowBypass?: boolean
 }
+/** What the last check says about the next launch. `failed_for_now`: only this check failed, and
+ * every launch repeats it. `failed`: nothing changes until the owner acts and runs doctor. */
+export type CodexReadiness = 'ready' | 'checking' | 'failed_for_now' | 'failed'
+/** Codex did not answer in time, was lost, or was being replaced; its login and policy are not
+ * in doubt. Anything not named here stays off until the owner acts. */
+const FOR_NOW =
+  /^(?:codex_(?:rpc_timeout|executable_timeout|executable_identity_changed|transport_closed|truncated_stream|write_failed|spawn_failed|process_identity_unconfirmed|process_inventory_unavailable(?::.*)?)|process_(?:cleanup_unconfirmed|probe_unavailable|inventory_unavailable))$/
 export class CodexProviderAdapter {
-  private ready = false
+  /** What the newest finished check found; it stays in force while another one runs. */
+  private outcome: Exclude<CodexReadiness, 'checking'> = 'failed'
+  private checking = 0
+  private checksBegun = 0
+  private newestFinished = 0
   private preflightReport?: CodexDoctorReport
+  /** Whether a message may be accepted. A launch never relies on it: it runs its own check. */
   get available() {
-    return this.ready
+    return this.outcome === 'ready' || this.outcome === 'failed_for_now'
   }
   /** Owner sessions keep one app-server and its thread between messages. */
   get liveAvailable() {
-    return this.ready
+    return this.available
   }
   readonly detachable = false
   readonly configuration: Record<string, any>
@@ -117,27 +129,53 @@ export class CodexProviderAdapter {
     )
   }
   async prepare() {
-    this.ready = false
-    this.preflightReport = undefined
-    if (this.options.enabled === false) return false
+    await this.check()
+    return this.available
+  }
+  /** A launch goes on only after a check of its own that found everything in order, with the
+   * executable that check looked at. */
+  protected async launchCheck() {
+    const { passed, diagnostic, executable } = await this.check()
+    if (!passed) throw new Error(diagnostic)
+    return executable
+  }
+  /** Checks may overlap. Each caller gets its own result; the newest one decides the state. */
+  private async check() {
+    if (this.options.enabled === false)
+      return { passed: false, diagnostic: String(this.configuration.diagnostic) }
+    const id = ++this.checksBegun
+    let report: CodexDoctorReport | undefined, executable: CodexExecutable | undefined
+    let diagnostic: string, failure: unknown
+    this.checking++
     try {
-      const report = await this.inspect()
-      this.preflightReport = report
-      this.ready = report.available
-      this.configuration.diagnostic = report.diagnostic
+      const inspection = this.inspect()
+      // Set before the inspection first waits; another check may replace it afterwards.
+      executable = this.executable
+      report = await inspection
+      diagnostic = report.diagnostic
     } catch (error) {
-      if (error instanceof CodexDiscoveryError) {
-        this.executable = undefined
-        this.configuration.version = error.version ?? null
-      }
+      failure = error
       const code = error instanceof Error ? error.message : ''
-      this.configuration.diagnostic = /^codex_[a-z_]+$/.test(code)
+      diagnostic = /^codex_[a-z_]+$/.test(code)
         ? code
         : (error as NodeJS.ErrnoException).code === 'ENOENT'
           ? 'codex_executable_unavailable'
           : 'codex_preflight_failed'
+    } finally {
+      this.checking--
     }
-    return this.available
+    const passed = report?.available === true
+    if (id > this.newestFinished) {
+      this.newestFinished = id
+      this.preflightReport = report
+      this.configuration.diagnostic = diagnostic
+      if (failure instanceof CodexDiscoveryError) {
+        this.executable = undefined
+        this.configuration.version = failure.version ?? null
+      }
+      this.outcome = passed ? 'ready' : FOR_NOW.test(diagnostic) ? 'failed_for_now' : 'failed'
+    }
+    return { passed, diagnostic, executable }
   }
   sessionDefaults(): LiveSessionSettings {
     // The model is Codex's own selection unless the node overrides it; a thread keeps it.
@@ -168,6 +206,7 @@ export class CodexProviderAdapter {
       provider: 'codex',
       provider_version: this.configuration.version ?? 'unavailable',
       available: this.available,
+      readiness: this.checking ? 'checking' : this.outcome,
       diagnostic: this.configuration.diagnostic,
       home: this.configuration.home,
       home_mode: this.configuration.home_mode,
@@ -215,11 +254,11 @@ export class CodexProviderAdapter {
   }
   /** Every launch: fresh preflight, gates, layout and schema checks, then the policy paths. */
   private async launchPaths(cwd: string, network = false) {
-    await this.prepare()
+    const executable = await this.launchCheck()
     requireManagedFile()
-    const gateError = codexExecutionError(this.executable?.version)
+    const gateError = codexExecutionError(executable?.version)
     if (gateError) throw new Error(gateError)
-    if (!this.available || !this.executable) throw new Error(this.configuration.diagnostic)
+    if (!executable) throw new Error('codex_executable_unavailable')
     const state = realpathSync(this.options.stateDir),
       workspace = realpathSync(cwd)
     if (state !== this.options.stateDir || workspace !== cwd)
@@ -230,7 +269,7 @@ export class CodexProviderAdapter {
     assertCodexLayout(home, workspace, false)
     const schemas = mkdtempSync(join(state, 'schema-check-'))
     try {
-      generateAndVerifySchemas(this.executable, schemas)
+      await ensureSchemas(executable, schemas)
     } finally {
       rmSync(schemas, { recursive: true, force: true })
     }
@@ -264,11 +303,11 @@ export class CodexProviderAdapter {
       gitdir: realpathSync(gitDir),
       developer: prepareDeveloperEnvironment(state, workspace, network),
     }
-    return paths
+    return { executable, paths }
   }
   async startTurn(turn: TurnContext, sink: ProviderEventSink): Promise<ProviderRun> {
     this.requireExplicitBypass(turn.permission_mode)
-    const paths = await this.launchPaths(turn.cwd, turn.codex_network_enabled)
+    const { executable, paths } = await this.launchPaths(turn.cwd, turn.codex_network_enabled)
     if (missingDeveloperDependencies(turn.cwd))
       sink.event({
         type: 'codex.dependencies.warning',
@@ -276,7 +315,7 @@ export class CodexProviderAdapter {
       })
     return startCodexTurn(
       {
-        executable: this.executable!,
+        executable,
         paths,
         model: this.options.model,
         deadlineMs: this.configuration.deadline_ms,
@@ -291,16 +330,13 @@ export class CodexProviderAdapter {
   ): Promise<LiveSession> {
     this.validateSettings(context.settings)
     this.requireExplicitBypass(context.settings.permission_mode)
-    const paths = await this.launchPaths(context.cwd, context.codex_network_enabled)
+    const { executable, paths } = await this.launchPaths(context.cwd, context.codex_network_enabled)
     if (missingDeveloperDependencies(context.cwd))
       sink.event({
         type: 'codex.dependencies.warning',
         data: { network_enabled: context.codex_network_enabled === true },
       })
-    return startCodexLiveSession(
-      { executable: this.executable!, paths, model: this.options.model, context },
-      sink
-    )
+    return startCodexLiveSession({ executable, paths, model: this.options.model, context }, sink)
   }
   private requireExplicitBypass(mode?: string) {
     if (mode !== 'bypassPermissions') throw new Error('interactive_approval_unsupported')

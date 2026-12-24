@@ -1,243 +1,63 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
-import {
-  recordProcess,
-  recordedProcess,
-  systemProcessProbe,
-  unchanged,
-  type RecordedProcess,
-} from '@abele/provider-claude'
+import { randomUUID } from 'node:crypto'
+import { systemProcessProbe } from '@abele/provider-claude'
 import type { ProcessProbe } from '@abele/provider-contract'
-import {
-  constants,
-  openSync,
-  closeSync,
-  fstatSync,
-  lstatSync,
-  realpathSync,
-  readFileSync,
-  readlinkSync,
-  readdirSync,
-  readSync,
-} from 'node:fs'
+import { lstatSync, realpathSync, readdirSync } from 'node:fs'
 import { join, basename } from 'node:path'
-import { Worker } from 'node:worker_threads'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
   WorkspaceSchema,
   WorktreePageSchema,
   RepositoryRefsPageSchema,
   type RepositoryRevision,
-  type RepositoryComparisonBase,
   type WorktreeEntry,
   type Project,
-  type RepositoryMethod,
-  type RepositoryParams,
   type RepositoryWrite,
   type RepositoryRestore,
 } from '@abele/node-protocol'
 import type { ResourceServices } from './resources.js'
-import { canonical } from './index.js'
-import { RepositoryObjectCache } from './object-cache.js'
+import { RepositoryObjects } from './repository-objects.js'
 import { WorktreeMonitor, pathMetadata, sourceMetadata } from './worktree-monitor.js'
-import type { WatchHandle } from './watch-service.js'
-import { debuglog } from 'node:util'
 import { ChangeStreams, baselineOf } from './repository-changes.js'
-import { decodeGit, parseWorktrees as parseGitWorktrees, type GitCommand } from './git.js'
+import { decodeGit } from './git.js'
 import {
-  stableStamp,
-  stableFingerprint,
-  matchesLegacyFingerprint,
-  wireFingerprint,
-} from './filesystem-identity.js'
+  checkedPath,
+  checkedWorkingPath,
+  checkWorkingBoundary,
+  existingEntry,
+  hash,
+  headCommit,
+  indexEntries,
+  metadata,
+  parseStatus,
+  parseWorktrees,
+  readWorktreeFile,
+  safePath,
+  type Status,
+  type Target,
+  type TreeEntry,
+} from './repository-worktree.js'
+import {
+  RepositoryRevisions,
+  queryKey,
+  ttl,
+  type Continuation,
+  type Observation,
+  type RepositoryReads,
+} from './repository-revisions.js'
+import { RepositoryDeletions, registrationIdentity } from './repository-deletions.js'
+import { RepositoryWatches } from './repository-watches.js'
+import { RepositorySearch } from './repository-search.js'
+export { searchWorker } from './repository-search.js'
+import { checkObservedPath, scanWorktree, type WorkingSnapshot } from './repository-scan.js'
+import { stableFingerprint, wireFingerprint } from './filesystem-identity.js'
+import {
+  RepositoryIdentity,
+  identityRefusal,
+  projectFingerprint,
+  targetFingerprint,
+} from './repository-identity.js'
 
-const watchDebug = debuglog('abele-repository-watch')
-
-// Git may retain a logical path after a worktree pool moves behind a symlink.
-// Resolve at discovery, before workspace matching and identity pinning. All later
-// filesystem checks still require the stored target path to remain canonical.
-const parseWorktrees = (bytes: Uint8Array) =>
-  parseGitWorktrees(bytes).map((record) => {
-    let path = record.path
-    try {
-      path = realpathSync(path)
-    } catch {
-      // Keep missing/prunable entries visible without granting filesystem access.
-    }
-    return { ...record, path, registered_path: record.path }
-  })
-
-// Include every component: lstat on just the leaf follows substituted parents.
-// Directory timestamps are deliberately excluded (unrelated children may change).
-const pathIdentity = (path: string) => {
-  const parts: unknown[] = []
-  let at = '/'
-  for (const component of path.split('/').filter(Boolean)) {
-    at = join(at, component)
-    const s = lstatSync(at)
-    parts.push([at, s.ino, s.birthtimeMs, s.mode, s.isSymbolicLink() ? readlinkSync(at) : null])
-  }
-  return hash(JSON.stringify(parts))
-}
-
-const hash = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex')
-const stamp = stableStamp
-const metadata = (path: string) => {
-  const s = lstatSync(path)
-  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`
-}
-// Directory enumeration and Git visibility checks are separate reads. A child
-// can disappear between them; never turn that into failure of the repository.
-// Keep root failures and every non-missing error (including unsafe_path) intact.
-const existingEntry = <T>(path: string, read: () => T): T | undefined => {
-  try {
-    return read()
-  } catch (error) {
-    if (path && ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
-      return undefined
-    throw error
-  }
-}
-const safePath = (path: string) =>
-  !path.startsWith('/') &&
-  !path.includes('\0') &&
-  (path === '' ||
-    path.split('/').every((p) => p && p !== '.' && p !== '..' && p.toLowerCase() !== '.git'))
-const ttl = 10 * 60 * 1000
-const contentLimit = 64 * 1024 * 1024
-interface DeletionIntent {
-  target: Target
-  project_fingerprint: string
-  common_stamp: string
-  phase: 'prepared' | 'armed' | 'settled'
-  process: RecordedProcess | null
-}
-interface DeletionRow {
-  principal_id: string
-  operation_id: string
-  request_hash: string
-  body: string | null
-}
-interface DeletionResult {
-  worktree_id: string
-  state: 'deleted' | 'not_applied' | 'outcome_unknown'
-  reconciliation: 'applied_as_observed' | 'not_applied' | 'unresolved'
-  observed_at: string
-  reason: string
-  reservation_retained: boolean
-}
-type DeletionReceipt = DeletionResult | { worktree_id: string; state: 'deleted' }
 export type RepositoryTarget = Target
-interface Target {
-  worktree_id: string
-  project_id: string
-  path: string
-  kind: WorktreeEntry['kind']
-  workspace_id: string | null
-  fingerprint: string
-  active: number
-  /** Ephemeral per-project access epoch, captured by a request, never persisted as identity. */
-  readGeneration?: number
-}
-interface WorkingSnapshot {
-  scope?: string
-  truncated?: boolean
-  head: string | null
-  files: TreeEntry[]
-  status: Status[]
-  fingerprint: string
-  signature: string
-  reliableAtCapture: boolean
-  monitor: WorktreeMonitor
-  byPath: Map<string, TreeEntry>
-  children: Map<string, TreeEntry[]>
-  stamps: Map<string, string | null>
-  tracked: Map<string, string[]>
-  ignoreStamps: Map<string, string | null>
-  started: number
-  boundaries: string[]
-}
-interface Observation {
-  target: string
-  owner: string
-  revision: Extract<RepositoryRevision, { kind: 'working' }>
-  fingerprint: string
-  files: TreeEntry[]
-  status: Status[]
-  expires: number
-  includeIgnored: boolean
-  snapshot: WorkingSnapshot
-  registration?: string
-}
-interface TreeEntry {
-  path: string
-  name: string
-  kind: 'file' | 'directory' | 'symlink' | 'submodule'
-  oid: string | null
-  size: number | null
-}
-interface Status {
-  index: string
-  worktree: string
-  path: string
-  original_path?: string
-  kind?: 'M' | 'A' | 'D' | 'R' | 'conflict'
-  stage?: 'unstaged' | 'staged' | 'partly'
-  change_id?: string
-  changed_at?: string
-  time_basis?: 'observed'
-}
-interface Continuation {
-  owner: string
-  target: string
-  key: string
-  rows: unknown[]
-  offset: number
-  expires: number
-  extra: Record<string, unknown>
-  omissions: string[]
-  scan?: { files: TreeEntry[]; next: number; line?: number }
-}
-interface Comparison {
-  owner: string
-  target: string
-  base: RepositoryComparisonBase
-  baseObject: string
-  head: RepositoryRevision
-  mode: 'endpoint' | 'merge-base' | 'staged' | 'unstaged'
-  paths: Set<string>
-  patches: Map<
-    string,
-    {
-      content_id: string
-      size: number
-      binary: boolean
-      requires_larger_load: boolean
-      too_large: boolean
-    }
-  >
-  expires: number
-}
-interface Subscription {
-  explicitRenewal: boolean
-  owner: AuthorityContext
-  target: Target
-  fingerprint: string
-  /** What a reader sees: announced only when this moves, never on a hint alone. */
-  visible: string
-  expires: number
-  watchers: WatchHandle[]
-  timer?: NodeJS.Timeout
-  pending?: NodeJS.Timeout
-  checking: boolean
-  dirty?: 'filesystem' | 'reconciliation' | 'overflow'
-  /** A change-stream watcher: gets numbered batches instead of invalidations. */
-  changes: boolean
-  monitor?: WorktreeMonitor
-  detach?: () => void
-  run?: (reason: 'filesystem' | 'reconciliation' | 'overflow') => void
-  schedule?: () => void
-}
 
 interface Waiting {
   edit: string | undefined
@@ -247,7 +67,6 @@ interface Waiting {
 }
 /** Repository targets deliberately do not enter the managed-workspace/provider tables. */
 export class RepositoryService {
-  readonly migratedFingerprints = new Map<string, string>()
   private monitorStarts = 0
   private monitorEvictions = 0
   resourceStats() {
@@ -258,20 +77,30 @@ export class RepositoryService {
       snapshots: this.snapshots.size,
       observations: this.observations.size,
       cursors: this.cursors.size,
-      comparisons: this.comparisons.size,
+      comparisons: this.revisions.comparisons.size,
       subscriptions: this.subscriptions.size,
       watch_probes: this.watchProbes.size,
-      workers: this.workers.size,
+      workers: this.search.running,
       queued_readers: this.readers.length,
-      objects: this.objectCache.resourceStats(),
+      objects: this.objects.resourceStats(),
     }
   }
-  private explicitRenewalInstallations = new Set<string>()
+  private readonly objects: RepositoryObjects
+  private readonly revisions: RepositoryRevisions
+  private readonly search: RepositorySearch
+  private readonly deletions: RepositoryDeletions
+  private readonly watches: RepositoryWatches
+  private get subscriptions() {
+    return this.watches.subscriptions
+  }
+  private get reconciliations() {
+    return this.watches.reconciliations
+  }
   deleteFault?: () => void
   deletionProbe: ProcessProbe = systemProcessProbe
-  private objectCache = new RepositoryObjectCache()
-  private cacheGeneration = 0
   private readGenerations = new Map<string, number>()
+  private readonly identity: RepositoryIdentity
+  readonly migratedFingerprints: ReadonlyMap<string, string>
   private invalidateReads(project: string) {
     this.readGenerations.set(project, (this.readGenerations.get(project) ?? 0) + 1)
   }
@@ -285,10 +114,6 @@ export class RepositoryService {
     )
       throw new ChannelError('unauthorized')
   }
-  private clearObjectCache() {
-    this.cacheGeneration++
-    this.objectCache.clear()
-  }
   private monitors = new Map<string, WorktreeMonitor>()
   private snapshots = new Map<string, WorkingSnapshot>()
   private retainedSizes = new WeakMap<object, number>()
@@ -297,8 +122,6 @@ export class RepositoryService {
   private directTreeParents = new WeakMap<object, { path: string; stamp: string | null }>()
   private observations = new Map<string, Observation>()
   private cursors = new Map<string, Continuation>()
-  private comparisons = new Map<string, Comparison>()
-  private subscriptions = new Map<string, Subscription>()
   private watchProbes = new Map<
     string,
     {
@@ -308,17 +131,62 @@ export class RepositoryService {
     }
   >()
   readonly changes = new ChangeStreams(() => randomUUID())
-  private workers = new Set<Worker>()
-  private reconciliations = new Set<Promise<void>>()
   private active = 0
-  // Watchers share the four-job ceiling, but may occupy only one slot. Foreground
-  // reads and edits take every free slot in arrival order ahead of background checks.
-  private backgroundActive = 0
   /** Repositories with an edit in progress: one at a time in each, never one for all. */
   private edits = new Set<string>()
   private readers: Waiting[] = []
   private stopped = false
   constructor(private r: ResourceServices) {
+    this.objects = new RepositoryObjects(
+      r,
+      (target) => this.checkRead(target),
+      (project_id) => this.config(project_id).fingerprint
+    )
+    const reads: RepositoryReads = {
+      observations: this.observations,
+      cursors: this.cursors,
+      defaultBranch: (project_id) => this.config(project_id).default_branch,
+      prune: () => this.prune(),
+      page: (...args) => this.page(...args),
+      continuation: (...args) => this.continuation(...args),
+      observation: (...args) => this.observation(...args),
+    }
+    this.revisions = new RepositoryRevisions(r, this.objects, reads)
+    this.search = new RepositorySearch(r, this.objects, this.revisions, reads)
+    const service = this
+    this.deletions = new RepositoryDeletions(r, {
+      get deletionProbe() {
+        return service.deletionProbe
+      },
+      get deleteFault() {
+        return service.deleteFault
+      },
+      observations: this.observations,
+      get: (id) => this.get(id),
+      validate: (target) => this.validate(target),
+      registration: (project_id) => this.config(project_id).fingerprint,
+      checkPublication: (actor, p) => this.checkPublication(actor, p),
+      observation: (actor, target, revision) => this.observation(actor, target, revision),
+      editIn: (worktree, slot, work) => this.editIn(worktree, slot, work),
+      retire: (worktree_id) => this.retire(worktree_id),
+    })
+    this.watches = new RepositoryWatches(r, this.changes, {
+      stopped: () => this.stopped,
+      validate: (target) => this.validate(target),
+      checkRead: (target) => this.checkRead(target),
+      checkPublication: (actor, p) => this.checkPublication(actor, p),
+      config: (project_id) => this.config(project_id),
+      monitor: (target) => this.monitor(target),
+      watchFingerprint: (target) => this.watchFingerprint(target),
+      watchVisible: (target, watched) => this.watchVisible(target, watched),
+      watchNeedsReconcile: (target) => this.watchNeedsReconcile(target),
+      changeBaseline: (target) => this.changeBaseline(target),
+      recentlyRead: (worktree_id) => this.watchProbe(worktree_id).recent,
+      startBackground: () => this.startBackground(),
+      endBackground: () => this.endBackground(),
+    })
+    this.identity = new RepositoryIdentity(r)
+    this.migratedFingerprints = this.identity.migrated
     const version = r.core.db
       .prepare("SELECT value FROM meta WHERE key='repository_schema_version'")
       .get() as { value: string } | undefined
@@ -348,158 +216,41 @@ export class RepositoryService {
       r.core.db.exec('ALTER TABLE repository_deletions ADD COLUMN body TEXT')
     r.core.db.exec('BEGIN IMMEDIATE')
     try {
-      this.migratePins()
+      this.identity.migratePins()
       r.core.db.exec('COMMIT')
     } catch (error) {
       r.core.db.exec('ROLLBACK')
       throw error
     }
   }
-  private migratePins() {
-    const db = this.r.core.db
-    for (const row of db
-      .prepare('SELECT old_pin,new_pin FROM repository_identity_migrations')
-      .all() as { old_pin: string; new_pin: string }[])
-      this.migratedFingerprints.set(row.old_pin, row.new_pin)
-    const migrate = (
-      table: string,
-      key: string,
-      id: string,
-      pin: string,
-      paths: (string | null)[]
-    ) => {
-      try {
-        if (!this.matchesLegacyPin(pin, paths)) return
-        const next = stableFingerprint(paths)
-        db.prepare(`UPDATE ${table} SET fingerprint=? WHERE ${key}=?`).run(next, id)
-        db.prepare('INSERT OR REPLACE INTO repository_identity_migrations VALUES(?,?)').run(
-          pin,
-          next
-        )
-        this.migratedFingerprints.set(pin, next)
-      } catch {
-        // Missing or replaced folders retain their old pins and remain refused.
-      }
-    }
-    for (const row of db
-      .prepare(
-        'SELECT p.body,r.fingerprint FROM projects p JOIN repository_projects r USING(project_id)'
-      )
-      .all() as { body: string; fingerprint: string }[]) {
-      const p = JSON.parse(row.body) as Project
-      migrate('repository_projects', 'project_id', p.project_id, row.fingerprint, [
-        p.root_path,
-        p.git_common_dir,
-      ])
-    }
-    for (const t of db.prepare('SELECT * FROM repository_targets').all() as unknown as Target[])
-      migrate('repository_targets', 'worktree_id', t.worktree_id, t.fingerprint, [
-        t.path,
-        join(t.path, '.git'),
-      ])
-  }
   matchesLegacyPin(pin: string, paths: (string | null)[], scalar = false) {
-    if (!/^[a-f0-9]{64}$/.test(pin)) return false
-    const key = hash(JSON.stringify([pin, paths, scalar]))
-    const db = this.r.core.db
-    if (
-      db
-        .prepare('SELECT 1 FROM repository_identity_attempts WHERE pin_key=? AND migrated=0')
-        .get(key)
-    )
-      return false
-    let matched = false
-    try {
-      // Only the root must be canonical. A literal .git entry may be a symlink;
-      // its legacy pin uses lstat, while its new pin also records its realpath.
-      matched =
-        paths[0] !== null &&
-        realpathSync(paths[0]!) === paths[0] &&
-        matchesLegacyFingerprint(pin, paths, scalar)
-    } catch {
-      /* Missing or replaced folders require owner recovery. */
-    }
-    db.prepare('INSERT OR REPLACE INTO repository_identity_attempts VALUES(?,?)').run(
-      key,
-      matched ? 1 : 0
-    )
-    return matched
+    return this.identity.matchesLegacyPin(pin, paths, scalar)
   }
   matchesLegacyStamp(pin: string, path: string) {
-    if (!/^\d+:\d+$/.test(pin)) return false
-    return this.matchesLegacyPin(hash(pin), [path], true)
+    return this.identity.matchesLegacyStamp(pin, path)
   }
   identityChanged(p: Project) {
-    try {
-      const row = this.r.core.db
-        .prepare('SELECT fingerprint FROM repository_projects WHERE project_id=?')
-        .get(p.project_id) as { fingerprint: string } | undefined
-      if (row && row.fingerprint !== this.projectFingerprint(p)) return true
-      return (
-        this.r.core.db
-          .prepare(
-            `SELECT t.path,t.fingerprint FROM repository_targets t
-             LEFT JOIN workspaces w ON w.workspace_id=t.workspace_id
-             WHERE t.project_id=? AND t.active=1 AND (w.state IS NULL OR w.state!='removed')`
-          )
-          .all(p.project_id) as { path: string; fingerprint: string }[]
-      ).some((target) => {
-        if (!target.fingerprint) return false
-        if (/^[a-f0-9]{64}$/.test(target.fingerprint)) {
-          const key = hash(
-            JSON.stringify([target.fingerprint, [target.path, join(target.path, '.git')], false])
-          )
-          return !!this.r.core.db
-            .prepare('SELECT 1 FROM repository_identity_attempts WHERE pin_key=? AND migrated=0')
-            .get(key)
-        }
-        return this.targetFingerprint(target.path) !== target.fingerprint
-      })
-    } catch {
-      return true
-    }
+    return this.identity.identityChanged(p)
   }
   identityRefusal(p: Project) {
-    return new ChannelError(
-      'stale_resource',
-      'Folder identity changed; re-add the folder and confirm its new identity.',
-      {
-        reason: 'folder_identity_changed',
-        project_id: p.project_id,
-        path: p.root_path,
-        recovery: 'confirm_re_registration',
-      }
-    )
-  }
-  private projectFingerprint(p: Project) {
-    return stableFingerprint([p.root_path, p.git_common_dir])
+    return identityRefusal(p)
   }
   sameRegistration(p: Project, inspected: Pick<Project, 'repository_path' | 'git_common_dir'>) {
-    if (
-      p.repository_path !== inspected.repository_path ||
-      p.git_common_dir !== inspected.git_common_dir
-    )
-      return false
-    try {
-      const pin = this.r.core.db
-        .prepare('SELECT fingerprint FROM repository_projects WHERE project_id=?')
-        .get(p.project_id) as { fingerprint: string } | undefined
-      if (pin) return pin.fingerprint === this.projectFingerprint(p)
-      // Older unregisters discarded the project pin. A plain repository's root
-      // target pins the same root and common directory; linked roots cannot prove it.
-      if (p.git_common_dir !== join(p.root_path, '.git')) return false
-      const root = this.r.core.db
-        .prepare(
-          "SELECT fingerprint FROM repository_targets WHERE project_id=? AND kind='root' ORDER BY rowid DESC LIMIT 1"
-        )
-        .get(p.project_id) as { fingerprint: string } | undefined
-      return !!root && root.fingerprint === this.targetFingerprint(p.root_path)
-    } catch {
-      return false
-    }
+    return this.identity.sameRegistration(p, inspected)
+  }
+  /** Called only after registration, provisioning or a workspace Git inspection. */
+  pinInspectedWorkspace(workspace: Parameters<RepositoryIdentity['pinInspectedWorkspace']>[0]) {
+    return this.identity.pinInspectedWorkspace(workspace)
+  }
+  pinRootWorkspace(project: Project) {
+    return this.identity.pinRootWorkspace(project)
+  }
+  /** Resolve a managed workspace to the same catalogue identity command/integrate accept. */
+  worktreeForWorkspace(id: string): string | null {
+    return this.identity.worktreeForWorkspace(id)
   }
   registered(p: Project, restore = false) {
-    const fingerprint = this.projectFingerprint(p)
+    const fingerprint = projectFingerprint(p)
     const old = this.r.core.db
       .prepare('SELECT fingerprint FROM repository_projects WHERE project_id=?')
       .get(p.project_id) as { fingerprint: string } | undefined
@@ -508,7 +259,7 @@ export class RepositoryService {
       // A repository/common-directory replacement must never inherit sessions
       // or execution grants, even if the linked root and its .git file survived.
       const folderFingerprint = stableFingerprint([p.root_path, null])
-      if (!p.git_common_dir || old.fingerprint !== folderFingerprint) throw this.identityRefusal(p)
+      if (!p.git_common_dir || old.fingerprint !== folderFingerprint) throw identityRefusal(p)
       this.removed(p.project_id)
     }
     this.r.core.db
@@ -527,7 +278,7 @@ export class RepositoryService {
         try {
           if (
             realpathSync(target.path) === target.path &&
-            this.targetFingerprint(target.path) === target.fingerprint
+            targetFingerprint(target.path) === target.fingerprint
           )
             this.r.core.db
               .prepare('UPDATE repository_targets SET active=1 WHERE worktree_id=?')
@@ -540,7 +291,7 @@ export class RepositoryService {
   }
   removed(id: string) {
     this.invalidateReads(id)
-    this.clearObjectCache()
+    this.objects.clear()
     for (const row of this.r.core.db
       .prepare('SELECT worktree_id FROM repository_targets WHERE project_id=?')
       .all(id) as { worktree_id: string }[]) {
@@ -559,7 +310,8 @@ export class RepositoryService {
         'DELETE FROM repository_edit_permissions WHERE worktree_id IN (SELECT worktree_id FROM repository_targets WHERE project_id=?)'
       )
       .run(id)
-    for (const [key, s] of this.subscriptions) if (s.target.project_id === id) this.unwatch(key)
+    for (const [key, s] of this.subscriptions)
+      if (s.target.project_id === id) this.watches.unwatch(key)
   }
   settings(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
     const core = this.r.core
@@ -574,7 +326,7 @@ export class RepositoryService {
           .get(project.project_id)
       )
         throw new ChannelError('resource_busy')
-      this.clearObjectCache()
+      this.objects.clear()
       this.registered(project)
       if (!p.external_read) this.invalidateReads(project.project_id)
       core.db
@@ -603,8 +355,8 @@ export class RepositoryService {
           if (targets.has(o.target)) this.observations.delete(id)
         for (const [id, c] of this.cursors)
           if (targets.has(c.target) || c.target === project.project_id) this.cursors.delete(id)
-        for (const [id, c] of this.comparisons)
-          if (targets.has(c.target)) this.comparisons.delete(id)
+        for (const [id, c] of this.revisions.comparisons)
+          if (targets.has(c.target)) this.revisions.comparisons.delete(id)
         for (const id of targets) {
           this.dropMonitor(id)
           this.changes.drop(id)
@@ -615,7 +367,7 @@ export class RepositoryService {
       if (!p.external_read)
         for (const [key, s] of this.subscriptions)
           if (s.target.project_id === project.project_id && s.target.kind === 'external')
-            this.unwatch(key)
+            this.watches.unwatch(key)
       core.append(
         'catalog',
         'project.repository_settings.changed',
@@ -657,9 +409,9 @@ export class RepositoryService {
       return this.config(id)
     }
     try {
-      if (row.fingerprint !== this.projectFingerprint(p)) throw new Error()
+      if (row.fingerprint !== projectFingerprint(p)) throw new Error()
     } catch {
-      throw this.identityRefusal(p)
+      throw identityRefusal(p)
     }
     return row
   }
@@ -670,8 +422,8 @@ export class RepositoryService {
     const target = this.get(id)
     this.checkRead(target)
     if (!target.active) throw new ChannelError('stale_resource')
-    if (this.targetFingerprint(target.path) !== target.fingerprint)
-      throw this.identityRefusal(this.r.projects.get(target.project_id))
+    if (targetFingerprint(target.path) !== target.fingerprint)
+      throw identityRefusal(this.r.projects.get(target.project_id))
     if (target.workspace_id) {
       const workspace = this.r.workspaces.get(target.workspace_id)
       if (workspace.state !== 'ready' && !(allowRemoving && workspace.state === 'removing'))
@@ -687,81 +439,6 @@ export class RepositoryService {
     await this.validate(this.get(id))
     return this.executionIdentity(id)
   }
-  private targetFingerprint(path: string) {
-    return stableFingerprint([path, join(path, '.git')])
-  }
-  /** Called only after registration, provisioning or a workspace Git inspection. */
-  pinInspectedWorkspace(workspace: {
-    workspace_id: string
-    project_id: string
-    path: string
-    kind: string
-  }) {
-    const fingerprint = this.targetFingerprint(workspace.path)
-    const previous = this.r.core.db
-      .prepare(
-        'SELECT worktree_id,fingerprint FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
-      )
-      .get(workspace.workspace_id) as { worktree_id: string; fingerprint: string } | undefined
-    if (previous) {
-      if (previous.fingerprint && previous.fingerprint !== fingerprint)
-        throw this.identityRefusal(this.r.projects.get(workspace.project_id))
-      if (!previous.fingerprint)
-        this.r.core.db
-          .prepare('UPDATE repository_targets SET fingerprint=? WHERE worktree_id=?')
-          .run(fingerprint, previous.worktree_id)
-      return previous.worktree_id
-    }
-    const byPath = this.r.core.db
-      .prepare(
-        'SELECT worktree_id,fingerprint FROM repository_targets WHERE project_id=? AND path=? AND active=1 ORDER BY rowid DESC LIMIT 1'
-      )
-      .get(workspace.project_id, workspace.path) as
-      { worktree_id: string; fingerprint: string } | undefined
-    if (byPath) {
-      if (byPath.fingerprint && byPath.fingerprint !== fingerprint)
-        throw this.identityRefusal(this.r.projects.get(workspace.project_id))
-      this.r.core.db
-        .prepare(
-          'UPDATE repository_targets SET workspace_id=?,kind=?,fingerprint=? WHERE worktree_id=?'
-        )
-        .run(workspace.workspace_id, workspace.kind, fingerprint, byPath.worktree_id)
-      return byPath.worktree_id
-    }
-    const id = randomUUID()
-    this.r.core.db
-      .prepare('INSERT INTO repository_targets VALUES(?,?,?,?,?,?,?)')
-      .run(
-        id,
-        workspace.project_id,
-        workspace.path,
-        workspace.kind,
-        workspace.workspace_id,
-        fingerprint,
-        1
-      )
-    return id
-  }
-  pinRootWorkspace(project: Project) {
-    const row = this.r.core.db
-      .prepare(
-        "SELECT workspace_id FROM workspaces WHERE project_id=? AND json_extract(body,'$.kind')='root' AND state='ready' ORDER BY rowid ASC LIMIT 1"
-      )
-      .get(project.project_id) as { workspace_id: string } | undefined
-    if (!row) throw new ChannelError('not_found')
-    return this.pinInspectedWorkspace(this.r.workspaces.get(row.workspace_id))
-  }
-  private async deletionRegistration(target: Target) {
-    const project = this.r.projects.get(target.project_id)
-    const matches = parseWorktrees(
-      await this.r.git.run(project.root_path, { kind: 'worktrees' })
-    ).filter((record) => record.path === target.path && !record.bare)
-    if (matches.length !== 1) throw new ChannelError('stale_revision')
-    return matches[0]!
-  }
-  private registrationIdentity(record: { registered_path: string }) {
-    return hash(JSON.stringify([record.registered_path, pathIdentity(record.registered_path)]))
-  }
   private async validate(target: Target) {
     if (!target.active) throw new ChannelError('stale_resource')
     const project = this.r.projects.get(target.project_id)
@@ -769,11 +446,10 @@ export class RepositoryService {
     // Every read pays for these checks twice, so their Git processes run side by side.
     const available = this.r.projects.available(project)
     const checks = (async () => {
-      if (/^[a-f0-9]{64}$/.test(target.fingerprint)) throw this.identityRefusal(project)
+      if (/^[a-f0-9]{64}$/.test(target.fingerprint)) throw identityRefusal(project)
       if (realpathSync(target.path) !== target.path || lstatSync(target.path).isSymbolicLink())
         throw new Error()
-      if (this.targetFingerprint(target.path) !== target.fingerprint)
-        throw this.identityRefusal(project)
+      if (targetFingerprint(target.path) !== target.fingerprint) throw identityRefusal(project)
       const [identity, worktrees] = await Promise.all([
         this.r.git.identity(target.path),
         this.r.git.run(project.root_path, { kind: 'worktrees' }),
@@ -804,11 +480,11 @@ export class RepositoryService {
         throw new ChannelError('unauthorized')
       let matches = false
       try {
-        matches = this.targetFingerprint(target.path) === target.fingerprint
+        matches = targetFingerprint(target.path) === target.fingerprint
       } catch {
         /* Missing targets cannot satisfy their stored identity. */
       }
-      if (!matches) throw this.identityRefusal(this.r.projects.get(target.project_id))
+      if (!matches) throw identityRefusal(this.r.projects.get(target.project_id))
     } else {
       const config = this.config(String(p.project_id))
       if (
@@ -840,11 +516,11 @@ export class RepositoryService {
     }
     let matches = false
     try {
-      matches = this.targetFingerprint(target.path) === target.fingerprint
+      matches = targetFingerprint(target.path) === target.fingerprint
     } catch {
       /* Missing Git metadata cannot satisfy the stored identity. */
     }
-    if (!matches) throw this.identityRefusal(this.r.projects.get(target.project_id))
+    if (!matches) throw identityRefusal(this.r.projects.get(target.project_id))
     if (target.workspace_id) {
       const w = this.r.workspaces.get(target.workspace_id)
       if (w.state !== 'ready' || w.path !== target.path) throw new ChannelError('resource_busy')
@@ -869,27 +545,18 @@ export class RepositoryService {
     this.fileRoot(id)
   }
   headOf(target: RepositoryTarget) {
-    return this.head(target)
+    return headCommit(this.r.git, target)
+  }
+  indexEntries(target: RepositoryTarget, paths: string[]) {
+    return indexEntries(this.r.git, target, paths)
   }
   async defaultBranchOf(actor: AuthorityContext, target: RepositoryTarget) {
     return RepositoryRefsPageSchema.parse(
-      await this.refs(actor, target, 'repository.v1.refs', {
+      await this.revisions.refs(actor, target, 'repository.v1.refs', {
         worktree_id: target.worktree_id,
         limit: 256,
       })
     ).default_branch
-  }
-  /** The index entries (`mode object stage<TAB>path`) of exactly these paths. */
-  async indexEntries(target: RepositoryTarget, paths: string[]) {
-    const entries = new Map(paths.map((path) => [path, [] as string[]]))
-    for (let i = 0; i < paths.length; i += 500)
-      await this.r.git.records(
-        target.path,
-        { kind: 'tracked', paths: paths.slice(i, i + 500) },
-        // A path that was a folder also matches what is in it.
-        (row) => void entries.get(row.slice(row.indexOf('\t') + 1))?.push(row)
-      )
-    return entries
   }
   /**
    * The status rows of `paths` as the caller's observation showed them, provided each path, its
@@ -906,10 +573,11 @@ export class RepositoryService {
     const o = this.observations.get(observation)
     if (!o || o.owner !== actor.installation_id || o.target !== target.worktree_id)
       throw new ChannelError('stale_revision')
-    if ((await this.head(target)) !== o.revision.head) throw new ChannelError('stale_revision')
-    const current = this.parseStatus(await this.r.git.run(target.path, { kind: 'status' }))
+    if ((await headCommit(this.r.git, target)) !== o.revision.head)
+      throw new ChannelError('stale_revision')
+    const current = parseStatus(await this.r.git.run(target.path, { kind: 'status' }))
     // The letters stay the same when another client stages other content, so the objects count.
-    const entries = await this.indexEntries(target, paths)
+    const entries = await indexEntries(this.r.git, target, paths)
     // From here on nothing is awaited: the caller acts on what these checks saw.
     const rows = paths.flatMap((path) => {
       const seen = o.status.filter((row) => row.path === path),
@@ -926,7 +594,7 @@ export class RepositoryService {
         JSON.stringify(entries.get(path)) !== JSON.stringify(o.snapshot.tracked.get(path) ?? [])
       )
         throw new ChannelError('stale_revision')
-      this.checkObservedPath(target, o.snapshot, path)
+      checkObservedPath(target, o.snapshot, path)
       return now.map(({ index, worktree, original_path }) => ({
         path,
         index,
@@ -950,7 +618,8 @@ export class RepositoryService {
     const o = this.observations.get(observation)
     if (!o || o.owner !== actor.installation_id || o.target !== target.worktree_id)
       throw new ChannelError('stale_revision')
-    if ((await this.head(target)) !== o.revision.head) throw new ChannelError('stale_revision')
+    if ((await headCommit(this.r.git, target)) !== o.revision.head)
+      throw new ChannelError('stale_revision')
     const within = (name: string) =>
       !paths || paths.some((path) => name === path || name.startsWith(path + '/'))
     // A rename also takes its old path out of the index, wherever the new one is.
@@ -961,8 +630,9 @@ export class RepositoryService {
           (within(row.path) ||
             (row.index === 'R' && !!row.original_path && within(row.original_path)))
       )
-    const now = staged(this.parseStatus(await this.r.git.run(target.path, { kind: 'status' })))
-    const entries = await this.indexEntries(
+    const now = staged(parseStatus(await this.r.git.run(target.path, { kind: 'status' })))
+    const entries = await indexEntries(
+      this.r.git,
       target,
       now.map((row) => row.path)
     )
@@ -1033,6 +703,19 @@ export class RepositoryService {
     if (slot) this.active--
     if (edit !== undefined) this.edits.delete(edit)
     this.drainJobs()
+  }
+  // Watchers share the four-job ceiling, but may occupy only one slot. Foreground
+  // reads and edits take every free slot in arrival order ahead of background checks.
+  private backgroundActive = 0
+  private startBackground() {
+    if (this.active >= 4 || this.backgroundActive >= 1) return false
+    this.active++
+    this.backgroundActive++
+    return true
+  }
+  private endBackground() {
+    this.backgroundActive--
+    this.releaseJob()
   }
   /**
    * Start whatever can run, in arrival order. An edit waiting for its own repository holds back
@@ -1174,29 +857,10 @@ export class RepositoryService {
     }
   }
   retainEdited(id: string, bytes: Uint8Array) {
-    return this.retain(this.get(id), Buffer.from(bytes))
+    return this.objects.retain(this.get(id), Buffer.from(bytes))
   }
   editedBytes(id: string, content: string) {
-    return this.content(this.get(id), content)
-  }
-  /** Resolve a managed workspace to the same catalogue identity command/integrate accept. */
-  worktreeForWorkspace(id: string): string | null {
-    const workspace = this.r.workspaces.get(id)
-    if (workspace.state !== 'ready') return null
-    const previous = this.r.core.db
-      .prepare(
-        'SELECT worktree_id,fingerprint FROM repository_targets WHERE workspace_id=? AND active=1 ORDER BY rowid DESC LIMIT 1'
-      )
-      .get(id) as { worktree_id: string; fingerprint: string } | undefined
-    if (previous?.fingerprint) {
-      try {
-        if (previous.fingerprint === this.targetFingerprint(workspace.path))
-          return previous.worktree_id
-      } catch {
-        /* Missing or uninspectable targets are identity refusals too. */
-      }
-    }
-    throw this.identityRefusal(this.r.projects.get(workspace.project_id))
+    return this.objects.content(this.get(id), content)
   }
   private get(id: string) {
     const row = this.r.core.db
@@ -1218,10 +882,13 @@ export class RepositoryService {
       .prepare('SELECT worktree_id FROM repository_targets WHERE path=?')
       .all(path) as { worktree_id: string }[]
     for (const { worktree_id } of rows) {
-      for (const [id, subscription] of this.subscriptions)
-        if (subscription.target.worktree_id === worktree_id) this.unwatch(id)
-      this.dropMonitor(worktree_id)
+      this.retire(worktree_id)
     }
+  }
+  private retire(worktree_id: string) {
+    for (const [id, subscription] of this.subscriptions)
+      if (subscription.target.worktree_id === worktree_id) this.watches.unwatch(id)
+    this.dropMonitor(worktree_id)
   }
   private leaseSize(value: object): number {
     // Index-owned arrays are charged once to the separate working-index budget.
@@ -1304,7 +971,7 @@ export class RepositoryService {
   private prune(keep?: WorkingSnapshot) {
     for (const [id, monitor] of this.monitors)
       if (monitor.touched + ttl < Date.now()) this.dropMonitor(id)
-    for (const map of [this.observations, this.cursors, this.comparisons]) {
+    for (const map of [this.observations, this.cursors, this.revisions.comparisons]) {
       for (const [key, value] of map) if (value.expires < Date.now()) map.delete(key)
       let bytes = [...map.values()].reduce((sum, value) => sum + this.leaseSize(value), 0)
       while (map.size >= 128 || bytes > 8 * 1024 * 1024) {
@@ -1314,10 +981,6 @@ export class RepositoryService {
       }
     }
     this.pruneIndexes(keep)
-  }
-  private key(method: string, p: Record<string, unknown>) {
-    const { cursor: _c, limit: _l, ...query } = p
-    return hash(JSON.stringify([method, query]))
   }
   private page(
     actor: AuthorityContext,
@@ -1330,7 +993,7 @@ export class RepositoryService {
   ) {
     this.prune()
     const target = String(p.worktree_id ?? p.project_id),
-      key = this.key(method, p)
+      key = queryKey(method, p)
     let offset = 0
     if (p.cursor) {
       const saved = this.cursors.get(String(p.cursor))
@@ -1423,7 +1086,7 @@ export class RepositoryService {
       let availability: WorktreeEntry['availability'] = record.bare ? 'bare' : 'available',
         fingerprint = ''
       try {
-        fingerprint = this.targetFingerprint(record.path)
+        fingerprint = targetFingerprint(record.path)
         if (realpathSync(record.path) !== record.path || lstatSync(record.path).isSymbolicLink())
           availability = 'unavailable'
       } catch {
@@ -1587,493 +1250,17 @@ export class RepositoryService {
     }
     return this.page(actor, method, p, entries)
   }
-  private deletionSettled(intent: DeletionIntent | undefined): boolean {
-    if (intent?.phase === 'prepared' || intent?.phase === 'settled') return true
-    if (intent?.process) {
-      const p = recordedProcess(intent.process),
-        actual = this.deletionProbe.identity(p.pid)
-      if (actual && !unchanged(p, actual)) throw new Error('process_identity_changed')
-      return !actual && this.deletionProbe.groupMembers(p).length === 0
-    }
-    // Legacy intents predate the gated process evidence. The old daemon cannot
-    // launch another effect after ownership recovery; conservatively require no
-    // removal command in a successful system inventory before observing its result.
-    const inventory = spawnSync('/bin/ps', ['-axo', 'args='], {
-      encoding: 'utf8',
-      timeout: 2000,
-      maxBuffer: 1024 * 1024,
-    })
-    if (inventory.error || inventory.signal || inventory.status !== 0 || !inventory.stdout.trim())
-      throw new Error('process_inventory_unavailable')
-    return !inventory.stdout.split('\n').some((line) => /\bworktree\s+remove\b/.test(line))
-  }
-  private async reconcileDeletion(
-    row: DeletionRow,
-    legacySuccess = false
-  ): Promise<DeletionReceipt> {
-    const core = this.r.core
-    const reservation = core.db
-      .prepare(
-        'SELECT * FROM execution_target_reservations WHERE principal_id=? AND operation_id=?'
-      )
-      .get(row.principal_id, row.operation_id) as
-      { worktree_id: string; project_id: string; path: string } | undefined
-    let intent: DeletionIntent | undefined, target: Target | undefined
-    let reason = 'target_unconfirmed',
-      state: DeletionResult['state'] = 'outcome_unknown'
-    try {
-      intent = row.body ? (JSON.parse(row.body) as DeletionIntent) : undefined
-      target = intent?.target ?? (reservation ? this.get(reservation.worktree_id) : undefined)
-      if (
-        !target ||
-        target.kind !== 'external' ||
-        (reservation &&
-          (target.project_id !== reservation.project_id || target.path !== reservation.path))
-      )
-        throw new Error('target_unconfirmed')
-      reason = 'git_process_unconfirmed'
-      if (!this.deletionSettled(intent)) reason = 'git_process_live'
-      else {
-        reason = 'target_unconfirmed'
-        const project = this.r.projects.get(target.project_id),
-          config = this.config(project.project_id)
-        if (
-          intent &&
-          (config.fingerprint !== intent.project_fingerprint ||
-            stamp(project.git_common_dir!) !== intent.common_stamp)
-        )
-          throw new Error('target_unconfirmed')
-        await this.r.projects.available(project)
-        const records = parseWorktrees(
-          await this.r.git.run(project.root_path, { kind: 'worktrees' })
-        )
-        const listed = records.find((w) => w.path === target!.path)
-        let present = true
-        try {
-          lstatSync(target.path)
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
-          present = false
-        }
-        if (!listed && !present) state = 'deleted'
-        else if (
-          listed &&
-          !listed.bare &&
-          present &&
-          this.targetFingerprint(target.path) === target.fingerprint
-        ) {
-          // Recovery is an owner/state inspection, not a browsing/edit grant. Do
-          // not let revoked external-read epochs prevent releasing a settled fence.
-          if (
-            realpathSync(target.path) !== target.path ||
-            lstatSync(target.path).isSymbolicLink() ||
-            realpathSync(await this.r.git.text(target.path, { kind: 'root' })) !== target.path ||
-            realpathSync(await this.r.git.text(target.path, { kind: 'common' })) !==
-              project.git_common_dir
-          )
-            throw new Error('target_unconfirmed')
-          state = 'not_applied'
-        }
-        if (state !== 'outcome_unknown') reason = 'observed'
-      }
-    } catch {
-      /* Missing identity, failed probes or incomplete Git state retain the fence. */
-    }
-    const result: DeletionResult = {
-      worktree_id: target?.worktree_id ?? reservation?.worktree_id ?? 'unknown',
-      state,
-      reconciliation:
-        state === 'deleted'
-          ? 'applied_as_observed'
-          : state === 'not_applied'
-            ? 'not_applied'
-            : 'unresolved',
-      observed_at: new Date().toISOString(),
-      reason,
-      reservation_retained: false,
-    }
-    return core.transaction(() => {
-      const previous = core.storedOperationReceipt(
-        row.principal_id,
-        row.operation_id,
-        row.request_hash
-      )
-      if (previous && (previous.result as { state?: string }).state !== 'outcome_unknown')
-        return previous.result as DeletionReceipt
-      result.reservation_retained =
-        state === 'outcome_unknown' &&
-        !!core.db
-          .prepare(
-            'SELECT 1 FROM execution_target_reservations WHERE principal_id=? AND operation_id=?'
-          )
-          .get(row.principal_id, row.operation_id)
-      core.db
-        .prepare(
-          'INSERT INTO repository_deletion_outcomes VALUES(?,?,?) ON CONFLICT(principal_id,operation_id) DO UPDATE SET body=excluded.body'
-        )
-        .run(row.principal_id, row.operation_id, JSON.stringify(result))
-      if (state === 'outcome_unknown') return result
-      // This is an observed terminal outcome, not an execution/replay of removal.
-      // Normal successful calls retain the established response/receipt shape.
-      const receipt: DeletionReceipt =
-        legacySuccess && state === 'deleted'
-          ? { worktree_id: result.worktree_id, state: 'deleted' }
-          : result
-      core.db
-        .prepare(
-          'INSERT INTO operations VALUES(?,?,?,?) ON CONFLICT(principal_id,operation_id) DO UPDATE SET receipt=excluded.receipt'
-        )
-        .run(row.principal_id, row.operation_id, row.request_hash, JSON.stringify(receipt))
-      if (state === 'deleted') {
-        core.db
-          .prepare('UPDATE repository_targets SET active=0 WHERE worktree_id=?')
-          .run(result.worktree_id)
-        core.db
-          .prepare('DELETE FROM repository_edit_permissions WHERE worktree_id=?')
-          .run(result.worktree_id)
-        for (const [id, lease] of this.subscriptions)
-          if (lease.target.worktree_id === result.worktree_id) this.unwatch(id)
-        this.dropMonitor(result.worktree_id)
-        core.append(
-          'catalog',
-          'project.worktree.deleted',
-          { kind: 'node' },
-          { project_id: target!.project_id, worktree_id: result.worktree_id }
-        )
-      }
-      core.db
-        .prepare('DELETE FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-        .run(row.principal_id, row.operation_id)
-      core.db
-        .prepare(
-          'DELETE FROM execution_target_reservations WHERE principal_id=? AND operation_id=?'
-        )
-        .run(row.principal_id, row.operation_id)
-      core.append('catalog', 'project.worktree.deletion.reconciled', { kind: 'node' }, result)
-      return receipt
-    })
-  }
   /** Startup and protected owner CLI inspection. Never starts or repeats a removal. */
-  async recoverDeletions(operation?: string, installation?: string) {
-    const rows = this.r.core.db
-      .prepare(
-        'SELECT * FROM repository_deletions WHERE (? IS NULL OR operation_id=?) AND (? IS NULL OR principal_id=?)'
-      )
-      .all(
-        operation ?? null,
-        operation ?? null,
-        installation ?? null,
-        installation ?? null
-      ) as unknown as DeletionRow[]
-    for (const row of rows) {
-      const reservation = this.r.core.db
-        .prepare(
-          'SELECT project_id FROM execution_target_reservations WHERE principal_id=? AND operation_id=?'
-        )
-        .get(row.principal_id, row.operation_id) as { project_id: string } | undefined
-      let key = row.principal_id + ':' + row.operation_id
-      try {
-        key =
-          this.r.projects.get(
-            reservation?.project_id ?? (JSON.parse(row.body!) as DeletionIntent).target.project_id
-          ).git_common_dir ?? key
-      } catch {
-        /* preserve incomplete evidence */
-      }
-      await this.r.git.serialize(key, async () => {
-        const current = this.r.core.db
-          .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-          .get(row.principal_id, row.operation_id) as DeletionRow | undefined
-        if (current) await this.r.git.bounded(15000, () => this.reconcileDeletion(current))
-      })
-    }
-    return (
-      this.r.core.db
-        .prepare(
-          'SELECT * FROM repository_deletion_outcomes WHERE (? IS NULL OR operation_id=?) AND (? IS NULL OR principal_id=?) ORDER BY rowid'
-        )
-        .all(operation ?? null, operation ?? null, installation ?? null, installation ?? null) as {
-        principal_id: string
-        operation_id: string
-        body: string
-      }[]
-    ).map((row) => ({
-      installation_id: row.principal_id,
-      operation_id: row.operation_id,
-      ...(JSON.parse(row.body) as DeletionResult),
-    }))
+  recoverDeletions(operation?: string, installation?: string) {
+    return this.deletions.recoverDeletions(operation, installation)
+  }
+  deleteWorktree(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
+    return this.deletions.deleteWorktree(actor, p, operation)
   }
   checkDeletionPublication(actor: AuthorityContext, p: Record<string, unknown>) {
     const target = this.get(String(p.worktree_id))
     this.r.core.authority.check(actor, 'publish', target.worktree_id)
     this.checkRead(target)
-  }
-  deleteWorktree(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
-    // It may wait for a checkout and then run for minutes, so it never takes one of the slots
-    // that reads of every repository share.
-    return this.editIn(p.worktree_id, false, async () => {
-      const method = 'repository.v1.worktree.delete',
-        core = this.r.core
-      const previous = core.operationReceipt(actor, method, p, operation)
-      if (
-        previous &&
-        ((previous.result as { state?: string }).state !== 'outcome_unknown' ||
-          !core.db
-            .prepare('SELECT 1 FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-            .get(actor.installation_id, operation!))
-      )
-        return previous.result
-      const request_hash = hash(canonical({ method, params: p }))
-      const target = this.get(String(p.worktree_id))
-      if (target.kind !== 'external') throw new ChannelError('unmanaged_workspace')
-      const project = this.r.projects.get(target.project_id)
-      return this.r.git.serialize(project.git_common_dir!, async () => {
-        const previous = core.operationReceipt(actor, method, p, operation)
-        // An in-flight effect owns this same common-directory lock. Only a surviving
-        // intent after it releases the lock is uncertain; concurrent retries wait for its receipt.
-        const pending = core.db
-          .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-          .get(actor.installation_id, operation!) as DeletionRow | undefined
-        if (
-          previous &&
-          ((previous.result as { state?: string }).state !== 'outcome_unknown' || !pending)
-        )
-          return previous.result
-        if (pending) {
-          if (pending.request_hash !== request_hash) throw new ChannelError('idempotency_mismatch')
-          return this.reconcileDeletion(pending)
-        }
-        this.checkPublication(actor, p)
-        await this.r.releaseWorktree(actor, target.path)
-        const releaseReservation = this.r.targets.reserveDeletion(
-          actor,
-          target.project_id,
-          target.path,
-          target.worktree_id,
-          operation!
-        )
-        try {
-          await this.validate(target)
-          const observed = this.observations.get(String(p.expected_observation_id))
-          if (
-            !observed ||
-            observed.owner !== actor.installation_id ||
-            observed.target !== target.worktree_id ||
-            observed.revision.head !== p.expected_head
-          )
-            throw new ChannelError('stale_revision')
-          await this.observation(actor, target, observed.revision)
-          const records = parseWorktrees(
-            await this.r.git.run(project.root_path, { kind: 'worktrees' })
-          )
-          const record = records.find((w) => w.path === target.path)
-          if (!record || record.bare || record.prunable)
-            throw new ChannelError('unmanaged_workspace')
-          if (this.registrationIdentity(record) !== observed.registration)
-            throw new ChannelError('stale_revision')
-          if (record.locked)
-            throw new ChannelError('resource_busy', 'resource_busy: Git worktree lock', {
-              holder: 'git_lock',
-              reason: 'git_worktree_locked',
-              holders: [{ worktree_id: target.worktree_id, path: target.path }],
-            })
-          this.r.assertPathIdle(target.path)
-          if (target.workspace_id && this.r.workspaces.leased(target.workspace_id))
-            throw this.r.workspaces.busy(
-              this.r.workspaces.get(target.workspace_id),
-              'workspace_leased'
-            )
-          const gitDir = await this.r.git.text(target.path, { kind: 'directory' })
-          const gitDirIdentity = pathIdentity(gitDir)
-          const backlink = join(gitDir, 'gitdir')
-          const registeredIdentity = this.registrationIdentity(record)
-          const checkPaths = () => {
-            try {
-              if (
-                this.registrationIdentity(record) !== registeredIdentity ||
-                realpathSync(gitDir) !== gitDir ||
-                pathIdentity(gitDir) !== gitDirIdentity ||
-                realpathSync(target.path) !== target.path ||
-                this.targetFingerprint(target.path) !== target.fingerprint
-              )
-                throw new Error()
-            } catch {
-              throw new ChannelError('stale_revision')
-            }
-          }
-          const checkBacklink = (path: string) => {
-            checkPaths()
-            try {
-              if (
-                !lstatSync(backlink).isFile() ||
-                realpathSync(backlink) !== backlink ||
-                readFileSync(backlink, 'utf8') !== join(path, '.git') + '\n'
-              )
-                throw new Error()
-            } catch {
-              throw new ChannelError('stale_revision')
-            }
-          }
-          // Git remove can use its backlink rather than the canonical argv path.
-          // Repair metadata first; never let destructive Git follow the logical alias.
-          if (record.registered_path !== target.path) {
-            await this.r.git.run(
-              project.root_path,
-              { kind: 'worktree.repair', path: target.path },
-              () => {
-                checkBacklink(record.registered_path)
-                core.authority.check(actor, 'mutate', target.worktree_id)
-                this.r.targets.checkDeletionReservation(actor, target.path, operation!)
-              }
-            )
-            checkPaths()
-            const repaired = await this.deletionRegistration(target)
-            if (repaired.registered_path !== target.path) throw new ChannelError('stale_revision')
-            await this.validate(target)
-          }
-          const checkRegistration = () => {
-            checkBacklink(target.path)
-          }
-          checkRegistration()
-          const effectFingerprint = async () =>
-            hash(
-              JSON.stringify([
-                this.registrationIdentity(record),
-                pathIdentity(target.path),
-                pathIdentity(gitDir),
-                readFileSync(backlink, 'utf8'),
-                await this.r.nodePath.snapshot(target.path),
-                await this.r.nodePath.snapshot(join(project.git_common_dir!, 'refs')),
-                ...[
-                  join(target.path, '.git'),
-                  join(gitDir, 'HEAD'),
-                  join(gitDir, 'locked'),
-                  join(gitDir, 'gitdir'),
-                  join(project.git_common_dir!, 'packed-refs'),
-                ].map((path) => {
-                  try {
-                    return metadata(path)
-                  } catch {
-                    return null
-                  }
-                }),
-              ])
-            )
-          const inspected = await effectFingerprint()
-          if ((await this.head(target)) !== p.expected_head)
-            throw new ChannelError('stale_revision')
-          if (
-            (await this.r.git.run(target.path, { kind: 'status' })).length ||
-            (await this.r.git.run(target.path, { kind: 'untracked' })).length
-          )
-            throw new ChannelError('workspace_dirty')
-          if ((await effectFingerprint()) !== inspected) throw new ChannelError('stale_revision')
-          core.authority.check(actor, 'mutate', target.worktree_id)
-          this.checkPublication(actor, p)
-          const intent: DeletionIntent = {
-            target,
-            project_fingerprint: this.config(project.project_id).fingerprint,
-            common_stamp: stamp(project.git_common_dir!),
-            phase: 'prepared',
-            process: null,
-          }
-          const saveIntent = () =>
-            core.transaction(() =>
-              core.db
-                .prepare(
-                  'UPDATE repository_deletions SET body=? WHERE principal_id=? AND operation_id=?'
-                )
-                .run(JSON.stringify(intent), actor.installation_id, operation!)
-            )
-          const reserved = core.reserveOperation(actor, method, p, operation!, () => {
-            core.db
-              .prepare(
-                'INSERT INTO repository_deletions(principal_id,operation_id,request_hash,body) VALUES(?,?,?,?)'
-              )
-              .run(actor.installation_id, operation!, request_hash, JSON.stringify(intent))
-          })
-          if (reserved) return reserved.result
-          let refusedBeforeEffect = false
-          try {
-            await this.r.git.run(
-              project.root_path,
-              { kind: 'worktree.remove', path: target.path },
-              async () => {
-                try {
-                  checkRegistration()
-                  if ((await effectFingerprint()) !== inspected)
-                    throw new ChannelError('stale_revision')
-                  // Last, with nothing awaited after them: these may change while the files are read.
-                  checkRegistration()
-                  core.authority.check(actor, 'mutate', target.worktree_id)
-                  this.checkPublication(actor, p)
-                  this.r.targets.checkDeletionReservation(actor, target.path, operation!)
-                } catch (error) {
-                  refusedBeforeEffect = true
-                  throw error
-                }
-              },
-              undefined,
-              {
-                started: (evidence) => {
-                  intent.phase = 'armed'
-                  intent.process = recordProcess(evidence)
-                  saveIntent()
-                },
-                settled: () => {
-                  intent.phase = 'settled'
-                  saveIntent()
-                },
-              }
-            )
-          } catch (e) {
-            // The IPC gate never sent "start". A settled refusal is not an
-            // uncertain deletion and must not leave the target permanently fenced.
-            if (refusedBeforeEffect && e instanceof ChannelError && e.code === 'stale_revision') {
-              core.db
-                .prepare('DELETE FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-                .run(actor.installation_id, operation!)
-              throw e
-            }
-            if (
-              !(e instanceof ChannelError) ||
-              ![
-                'git_process_unconfirmed',
-                'git_timeout',
-                'git_interrupted',
-                'git_failed',
-                'repository_unavailable',
-                'output_limit',
-              ].includes(e.code)
-            )
-              throw e
-            const row = core.db
-              .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-              .get(actor.installation_id, operation!) as unknown as DeletionRow
-            // Git may have run for minutes before it failed: this inspection, too, gets a budget
-            // of its own, or the worktree would stay fenced for no reason.
-            return await this.r.git.detached(15000, () => this.reconcileDeletion(row))
-          }
-          this.deleteFault?.()
-          const row = core.db
-            .prepare('SELECT * FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-            .get(actor.installation_id, operation!) as unknown as DeletionRow
-          // Deleting a large worktree may outlast this request's budget; reading that it is gone
-          // gets one of its own.
-          return await this.r.git.detached(15000, () => this.reconcileDeletion(row, true))
-        } finally {
-          // Settlement of Git is only process evidence. A surviving durable
-          // intent must remain fenced until target inspection commits a terminal
-          // observation. Preflight failures without an intent can release safely.
-          if (
-            !core.db
-              .prepare('SELECT 1 FROM repository_deletions WHERE principal_id=? AND operation_id=?')
-              .get(actor.installation_id, operation!)
-          )
-            releaseReservation()
-        }
-      })
-    })
   }
   async select(actor: AuthorityContext, p: Record<string, unknown>, operation?: string) {
     const target = await this.validate(this.get(String(p.worktree_id)))
@@ -2099,101 +1286,6 @@ export class RepositoryService {
       )
       return result
     })
-  }
-  private checked(target: Target, path: string) {
-    if (!safePath(path)) throw new ChannelError('unsafe_path')
-    let full = target.path
-    for (const part of path.split('/').filter(Boolean)) {
-      full = join(full, part)
-      const s = lstatSync(full)
-      if (s.isSymbolicLink()) throw new ChannelError('unsafe_path')
-    }
-    if (realpathSync(full) !== full) throw new ChannelError('unsafe_path')
-    return full
-  }
-  private readFile(target: Target, path: string, limit: number) {
-    let fd: number | undefined
-    try {
-      const full = this.checked(target, path),
-        before = lstatSync(full)
-      if (!before.isFile()) throw new ChannelError('unsafe_path')
-      if (before.size > limit) return { size: before.size, bytes: null }
-      fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-      const opened = fstatSync(fd)
-      if (
-        !opened.isFile() ||
-        before.dev !== opened.dev ||
-        before.ino !== opened.ino ||
-        opened.size > limit
-      )
-        throw new ChannelError('stale_revision')
-      const bytes = Buffer.alloc(opened.size)
-      let n = 0
-      while (n < bytes.length) {
-        const count = readSync(fd, bytes, n, bytes.length - n, n)
-        if (!count) break
-        n += count
-      }
-      const after = fstatSync(fd)
-      if (
-        n !== opened.size ||
-        after.size !== opened.size ||
-        after.mtimeMs !== opened.mtimeMs ||
-        after.ctimeMs !== opened.ctimeMs ||
-        this.checked(target, path) !== full ||
-        metadata(full) !==
-          `${after.dev}:${after.ino}:${after.size}:${after.mtimeMs}:${after.ctimeMs}:${after.mode}`
-      )
-        throw new ChannelError('stale_revision')
-      return { size: bytes.length, bytes }
-    } catch (e) {
-      if (e instanceof ChannelError) throw e
-      throw new ChannelError('unsafe_path')
-    } finally {
-      if (fd !== undefined) closeSync(fd)
-    }
-  }
-  private checkedWorkingPath(target: Target, path: string) {
-    const full = this.checked(target, path)
-    const parts = path.split('/').filter(Boolean)
-    for (let i = 1; i < parts.length; i++)
-      if (pathMetadata(join(target.path, ...parts.slice(0, i), '.git')) !== null)
-        throw new ChannelError('unsafe_path')
-    return full
-  }
-  private async checkWorkingBoundary(target: Target, path: string) {
-    this.checkedWorkingPath(target, path)
-    const parts = path.split('/').filter(Boolean)
-    const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
-    if (!parents.length) return
-    // An uninitialized gitlink can lack .git. Check its index identity too;
-    // these pathspecs read index metadata, never enumerate untracked files.
-    await this.r.git.records(target.path, { kind: 'tracked', paths: parents }, (row) => {
-      const match = row.match(/^160000 [a-f0-9]+ \d\t([\s\S]*)$/)
-      if (match && parents.includes(match[1]!)) throw new ChannelError('unsafe_path')
-    })
-  }
-  private async head(target: Target) {
-    try {
-      return await this.r.git.text(target.path, { kind: 'resolve', ref: 'HEAD' })
-    } catch (e) {
-      if (e instanceof ChannelError && e.code === 'git_failed') {
-        const records = parseWorktrees(await this.r.git.run(target.path, { kind: 'worktrees' }))
-        if (records.find((w) => w.path === target.path)?.head.match(/^0+$/)) return null
-      }
-      throw e
-    }
-  }
-  private parseStatus(bytes: Buffer): Status[] {
-    const fields = decodeGit(bytes).split('\0').filter(Boolean),
-      result: Status[] = []
-    for (let i = 0; i < fields.length; i++) {
-      const f = fields[i]!,
-        row: Status = { index: f[0]!, worktree: f[1]!, path: f.slice(3) }
-      if (/[RC]/.test(f.slice(0, 2))) row.original_path = fields[++i]
-      if (safePath(row.path)) result.push(row)
-    }
-    return result
   }
   private async monitor(target: Target) {
     let monitor = this.monitors.get(target.worktree_id)
@@ -2266,293 +1358,15 @@ export class RepositoryService {
       monitor.generation++
       return this.workingState(target, includeIgnored, retries, scope)
     }
-    let truncated = false
-    let vanished = false
-    const readEntry = <T>(path: string, read: () => T) => {
-      const value = existingEntry(path, read)
-      if (value === undefined) vanished = true
-      return value
-    }
-    const readStatus = async () => {
-      const rows = this.parseStatus(await this.r.git.run(target.path, { kind: 'status' }))
-      if (!includeIgnored) return rows
-      const kept: Status[] = []
-      let bytes = 0
-      for (const row of rows) {
-        bytes += Buffer.byteLength(JSON.stringify(row))
-        if (kept.length >= 4096 || bytes > 256 * 1024) {
-          truncated = true
-          break
-        }
-        kept.push(row)
-      }
-      return kept
-    }
-    const head = await this.head(target),
-      status = scope ? [] : await readStatus()
-    const paths = new Map<string, { kind: TreeEntry['kind']; oid: string | null }>()
-    const tracked = new Map<string, string[]>()
-    const untracked = new Set<string>()
-    let pathBytes = Buffer.byteLength(scope)
-    if (scope) await this.checkWorkingBoundary(target, scope)
-    await this.r.git
-      .records(target.path, scope ? { kind: 'tracked', path: scope } : { kind: 'tracked' }, (f) => {
-        const m = f.match(/^(\d+) ([a-f0-9]+) \d\t([\s\S]*)$/)
-        if (!m) throw new ChannelError('git_failed')
-        const size = Buffer.byteLength(m[3]!)
-        if (includeIgnored && (paths.size >= 20000 || pathBytes + size > 256 * 1024)) {
-          throw new ChannelError('scan_limit')
-        }
-        if (safePath(m[3]!)) {
-          if (!paths.has(m[3]!)) pathBytes += size
-          const rows = tracked.get(m[3]!) ?? []
-          rows.push(f)
-          tracked.set(m[3]!, rows)
-          paths.set(m[3]!, {
-            kind: m[1] === '160000' ? 'submodule' : m[1] === '120000' ? 'symlink' : 'file',
-            oid: m[2]!,
-          })
-        }
-        if (paths.size > 250000) throw new ChannelError('scan_limit')
-      })
-      .catch((error) => {
-        if (
-          !includeIgnored ||
-          !(error instanceof ChannelError) ||
-          !['scan_limit', 'output_limit'].includes(error.code)
-        )
-          throw error
-        truncated = true
-      })
-    // A listing cut short still knows the entry of every change it shows.
-    const unlisted = status
-      .filter((row) => !'?!D'.includes(row.index) && !tracked.has(row.path))
-      .map((row) => row.path)
-    if (truncated && unlisted.length)
-      for (const [path, rows] of await this.indexEntries(target, unlisted))
-        if (rows.length) tracked.set(path, rows)
-    if (!includeIgnored)
-      await this.r.git.records(target.path, { kind: 'visible.untracked' }, (path) => {
-        if (safePath(path)) {
-          untracked.add(path)
-          paths.set(path, { kind: 'file', oid: null })
-        }
-        if (paths.size > 250000) throw new ChannelError('scan_limit')
-      })
-    if (paths.size > 250000) throw new ChannelError('scan_limit')
-    // Default views retain Git's excludes policy. Explicit ignored observations
-    // also walk ignored directories (including empty ones), never symlinks.
-    if (includeIgnored) {
-      // Enumerate the requested subtree ourselves: Git's --others without
-      // excludes walks every ignored dependency before we can apply a budget.
-      const pending = [scope]
-      const heavy = new Set([
-        'node_modules',
-        'dist',
-        'build',
-        'out',
-        'coverage',
-        '.next',
-        '.nuxt',
-        '.output',
-        'target',
-        '.cache',
-        '.turbo',
-        '.parcel-cache',
-        '__pycache__',
-        '.venv',
-        'venv',
-      ])
-      while (pending.length) {
-        const path = pending.shift()!
-        if (paths.size >= 20000) {
-          truncated = true
-          break
-        }
-        const found = readEntry(path === scope ? '' : path, () => {
-          const full = this.checkedWorkingPath(target, path)
-          return { full, stat: lstatSync(full) }
-        })
-        if (!found) continue
-        const { full, stat } = found
-        if (!stat.isDirectory()) {
-          if (path && !paths.has(path)) paths.set(path, { kind: 'file', oid: null })
-          continue
-        }
-        if (
-          paths.get(path)?.kind === 'submodule' ||
-          (path && pathMetadata(join(full, '.git')) !== null)
-        ) {
-          paths.set(path, { kind: 'submodule', oid: null })
-          continue
-        }
-        if (path) paths.set(path, { kind: 'directory', oid: null })
-        if (path !== scope && heavy.has(path.split('/').at(-1)!)) continue
-        const entries = readEntry(path === scope ? '' : path, () =>
-          readdirSync(full, { withFileTypes: true })
-        )
-        if (!entries) {
-          paths.delete(path)
-          continue
-        }
-        const selected = entries
-          .filter((entry) => safePath(entry.name))
-          .sort((a, b) => a.name.localeCompare(b.name))
-        if (entries.length > 4096) truncated = true
-        for (const entry of selected.slice(0, 4096)) {
-          const child = path ? path + '/' + entry.name : entry.name
-          const size = Buffer.byteLength(child)
-          if (paths.size >= 20000 || pathBytes + size > 256 * 1024) {
-            truncated = true
-            break
-          }
-          pathBytes += size
-          if (!paths.has(child))
-            paths.set(child, {
-              kind: entry.isSymbolicLink() ? 'symlink' : entry.isDirectory() ? 'directory' : 'file',
-              oid: null,
-            })
-          if (entry.isDirectory()) {
-            if (child.split('/').length >= 32) truncated = true
-            else pending.push(child)
-          }
-        }
-      }
-    }
-    const pendingDirectories = includeIgnored ? [] : ['']
-    const directories = new Set<string>()
-    while (pendingDirectories.length) {
-      const parent = pendingDirectories.shift()!
-      if (parent && pathMetadata(join(target.path, parent, '.git')) !== null) continue
-      const found = readEntry(parent, () =>
-        readdirSync(this.checked(target, parent), { withFileTypes: true })
-      )
-      if (!found) continue
-      const entries = found
-        .filter((entry) => entry.isDirectory() && safePath(entry.name))
-        .map((entry) => entry.name)
-      if (entries.length > 4096) throw new ChannelError('scan_limit')
-      let raw = includeIgnored ? entries.map((name) => name + '/\0').join('') : ''
-      for (let offset = 0; !includeIgnored && offset < entries.length; offset += 100)
-        raw += decodeGit(
-          await this.r.git.run(target.path, {
-            kind: 'visible.directories',
-            path: parent,
-            entries: entries.slice(offset, offset + 100),
-          })
-        )
-      for (const name of raw.split('\0').filter((name) => name.endsWith('/'))) {
-        const path = (parent ? parent + '/' : '') + name.slice(0, -1)
-        if (!safePath(path) || directories.has(path) || paths.get(path)?.kind === 'submodule')
-          continue
-        if (path.split('/').length > 32 || directories.size >= 4096)
-          throw new ChannelError('scan_limit')
-        // Git can report index-derived descendants that were never present in
-        // this directory read. Only an entry we actually saw can have raced us.
-        const read = entries.includes(name.slice(0, -1)) ? readEntry : existingEntry
-        const stat = read(path, () => lstatSync(this.checked(target, path)))
-        if (!stat?.isDirectory()) continue
-        directories.add(path)
-        paths.set(path, { kind: 'directory', oid: null })
-        pendingDirectories.push(path)
-      }
-    }
-    if (paths.size > 250000) throw new ChannelError('scan_limit')
-    // Rebuild membership and dependency stamps together after a vanished child,
-    // rather than pinning a mixed snapshot until the next explicit refresh.
-    if (vanished) {
+    const scan = await scanWorktree(this.r.git, target, includeIgnored, scope)
+    if (!scan) {
       if (retries) return this.workingState(target, includeIgnored, retries - 1, scope)
       throw new ChannelError('stale_revision')
     }
-    const files: TreeEntry[] = [],
-      stamps = new Map<string, string | null>(),
-      byPath = new Map<string, TreeEntry>(),
-      children = new Map<string, TreeEntry[]>()
-    const add = (entry: TreeEntry) => {
-      if (byPath.has(entry.path)) return
-      byPath.set(entry.path, entry)
-      const parent = entry.path.includes('/')
-        ? entry.path.slice(0, entry.path.lastIndexOf('/'))
-        : ''
-      const rows = children.get(parent) ?? []
-      rows.push(entry)
-      children.set(parent, rows)
-    }
-    stamps.set('', pathMetadata(target.path))
-    const submodules = [...paths].filter(([, d]) => d.kind === 'submodule').map(([path]) => path)
-    for (const [path, data] of paths) {
-      if (submodules.some((parent) => path.startsWith(parent + '/'))) continue
-      try {
-        const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
-        this.checked(target, parent)
-        const full = join(target.path, path),
-          s = lstatSync(full)
-        stamps.set(path, metadata(full))
-        let directory = ''
-        for (const part of parent.split('/').filter(Boolean)) {
-          directory = directory ? directory + '/' + part : part
-          if (!byPath.has(directory)) {
-            add({ path: directory, name: part, kind: 'directory', oid: null, size: null })
-            stamps.set(directory, pathMetadata(join(target.path, directory)))
-          }
-        }
-        const entry: TreeEntry = {
-          path,
-          name: path.split('/').at(-1)!,
-          kind: s.isSymbolicLink() ? 'symlink' : data.kind,
-          oid: data.oid,
-          size: s.isDirectory() ? null : s.size,
-        }
-        if (entry.kind !== 'directory') files.push(entry)
-        add(entry)
-      } catch {
-        stamps.set(path, null)
-      }
-    }
-    for (const row of status)
-      if (!stamps.has(row.path)) stamps.set(row.path, pathMetadata(join(target.path, row.path)))
-    for (const rows of children.values()) {
-      rows.sort((a, b) => a.path.localeCompare(b.path))
+    const { files, children, stamps, ignoreStamps } = scan
+    for (const rows of children.values())
       this.retainedSizes.set(rows, Buffer.byteLength(JSON.stringify(rows)))
-    }
     this.retainedSizes.set(files, Buffer.byteLength(JSON.stringify(files)))
-    const ignoreDirectories = new Set([
-      '',
-      ...children.keys(),
-      ...[...byPath.values()]
-        .filter((entry) => entry.kind === 'directory')
-        .map((entry) => entry.path),
-    ])
-    for (const row of status) {
-      const parts = row.path.split('/')
-      parts.pop()
-      for (let i = 1; i <= parts.length; i++) ignoreDirectories.add(parts.slice(0, i).join('/'))
-    }
-    const ignoreStamps = new Map(
-      [...ignoreDirectories].map((directory) => {
-        const path = join(target.path, directory, '.gitignore')
-        return [path, sourceMetadata(path)] as const
-      })
-    )
-    // Ignore files may change before their first dependency stamp is discovered.
-    // Confirm the enumeration while those stamps are pinned; never cache a mixed
-    // old visible-path list with new rules (even if a filesystem hint is delayed).
-    const confirmedStatus = scope ? [] : await readStatus()
-    const confirmedUntracked = new Set<string>()
-    if (!includeIgnored)
-      await this.r.git.records(target.path, { kind: 'visible.untracked' }, (path) => {
-        if (safePath(path)) confirmedUntracked.add(path)
-        if (confirmedUntracked.size > 250000) throw new ChannelError('scan_limit')
-      })
-    if (
-      JSON.stringify(confirmedStatus) !== JSON.stringify(status) ||
-      confirmedUntracked.size !== untracked.size ||
-      [...untracked].some((path) => !confirmedUntracked.has(path)) ||
-      [...ignoreStamps].some(([path, stamp]) => sourceMetadata(path) !== stamp)
-    ) {
-      if (retries) return this.workingState(target, includeIgnored, retries - 1, scope)
-      throw new ChannelError('stale_revision')
-    }
     const boundaries = files
       .filter((file) => file.kind === 'submodule' || file.kind === 'symlink')
       .map((file) => file.path)
@@ -2570,27 +1384,19 @@ export class RepositoryService {
       throw new ChannelError('stale_revision')
     }
     const snapshot: WorkingSnapshot = {
+      ...scan,
       scope,
-      truncated,
-      head,
-      files,
-      status,
       signature,
       reliableAtCapture: monitor.reliable,
       monitor,
-      byPath,
-      children,
-      stamps,
-      tracked,
-      ignoreStamps,
       started,
       boundaries,
       // A hint invalidates the fast cache, but is not itself a filesystem change.
       // Unreliable watchers must compare the rescan's metadata, not its hint counter.
       fingerprint: hash(
         JSON.stringify([
-          head,
-          status,
+          scan.head,
+          scan.status,
           [...stamps],
           [...ignoreStamps],
           JSON.parse(signature).slice(1),
@@ -2600,9 +1406,9 @@ export class RepositoryService {
     const footprint =
       this.retainedSizes.get(files)! +
       Buffer.byteLength(JSON.stringify([...stamps])) +
-      Buffer.byteLength(JSON.stringify([...tracked])) +
+      Buffer.byteLength(JSON.stringify([...scan.tracked])) +
       Buffer.byteLength(JSON.stringify([...ignoreStamps])) +
-      Buffer.byteLength(JSON.stringify(status))
+      Buffer.byteLength(JSON.stringify(scan.status))
     if (footprint > 32 * 1024 * 1024) {
       this.restoreBaseline(monitor)
       throw new ChannelError('scan_limit')
@@ -2652,11 +1458,11 @@ export class RepositoryService {
       let content: string | null = null
       try {
         const parent = row.path.includes('/') ? row.path.slice(0, row.path.lastIndexOf('/')) : ''
-        this.checked(target, parent)
+        checkedPath(target, parent)
         const full = join(target.path, row.path),
           s = lstatSync(full)
         if (s.isFile() && bytes + s.size <= 16 * 1024 * 1024) {
-          const result = this.readFile(target, row.path, 16 * 1024 * 1024)
+          const result = readWorktreeFile(target, row.path, 16 * 1024 * 1024)
           if (result.bytes) {
             content = hash(result.bytes)
             bytes += result.bytes.length
@@ -2700,49 +1506,6 @@ export class RepositoryService {
           .run(target.worktree_id, row.path)
     return detailed
   }
-  private async divergence(actor: AuthorityContext, target: Target, p: Record<string, unknown>) {
-    const base_ref =
-      p.base_ref === undefined
-        ? RepositoryRefsPageSchema.parse(
-            await this.refs(actor, target, 'repository.v1.refs', {
-              worktree_id: target.worktree_id,
-              limit: 256,
-            })
-          ).default_branch
-        : String(p.base_ref)
-    const head_commit = await this.head(target)
-    let base_commit: string | null = null
-    if (base_ref) {
-      try {
-        base_commit = await this.r.git.text(target.path, { kind: 'resolve', ref: base_ref })
-      } catch (e) {
-        if (!(e instanceof ChannelError) || e.code !== 'git_failed') throw e
-      }
-    }
-    const result = {
-      base_ref,
-      base_commit,
-      head_commit,
-      ahead: null as number | null,
-      behind: null as number | null,
-    }
-    if (!base_ref) return { ...result, reason: 'default_branch_required' }
-    if (!head_commit) return { ...result, reason: 'unborn_head' }
-    if (!base_commit) return { ...result, reason: 'unborn_base' }
-    const counts = (
-      await this.r.git.text(target.path, {
-        kind: 'divergence',
-        base: base_commit,
-        head: head_commit,
-      })
-    )
-      .trim()
-      .split(/\s+/)
-      .map(Number)
-    if (counts.length !== 2 || counts.some((n) => !Number.isSafeInteger(n) || n < 0))
-      throw new ChannelError('git_failed')
-    return { ...result, behind: counts[0], ahead: counts[1], reason: 'ok' }
-  }
   private async observation(
     actor: AuthorityContext,
     target: Target,
@@ -2777,190 +1540,8 @@ export class RepositoryService {
       throw new ChannelError('stale_revision')
     return o
   }
-  private checkObservedPath(target: Target, snapshot: WorkingSnapshot, path: string) {
-    let directory = ''
-    const parents = ['']
-    const parts = path.split('/').filter(Boolean)
-    if (snapshot.byPath.get(path)?.kind !== 'directory') parts.pop()
-    for (const part of parts) {
-      directory = directory ? directory + '/' + part : part
-      parents.push(directory)
-    }
-    const ignoresUnchanged = parents.every((directory) => {
-      const source = join(target.path, directory, '.gitignore')
-      return sourceMetadata(source) === (snapshot.ignoreStamps.get(source) ?? null)
-    })
-    // A path the observation never saw (only the base has it) is unchanged while it stays absent.
-    if (
-      !ignoresUnchanged ||
-      pathMetadata(join(target.path, path)) !== (snapshot.stamps.get(path) ?? null)
-    ) {
-      // Fence the cache too: an immediate re-observe must not reuse the old state
-      // while a delayed filesystem hint is still in flight.
-      snapshot.monitor.generation++
-      throw new ChannelError('stale_revision')
-    }
-  }
-  private retain(target: Target, bytes: Buffer) {
-    // A read completing after opt-out must neither retain nor publish old bytes, even
-    // if the owner opted back in while Git/worker I/O was pending.
-    this.checkRead(target)
-    if (bytes.length > 16 * 1024 * 1024) throw new ChannelError('output_limit')
-    const id = hash(bytes),
-      db = this.r.core.db
-    this.r.core.transaction(() => {
-      db.prepare(
-        'INSERT INTO repository_contents VALUES(?,?,?,?) ON CONFLICT(worktree_id,content_id) DO UPDATE SET touched=excluded.touched'
-      ).run(target.worktree_id, id, bytes, Date.now())
-      let size = Number(
-        (
-          db
-            .prepare('SELECT COALESCE(SUM(length(content)),0) AS size FROM repository_contents')
-            .get() as { size: number }
-        ).size
-      )
-      for (const row of db
-        .prepare(
-          'SELECT worktree_id,content_id,length(content) AS size FROM repository_contents ORDER BY touched,rowid'
-        )
-        .all() as { worktree_id: string; content_id: string; size: number }[]) {
-        if (size <= contentLimit) break
-        db.prepare('DELETE FROM repository_contents WHERE worktree_id=? AND content_id=?').run(
-          row.worktree_id,
-          row.content_id
-        )
-        size -= row.size
-      }
-    })
-    return id
-  }
-  private content(target: Target, id: string) {
-    const row = this.r.core.db
-      .prepare('SELECT content FROM repository_contents WHERE worktree_id=? AND content_id=?')
-      .get(target.worktree_id, id) as { content: Uint8Array } | undefined
-    if (!row) throw new ChannelError('content_expired')
-    this.r.core.db
-      .prepare('UPDATE repository_contents SET touched=? WHERE worktree_id=? AND content_id=?')
-      .run(Date.now(), target.worktree_id, id)
-    return Buffer.from(row.content)
-  }
-  private parseTree(bytes: Buffer, prefix = ''): TreeEntry[] {
-    return decodeGit(bytes)
-      .split('\0')
-      .filter(Boolean)
-      .flatMap((f) => {
-        const m = f.match(/^(\d+) (\w+) ([a-f0-9]+)\s+(-|\d+)\t([\s\S]*)$/)
-        if (!m) throw new ChannelError('git_failed')
-        const path = prefix + m[5]!
-        if (!safePath(path)) return []
-        return [
-          {
-            path,
-            name: path.split('/').at(-1)!,
-            kind:
-              m[1] === '160000'
-                ? ('submodule' as const)
-                : m[1] === '120000'
-                  ? ('symlink' as const)
-                  : m[2] === 'tree'
-                    ? ('directory' as const)
-                    : ('file' as const),
-            oid: m[3]!,
-            size: m[4] === '-' ? null : Number(m[4]),
-          },
-        ]
-      })
-  }
-  private async immutable(
-    target: Target,
-    command: Extract<GitCommand, { kind: 'tree' | 'blob' | 'blob.size' }>,
-    deadline?: number
-  ) {
-    const project = this.r.projects.get(target.project_id)
-    const generation = this.cacheGeneration
-    const key = JSON.stringify([
-      generation,
-      project.git_common_dir,
-      this.config(target.project_id).fingerprint,
-      command,
-    ])
-    const cached = this.objectCache.get(key)
-    if (cached) return cached
-    const bytes = await this.r.git.run(target.path, command, undefined, deadline)
-    // Access is still checked by dispatch before publishing a hit or a newly loaded object.
-    if (generation === this.cacheGeneration) this.objectCache.set(key, bytes)
-    return bytes
-  }
-  private async commitTree(target: Target, commit: string, path = '', recursive = false) {
-    // Resolve directory one component at a time; links/gitlinks are never dereferenced.
-    let object = commit,
-      prefix = ''
-    for (const part of path.split('/').filter(Boolean)) {
-      const entries = this.parseTree(await this.immutable(target, { kind: 'tree', object }))
-      const dir = entries.find((e) => e.name === part)
-      if (!dir || dir.kind !== 'directory') throw new ChannelError('unsafe_path')
-      object = dir.oid!
-      prefix += part + '/'
-    }
-    return this.parseTree(await this.immutable(target, { kind: 'tree', object, recursive }), prefix)
-  }
-  private async blobBytes(
-    actor: AuthorityContext,
-    target: Target,
-    revision: RepositoryRevision,
-    path: string,
-    limit: number,
-    includeIgnored = false
-  ) {
-    if (revision.kind === 'working') {
-      const directIgnored =
-        includeIgnored || Boolean(this.observations.get(revision.observation_id)?.includeIgnored)
-      const o = await this.observation(actor, target, revision, directIgnored)
-      if ((includeIgnored || o.includeIgnored) && !o.snapshot.byPath.has(path)) {
-        try {
-          await this.checkWorkingBoundary(target, path)
-        } catch (error) {
-          if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
-            throw new ChannelError('not_found')
-          throw error
-        }
-        const result = this.readFile(target, path, limit)
-        await this.observation(actor, target, revision, directIgnored)
-        return result
-      }
-      const snapshot = o.snapshot
-      const entry = snapshot.byPath.get(path)
-      if (!entry) {
-        try {
-          this.checked(target, path)
-        } catch (error) {
-          if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
-            throw new ChannelError('not_found')
-          throw error
-        }
-        throw new ChannelError('unsafe_path')
-      }
-      if (entry.kind !== 'file') throw new ChannelError('unsafe_path')
-      this.checkObservedPath(target, snapshot, path)
-      const result = this.readFile(target, path, limit)
-      this.checkObservedPath(target, snapshot, path)
-      await this.observation(actor, target, revision, directIgnored)
-      return result
-    }
-    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
-    const entry = (await this.commitTree(target, revision.commit, parent)).find(
-      (e) => e.path === path
-    )
-    if (!entry) throw new ChannelError('not_found')
-    if (entry.kind !== 'file') throw new ChannelError('unsafe_path')
-    const size = Number(
-      decodeGit(await this.immutable(target, { kind: 'blob.size', object: entry.oid! }))
-    )
-    if (size > limit) return { size, bytes: null }
-    return { size, bytes: await this.immutable(target, { kind: 'blob', object: entry.oid! }) }
-  }
   private async blob(actor: AuthorityContext, target: Target, p: Record<string, unknown>) {
-    const result = await this.blobBytes(
+    const result = await this.revisions.blobBytes(
       actor,
       target,
       p.revision as RepositoryRevision,
@@ -2986,580 +1567,12 @@ export class RepositoryService {
       }
     }
     return {
-      content_id: result.bytes ? this.retain(target, result.bytes) : null,
+      content_id: result.bytes ? this.objects.retain(target, result.bytes) : null,
       size: result.size,
       binary,
       requires_larger_load: result.size > 1024 * 1024 && !p.larger,
       too_large: result.size > 16 * 1024 * 1024,
     }
-  }
-  private async refs(
-    actor: AuthorityContext,
-    target: Target,
-    method: string,
-    p: Record<string, unknown>
-  ) {
-    const continued = this.continuation(actor, method, p)
-    const fields = decodeGit(await this.r.git.run(target.path, { kind: 'refs' })).split('\0')
-    const entries: { name: string; commit: string | null; symbolic: string | null }[] = []
-    for (let i = 0; i + 5 < fields.length; i += 6) {
-      const name = fields[i]!.replace(/^\n/, '')
-      if (!name) continue
-      const commit =
-        fields[i + 3] === 'commit'
-          ? fields[i + 1]!
-          : fields[i + 5] === 'commit'
-            ? fields[i + 4]!
-            : null
-      entries.push({ name, commit, symbolic: fields[i + 2] || null })
-    }
-    const defaults = [
-      ...new Set(
-        entries
-          .filter((e) => /^refs\/remotes\/[^/]+\/HEAD$/.test(e.name) && e.symbolic)
-          .map((e) => e.symbolic!)
-      ),
-    ]
-    const localDefaults = entries.filter((e) =>
-      ['refs/heads/main', 'refs/heads/master'].includes(e.name)
-    )
-    const default_branch =
-      this.config(target.project_id).default_branch ??
-      (defaults.length === 1
-        ? defaults[0]!
-        : defaults.length === 0 && localDefaults.length === 1
-          ? localDefaults[0]!.name
-          : null)
-    if (continued) {
-      const saved = this.cursors.get(String(p.cursor))!
-      if (
-        hash(JSON.stringify(saved.rows)) !== hash(JSON.stringify(entries)) ||
-        saved.extra.default_branch !== default_branch
-      )
-        throw new ChannelError('stale_cursor')
-      return continued
-    }
-    return this.page(actor, method, p, entries, { default_branch })
-  }
-  private async history(
-    actor: AuthorityContext,
-    target: Target,
-    method: string,
-    p: Record<string, unknown>
-  ) {
-    const revision = p.revision as RepositoryRevision
-    const commit =
-      revision.kind === 'commit'
-        ? revision.commit
-        : (await this.observation(actor, target, revision)).revision.head
-    if (!commit) {
-      if (method === 'repository.v1.commit') throw new ChannelError('unborn_head')
-      return this.page(actor, method, p, [])
-    }
-    this.prune()
-    let offset = 0
-    if (p.cursor) {
-      const saved = this.cursors.get(String(p.cursor))
-      if (
-        !saved ||
-        saved.owner !== actor.installation_id ||
-        saved.target !== target.worktree_id ||
-        saved.key !== this.key(method, p)
-      )
-        throw new ChannelError('stale_cursor')
-      offset = Number(saved.extra.history_offset)
-    }
-    const rows = [],
-      count = method.endsWith('.commit') ? 1 : Number(p.limit)
-    let more = false,
-      size = 1024
-    // One Git process reads the whole page plus the row that says whether there is more.
-    const fields = decodeGit(
-      await this.r.git.run(target.path, {
-        kind: 'history',
-        commit,
-        offset,
-        limit: method.endsWith('.commit') ? 1 : count + 1,
-        ...(p.path ? { path: String(p.path) } : {}),
-      })
-    ).split('\0')
-    if (fields.length % 7 !== 1 || fields[fields.length - 1]!.trim())
-      throw new ChannelError('unsupported_commit_metadata')
-    for (let i = 0; i + 7 < fields.length; i += 7) {
-      const f = fields.slice(i, i + 7)
-      if (!/^[a-f0-9]{40,64}$/.test(f[0]!.trim()) || !/^(?:[a-f0-9]{40,64}(?: |$))*$/.test(f[1]!))
-        throw new ChannelError('unsupported_commit_metadata')
-      const row = {
-        commit: f[0]!.trim(),
-        parents: f[1]!.split(' ').filter(Boolean),
-        author: f[2]!,
-        email: f[3]!,
-        authored_at: f[4]!,
-        subject: f[5]!,
-        message: f[6]!,
-      }
-      const bytes = Buffer.byteLength(JSON.stringify(row)) + 1
-      if (bytes > 30000) throw new ChannelError('output_limit')
-      if (method.endsWith('.commit')) return row
-      if (rows.length === count || size + bytes > 32768) {
-        more = true
-        break
-      }
-      rows.push(row)
-      size += bytes
-    }
-    let cursor: string | null = null
-    if (more) {
-      cursor = randomUUID()
-      this.cursors.set(cursor, {
-        owner: actor.installation_id,
-        target: target.worktree_id,
-        key: this.key(method, p),
-        rows: [],
-        offset: 0,
-        expires: Date.now() + ttl,
-        extra: { history_offset: offset + rows.length },
-        omissions: [],
-      })
-    }
-    return { entries: rows, cursor, incomplete: false, omissions: [] }
-  }
-  private async compare(
-    actor: AuthorityContext,
-    target: Target,
-    method: string,
-    p: Record<string, unknown>
-  ) {
-    let base = p.base as RepositoryComparisonBase,
-      head = p.head as RepositoryRevision
-    const mode = p.mode as Comparison['mode']
-    if (base.kind === 'working') throw new ChannelError('invalid_revision')
-    if (
-      base.kind === 'empty' &&
-      (head.kind !== 'working' || head.head !== null || mode === 'merge-base')
-    )
-      throw new ChannelError('invalid_revision')
-    if (head.kind === 'working') await this.observation(actor, target, head)
-    if (mode === 'merge-base') {
-      const commit = head.kind === 'commit' ? head.commit : head.head
-      if (!commit || base.kind !== 'commit') throw new ChannelError('invalid_revision')
-      base = {
-        kind: 'commit',
-        commit: await this.r.git.text(target.path, {
-          kind: 'merge-base',
-          base: base.commit,
-          head: commit,
-        }),
-      }
-    }
-    if ((mode === 'staged' || mode === 'unstaged') && head.kind !== 'working')
-      throw new ChannelError('invalid_revision')
-    const continued = this.continuation(actor, method, p)
-    if (continued) return continued
-    const baseObject =
-      base.kind === 'empty'
-        ? await this.r.git.text(target.path, { kind: 'empty.tree' })
-        : base.commit
-    const fields = decodeGit(
-      await this.r.git.run(target.path, {
-        kind: 'changes',
-        base: baseObject,
-        ...(head.kind === 'commit' ? { head: head.commit } : {}),
-        staged: mode === 'staged',
-        unstaged: mode === 'unstaged',
-      })
-    )
-      .split('\0')
-      .filter(Boolean)
-    const rows: { path: string; status: string; index?: string; worktree?: string }[] = []
-    for (let i = 0; i < fields.length; i += 2)
-      if (safePath(fields[i + 1]!)) rows.push({ status: fields[i]!, path: fields[i + 1]! })
-    if (head.kind === 'working') {
-      const o = await this.observation(actor, target, head)
-      for (const status of o.status) {
-        const row = rows.find((r) => r.path === status.path)
-        if (row) {
-          row.index = status.index
-          row.worktree = status.worktree
-        } else if (status.index === '?' && mode !== 'staged')
-          rows.push({ path: status.path, status: 'A', index: '?', worktree: '?' })
-      }
-      for (const row of rows) this.checkObservedPath(target, o.snapshot, row.path)
-    }
-    this.prune()
-    const id = randomUUID()
-    this.comparisons.set(id, {
-      owner: actor.installation_id,
-      target: target.worktree_id,
-      base,
-      baseObject,
-      head,
-      mode,
-      paths: new Set(rows.map((r) => r.path)),
-      patches: new Map(),
-      expires: Date.now() + ttl,
-    })
-    return this.page(actor, method, p, rows, { comparison_id: id, base, head, mode })
-  }
-  private async patch(actor: AuthorityContext, target: Target, p: Record<string, unknown>) {
-    this.prune()
-    const comparison = this.comparisons.get(String(p.comparison_id)),
-      path = String(p.path)
-    if (
-      !comparison ||
-      comparison.owner !== actor.installation_id ||
-      comparison.target !== target.worktree_id
-    )
-      throw new ChannelError('comparison_expired')
-    if (!comparison.paths.has(path)) throw new ChannelError('not_found')
-    const captured = comparison.patches.get(path)
-    if (captured) {
-      this.content(target, captured.content_id)
-      return captured
-    }
-    let bytes: Buffer
-    if (comparison.head.kind === 'working') {
-      const o = await this.observation(actor, target, comparison.head)
-      this.checkObservedPath(target, o.snapshot, path)
-      if (o.status.some((s) => s.path === path && s.index === '?')) {
-        const result = await this.blobBytes(actor, target, comparison.head, path, 1024 * 1024)
-        if (!result.bytes || result.bytes.includes(0))
-          throw new ChannelError('unsupported_binary_patch')
-        const text = decodeGit(result.bytes),
-          lines = text.split('\n')
-        if (text.endsWith('\n')) lines.pop()
-        bytes = Buffer.from(
-          `--- /dev/null\n+++ ${JSON.stringify('b/' + path)}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => '+' + l).join('\n')}\n${text.endsWith('\n') ? '' : '\\ No newline at end of file\n'}`
-        )
-      } else
-        bytes = await this.r.git.run(target.path, {
-          kind: 'patch',
-          base: comparison.baseObject,
-          staged: comparison.mode === 'staged',
-          unstaged: comparison.mode === 'unstaged',
-          path,
-        })
-      this.checkObservedPath(target, o.snapshot, path)
-      await this.observation(actor, target, comparison.head)
-    } else
-      bytes = await this.r.git.run(target.path, {
-        kind: 'patch',
-        base: comparison.baseObject,
-        head: comparison.head.commit,
-        path,
-      })
-    const capturedPatch = {
-      content_id: this.retain(target, bytes),
-      size: bytes.length,
-      binary: false,
-      requires_larger_load: false,
-      too_large: false,
-    }
-    comparison.patches.set(path, capturedPatch)
-    return capturedPatch
-  }
-  private async blame(actor: AuthorityContext, target: Target, p: Record<string, unknown>) {
-    const revision = p.revision as RepositoryRevision,
-      path = String(p.path)
-    if (p.cursor && revision.kind === 'working') {
-      const o = await this.observation(actor, target, revision)
-      this.checked(target, path)
-      this.checkObservedPath(target, o.snapshot, path)
-    }
-    const continued = this.continuation(actor, 'repository.v1.blame', p)
-    if (continued) return continued
-    const result = await this.blobBytes(actor, target, revision, path, 1024 * 1024)
-    if (!result.bytes) throw new ChannelError('input_limit')
-    if (result.bytes.includes(0)) throw new ChannelError('unsupported_binary')
-    const text = decodeGit(result.bytes),
-      content_id = this.retain(target, result.bytes),
-      lines = text.split('\n')
-    if (text.endsWith('\n')) lines.pop()
-    const start = Number(p.start),
-      count = Math.min(Number(p.count), Math.max(0, lines.length - start + 1))
-    if (!count) return { content_id, entries: [], cursor: null, incomplete: false, omissions: [] }
-    if (revision.kind === 'working') {
-      const o = await this.observation(actor, target, revision)
-      if (!revision.head || o.status.some((s) => s.path === path && s.index === '?'))
-        return this.page(
-          actor,
-          'repository.v1.blame',
-          { ...p, limit: count },
-          lines.slice(start - 1, start - 1 + count).map((text, i) => ({
-            line: start + i,
-            original_line: start + i,
-            commit: null,
-            author: 'Uncommitted',
-            text,
-          })),
-          { content_id }
-        )
-      if ((await this.head(target)) !== revision.head) throw new ChannelError('stale_revision')
-    }
-    const output = decodeGit(
-      await this.r.git.run(target.path, {
-        kind: 'blame',
-        commit: revision.kind === 'commit' ? revision.commit : revision.head!,
-        path,
-        start,
-        count,
-        ...(revision.kind === 'working' ? { contents: result.bytes } : {}),
-      })
-    )
-    const entries = []
-    let entry = { line: 0, original_line: 0, commit: null as string | null, author: '', text: '' }
-    for (const line of output.split('\n')) {
-      const m = line.match(/^([a-f0-9]{40,64}) (\d+) (\d+)(?: \d+)?$/)
-      if (m)
-        entry = {
-          line: Number(m[3]),
-          original_line: Number(m[2]),
-          commit: /^0+$/.test(m[1]!) ? null : m[1]!,
-          author: '',
-          text: '',
-        }
-      else if (line.startsWith('author ')) entry.author = line.slice(7)
-      else if (line.startsWith('\t')) entries.push({ ...entry, text: line.slice(1) })
-    }
-    if (revision.kind === 'working') await this.observation(actor, target, revision)
-    return this.page(actor, 'repository.v1.blame', { ...p, limit: count }, entries, { content_id })
-  }
-  private async search(
-    actor: AuthorityContext,
-    target: Target,
-    method: string,
-    p: Record<string, unknown>
-  ): Promise<unknown> {
-    const saved = p.cursor ? this.cursors.get(String(p.cursor)) : undefined
-    if (
-      p.cursor &&
-      (!saved ||
-        saved.owner !== actor.installation_id ||
-        saved.target !== target.worktree_id ||
-        saved.key !== this.key(method, p))
-    )
-      throw new ChannelError('stale_cursor')
-    if (saved && (saved.offset < saved.rows.length || !saved.scan))
-      return this.continuation(actor, method, p)
-    const revision = p.revision as RepositoryRevision
-    let files =
-      saved?.scan?.files ??
-      (revision.kind === 'commit'
-        ? await this.commitTree(target, revision.commit, '', true)
-        : (await this.observation(actor, target, revision)).files)
-    // Explicit globs opt into dependency/build paths. Default searches reserve
-    // their bounded scan budget for source, including ignored generated source.
-    const working =
-      revision.kind === 'working' ? await this.observation(actor, target, revision) : undefined
-    if (!saved && !p.path_glob && !working?.snapshot.scope)
-      files = files.filter(
-        (f) =>
-          !f.path
-            .split('/')
-            .slice(0, -1)
-            .some((part) =>
-              [
-                'node_modules',
-                'dist',
-                'build',
-                'out',
-                'coverage',
-                '.next',
-                '.nuxt',
-                '.output',
-                'target',
-              ].includes(part)
-            )
-      )
-    if (!saved && p.scope === 'changed') {
-      let paths: Set<string>
-      if (revision.kind === 'working')
-        paths = new Set((await this.observation(actor, target, revision)).status.map((s) => s.path))
-      else {
-        const detail = (await this.history(actor, target, 'repository.v1.commit', {
-          ...p,
-          cursor: undefined,
-        })) as { parents: string[] }
-        if (detail.parents[0]) {
-          const fields = decodeGit(
-            await this.r.git.run(target.path, {
-              kind: 'changes',
-              base: detail.parents[0],
-              head: revision.commit,
-            })
-          )
-            .split('\0')
-            .filter(Boolean)
-          paths = new Set(fields.filter((_v, i) => i % 2 === 1))
-        } else paths = new Set(files.map((f) => f.path))
-      }
-      files = files.filter((f) => paths.has(f.path))
-    }
-    const start = Date.now(),
-      omissions = new Set<string>(),
-      rows: unknown[] = []
-    if (working?.snapshot.truncated)
-      omissions.add('observation truncated; narrow the observed path')
-    let next = saved?.scan?.next ?? 0,
-      line = saved?.scan?.line ?? 0,
-      bytes = 0
-    const pageParams = { ...p, cursor: undefined }
-    const finish = () =>
-      this.page(
-        actor,
-        method,
-        pageParams,
-        rows,
-        {},
-        [...omissions],
-        next < files.length ? { files, next, line } : undefined
-      )
-    // All regular expressions, including glob matching, run off the event loop in a killable worker.
-    const worker = new Worker(searchWorker, {
-      eval: true,
-      resourceLimits: { maxOldGenerationSizeMb: 32, stackSizeMb: 2 },
-    })
-    this.workers.add(worker)
-    try {
-      const call = (data: unknown) =>
-        new Promise<any>((resolve, reject) => {
-          const cleanup = () => {
-            clearTimeout(timer)
-            worker.off('message', message)
-            worker.off('error', failure)
-            worker.off('exit', exit)
-          }
-          const message = (value: any) => {
-            cleanup()
-            resolve(value)
-          }
-          const failure = () => {
-            cleanup()
-            reject(new ChannelError('search_worker_failed'))
-          }
-          const exit = () => failure()
-          const timer = setTimeout(
-            () => {
-              cleanup()
-              void worker.terminate()
-              reject(new ChannelError('search_deadline'))
-            },
-            Math.max(1, 1000 - (Date.now() - start))
-          )
-          worker.once('message', message)
-          worker.once('error', failure)
-          worker.once('exit', exit)
-          worker.postMessage(data)
-        })
-      const init = await call({
-        init: true,
-        query: p.query,
-        mode: p.mode,
-        case_sensitive: p.case_sensitive,
-        path_glob: p.path_glob,
-      })
-      if (init.error) throw new ChannelError('unsupported_search_syntax')
-      if (p.path_glob && !saved) {
-        // Match in the terminable worker before consuming file/byte budgets or reading blobs.
-        const filtered = await call({ filter_paths: files.map((file) => file.path) })
-        files = files.filter((_file, index) => filtered.included[index])
-      }
-      for (; next < files.length; next++) {
-        const file = files[next]!
-        if (file.kind !== 'file') continue
-        if (bytes >= 32 * 1024 * 1024 || Date.now() - start >= 750 || rows.length >= 1000) {
-          omissions.add('scan limit; continue with cursor to cover remaining files')
-          break
-        }
-        if (p.mode !== 'filename' && file.size !== null && file.size > 1024 * 1024) {
-          omissions.add('files over 1 MiB skipped')
-          continue
-        }
-        let content: Buffer | null = null,
-          content_id: string | null = null
-        if (p.mode !== 'filename') {
-          if (file.size !== null && bytes + file.size > 32 * 1024 * 1024) {
-            omissions.add('scan limit; continue with cursor to cover remaining files')
-            break
-          }
-          if (revision.kind === 'working') {
-            const snapshot = (await this.observation(actor, target, revision)).snapshot
-            this.checkObservedPath(target, snapshot, file.path)
-            content = this.readFile(target, file.path, 1024 * 1024).bytes
-            this.checkObservedPath(target, snapshot, file.path)
-          } else
-            content = await this.r.git.run(
-              target.path,
-              { kind: 'blob', object: file.oid! },
-              undefined,
-              Math.max(1, 1000 - (Date.now() - start))
-            )
-          if (!content) {
-            omissions.add('files over 1 MiB skipped')
-            continue
-          }
-          bytes += content.length
-          try {
-            decodeGit(content)
-          } catch {
-            omissions.add('binary files skipped')
-            continue
-          }
-          if (content.includes(0)) {
-            omissions.add('binary files skipped')
-            continue
-          }
-        }
-        const found = await call({
-          path: file.path,
-          text: content ? decodeGit(content) : '',
-          max: 1000 - rows.length,
-          start: line,
-        })
-        if (found.matches.length && content) content_id = this.retain(target, content)
-        for (const match of found.matches)
-          rows.push({ path: file.path, line: match.line, text: match.text, content_id })
-        if (found.truncated) omissions.add('matches or line text truncated')
-        line = found.next ?? 0
-        if (found.next !== undefined) {
-          omissions.add('scan limit; continue with cursor to cover remaining matches')
-          break
-        }
-      }
-      if (revision.kind === 'working') await this.observation(actor, target, revision)
-      return finish()
-    } catch (e) {
-      if (e instanceof ChannelError && ['search_deadline', 'git_timeout'].includes(e.code)) {
-        // The outer read budget rechecks observation/authority after the worker budget expires.
-        omissions.add(
-          'search execution deadline; incomplete coverage; refine query or continue with cursor'
-        )
-        return finish()
-      }
-      throw e
-    } finally {
-      this.workers.delete(worker)
-      await worker.terminate()
-    }
-  }
-  private unwatch(id: string) {
-    const s = this.subscriptions.get(id)
-    if (!s) return
-    if (s.timer) clearInterval(s.timer)
-    if (s.pending) clearTimeout(s.pending)
-    if (
-      ![...this.subscriptions].some(([key, other]) => key !== id && other.watchers === s.watchers)
-    )
-      for (const w of s.watchers) w.close()
-    s.detach?.()
-    this.subscriptions.delete(id)
-    if (
-      s.changes &&
-      ![...this.subscriptions.values()].some(
-        (other) => other.changes && other.target.worktree_id === s.target.worktree_id
-      )
-    )
-      this.changes.idle(s.target.worktree_id)
   }
   private async changeBaseline(target: Target) {
     const snapshot = await this.workingState(target)
@@ -3651,372 +1664,8 @@ export class RepositoryService {
       ])
     )
   }
-  private async subscribe(
-    actor: AuthorityContext,
-    target: Target,
-    cursor?: { stream_id: string; revision: number } | null,
-    subscriptionId?: string,
-    explicitRenewal = false
-  ) {
-    const changes = cursor !== undefined
-    for (const [key, s] of this.subscriptions) if (s.expires < Date.now()) this.unwatch(key)
-    const prior = subscriptionId === undefined ? undefined : this.subscriptions.get(subscriptionId)
-    if (
-      subscriptionId !== undefined &&
-      (!prior ||
-        prior.owner.installation_id !== actor.installation_id ||
-        prior.target.worktree_id !== target.worktree_id)
-    )
-      throw new ChannelError('unauthorized')
-    if (explicitRenewal || subscriptionId !== undefined) {
-      this.explicitRenewalInstallations.add(actor.installation_id)
-      if (prior) prior.explicitRenewal = true
-    }
-    const legacy = !this.explicitRenewalInstallations.has(actor.installation_id)
-    const renewed = (other: Subscription) =>
-      other === prior ||
-      (legacy &&
-        !this.explicitRenewalInstallations.has(actor.installation_id) &&
-        !other.explicitRenewal &&
-        other.owner.installation_id === actor.installation_id &&
-        other.target.worktree_id === target.worktree_id)
-    // The lease being renewed keeps publishing until this one takes over: dropped now, a batch
-    // made while the new one is observed would reach nobody and force the client to reread.
-    if ([...this.subscriptions.values()].filter((other) => !renewed(other)).length >= 16)
-      throw new ChannelError('resource_busy')
-    let stream: { stream_id: string; revision: number } | undefined, id: string, s: Subscription
-    try {
-      const watched = await this.watchFingerprint(target)
-      id = randomUUID()
-      s = {
-        explicitRenewal: !legacy,
-        owner: actor,
-        target,
-        fingerprint: watched.cheap,
-        visible: await this.watchVisible(target, watched),
-        expires: Date.now() + 60000,
-        watchers: [],
-        checking: false,
-        changes,
-      }
-      stream = changes
-        ? await this.changes.open(target.worktree_id, () => this.changeBaseline(target))
-        : undefined
-      // Initial fingerprinting yields to token revocation, opt-out and shutdown.
-      // Recheck before allocating timers/handles, not just when publishing the first hint.
-      if (this.stopped) throw new ChannelError('resource_busy')
-      if (
-        prior &&
-        (prior.expires < Date.now() || this.subscriptions.get(subscriptionId!) !== prior)
-      )
-        throw new ChannelError('unauthorized')
-      this.checkRead(target)
-      this.checkPublication(actor, { worktree_id: target.worktree_id })
-    } catch (error) {
-      // A failed renewal ends the lease it was renewing, as it always has.
-      for (const [key, current] of this.subscriptions) if (renewed(current)) this.unwatch(key)
-      throw error
-    }
-    if ([...this.subscriptions.values()].filter((other) => !renewed(other)).length >= 16)
-      throw new ChannelError('resource_busy')
-    // Transfer native handles before retiring the old lease. Repeatedly stopping and
-    // starting FSEvents for the same paths is expensive, even with shared reconciliation.
-    if (changes) {
-      const existing = [...this.subscriptions.values()].find(
-        (other) => other.changes && other.target.worktree_id === target.worktree_id
-      )
-      if (existing) s.watchers = existing.watchers
-    }
-    s.explicitRenewal = this.explicitRenewalInstallations.has(actor.installation_id)
-    this.subscriptions.set(id, s)
-    for (const [key, current] of this.subscriptions)
-      if (key !== id && renewed(current)) this.unwatch(key)
-    // Decided as the subscription takes over, so no batch falls between the answer and it.
-    const follows = changes
-      ? this.changes.follow(target.worktree_id, actor.installation_id, cursor ?? null)
-      : false
-    const position = changes ? this.changes.position(target.worktree_id) : undefined
-    if (changes) this.changes.watched(target.worktree_id)
-    const notify = (reason: 'filesystem' | 'reconciliation' | 'reconnect' | 'overflow') => {
-      this.r.core.authority.check(actor, 'publish', target.worktree_id)
-      this.config(target.project_id)
-      if (target.kind === 'external' && !this.config(target.project_id).external_read)
-        throw new ChannelError('unauthorized')
-      this.r.core.append(
-        'catalog',
-        'repository.invalidated',
-        { kind: 'installation', installation_id: actor.installation_id },
-        {
-          project_id: target.project_id,
-          worktree_id: target.worktree_id,
-          reason,
-          generation: randomUUID(),
-        }
-      )
-    }
-    const publish = async (reason: 'change' | 'overflow' | 'unavailable') => {
-      const batch = await this.changes.advance(
-        target.worktree_id,
-        () => this.changeBaseline(target),
-        reason
-      )
-      deliver(batch, reason)
-    }
-    const deliver = (batch: Awaited<ReturnType<ChangeStreams['advance']>>, reason: string) => {
-      if (!batch) return
-      watchDebug(
-        'batch worktree=%s revision=%d reason=%s',
-        target.worktree_id,
-        batch.revision,
-        reason
-      )
-      const sent = new Set<string>()
-      // One revision, sent to every change watcher of this worktree.
-      for (const [key, other] of this.subscriptions) {
-        if (!other.changes || other.target.worktree_id !== target.worktree_id) continue
-        try {
-          this.r.core.authority.check(other.owner, 'publish', target.worktree_id)
-          if (target.kind === 'external' && !this.config(target.project_id).external_read)
-            throw new ChannelError('unauthorized')
-          if (sent.has(other.owner.installation_id)) continue
-          this.r.core.append(
-            'catalog',
-            'repository.changed',
-            { kind: 'installation', installation_id: other.owner.installation_id },
-            {
-              project_id: target.project_id,
-              worktree_id: target.worktree_id,
-              stream_id: batch.stream_id,
-              revision: batch.revision,
-              ...batch.body,
-            }
-          )
-          this.changes.sent(target.worktree_id, other.owner.installation_id, batch.revision)
-          watchDebug(
-            'sent worktree=%s revision=%d installation=%s',
-            target.worktree_id,
-            batch.revision,
-            other.owner.installation_id
-          )
-          sent.add(other.owner.installation_id)
-        } catch {
-          this.unwatch(key)
-        }
-      }
-    }
-    const attach = async () => {
-      const monitor = await this.monitor(target)
-      if (s.monitor === monitor || !this.subscriptions.has(id)) return
-      s.detach?.()
-      s.monitor = monitor
-      s.detach = monitor.listen((overflow) => (overflow ? run('overflow') : schedule()))
-    }
-    const reconcile = async (reason: 'filesystem' | 'reconciliation' | 'overflow') => {
-      const started = performance.now()
-      if (this.stopped || !this.subscriptions.has(id)) return
-      if (s.expires < Date.now()) {
-        this.unwatch(id)
-        return
-      }
-      // Whoever still waits while a slot is free waits for its repository, not for this check.
-      if (s.checking || this.active >= 4 || this.backgroundActive >= 1) {
-        // Never lose overflow or a change hint while another read owns the job budget.
-        if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
-        return
-      }
-      reason = s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
-      s.dirty = undefined
-      s.checking = true
-      let lost = false
-      this.active++
-      this.backgroundActive++
-      try {
-        if (s.expires < Date.now()) {
-          this.unwatch(id)
-          return
-        }
-        this.r.core.authority.check(actor, 'resource', target.worktree_id)
-        await this.validate(target)
-        if (changes) await attach()
-        if (changes && reason !== 'overflow') {
-          const recent = this.watchProbe(target.worktree_id).recent
-          const batch = await this.changes.refreshFiles(target.worktree_id, recent, (path) => {
-            try {
-              const full = this.checked(target, path)
-              const info = lstatSync(full)
-              const stamp = pathMetadata(full)
-              return info.isFile() && stamp ? { stamp, size: info.size } : null
-            } catch {
-              return null
-            }
-          })
-          deliver(batch, 'open-file')
-        }
-        const watched = await this.watchFingerprint(target)
-        if (this.stopped || !this.subscriptions.has(id)) return
-        if (s.expires < Date.now()) {
-          this.unwatch(id)
-          return
-        }
-        if (changes) {
-          // FSEvents may delay or lose hints, including after acquisition/renewal.
-          // The cheap signature does not stat visible files: an in-place edit can leave it
-          // unchanged forever. workingState validates their metadata even on a cache hit,
-          // so reconcile after either a native hint or a changed bounded metadata probe.
-          s.fingerprint = watched.cheap
-          await publish(reason === 'overflow' ? 'overflow' : 'change')
-        } else if (watched.cheap !== s.fingerprint || reason === 'overflow') {
-          s.fingerprint = watched.cheap
-          const visible = await this.watchVisible(target, watched)
-          if (this.stopped || !this.subscriptions.has(id)) return
-          if (visible !== s.visible || reason === 'overflow') {
-            s.visible = visible
-            notify(reason)
-          }
-        }
-      } catch (error) {
-        // Files kept changing during the scan and its retries. Nothing was published, so the
-        // baseline still holds and the next attempt describes everything since it.
-        if (error instanceof ChannelError && error.code === 'stale_revision') {
-          if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
-          lost = true
-          return
-        }
-        // A moved/missing directory is itself an invalidation. Do not silently abandon the UI.
-        // notify still rechecks owner/project authority; revocation/removal publishes nothing.
-        if (
-          error instanceof ChannelError &&
-          ['repository_unavailable', 'stale_resource', 'git_timeout', 'output_limit'].includes(
-            error.code
-          )
-        ) {
-          try {
-            if (changes) await publish('unavailable')
-            else notify(reason)
-          } catch {
-            /* authorization may have disappeared too */
-          }
-        }
-        this.unwatch(id)
-      } finally {
-        watchDebug(
-          'reconcile worktree=%s reason=%s elapsed_ms=%d',
-          target.worktree_id,
-          reason,
-          performance.now() - started
-        )
-        s.checking = false
-        this.backgroundActive--
-        this.releaseJob()
-        if (s.dirty && this.subscriptions.has(id) && !this.stopped) {
-          // A hint heard during the scan must not cut the pause after a lost race short.
-          if (lost) {
-            clearTimeout(s.pending)
-            s.pending = undefined
-          }
-          s.pending ??= setTimeout(
-            () => {
-              s.pending = undefined
-              run(s.dirty ?? 'reconciliation')
-            },
-            lost ? 1000 : 100
-          )
-        }
-      }
-    }
-    const run = (reason: 'filesystem' | 'reconciliation' | 'overflow') => {
-      if (this.stopped || !this.subscriptions.has(id)) return
-      if (s.expires < Date.now()) {
-        this.unwatch(id)
-        return
-      }
-      // The next attempt is already scheduled; the interval must not run it early.
-      if (reason === 'reconciliation' && s.dirty && s.pending) return
-      if (changes) {
-        // All leases receive the shared stream. Only its current first lease does the work;
-        // renewal/unwatch transfers this role without resetting the polling cursor.
-        const leader = [...this.subscriptions].find(
-          ([, other]) => other.changes && other.target.worktree_id === target.worktree_id
-        )
-        if (leader?.[0] !== id) {
-          if (reason !== 'reconciliation') leader?.[1].run?.(reason)
-          return
-        }
-        if (reason === 'reconciliation' && !s.dirty) {
-          const started = performance.now()
-          const needed = this.watchNeedsReconcile(target)
-          watchDebug(
-            'probe worktree=%s elapsed_ms=%d needed=%s',
-            target.worktree_id,
-            performance.now() - started,
-            needed
-          )
-          if (!needed) return
-        }
-      }
-      const task = this.r.git.detached(15000, () => reconcile(reason))
-      this.reconciliations.add(task)
-      void task.finally(() => this.reconciliations.delete(task)).catch(() => {})
-    }
-    s.run = run
-    const schedule = () => {
-      if (!s.pending)
-        s.pending = setTimeout(() => {
-          s.pending = undefined
-          run('filesystem')
-        }, 100)
-    }
-    s.schedule = schedule
-    const project = this.r.projects.get(target.project_id)
-    // Fixed watcher budget. Nonrecursive platforms rely on reconciliation for nested changes.
-    if (!changes || !s.watchers.length)
-      for (const path of [
-        ...new Set([target.path, project.git_common_dir!, join(target.path, '.git')]),
-      ]) {
-        try {
-          // Native callbacks outlive the lease that created them; select the current owner.
-          const leader = () =>
-            [...this.subscriptions.values()].find(
-              (other) => other.changes && other.target.worktree_id === target.worktree_id
-            )
-          const w = this.r.watchers.watch(path, false, () =>
-            changes ? leader()?.schedule?.() : schedule()
-          )
-          w.on('error', () => {
-            const index = s.watchers.indexOf(w)
-            if (index >= 0) s.watchers.splice(index, 1)
-            w.close()
-            if (changes) leader()?.run?.('overflow')
-            else run('overflow')
-          })
-          s.watchers.push(w)
-        } catch {
-          /* reconciliation is authoritative */
-        }
-      }
-    s.timer = setInterval(
-      () => {
-        run('reconciliation')
-      },
-      changes ? 500 : 2000
-    )
-    if (!stream) {
-      notify('reconnect')
-      return {
-        subscription_id: id,
-        expires_at: new Date(s.expires).toISOString(),
-        refresh_required: true,
-      }
-    }
-    // Hear nested edits at once, and describe anything that happened while nobody watched.
-    await attach()
-    schedule()
-    return {
-      subscription_id: id,
-      expires_at: new Date(s.expires).toISOString(),
-      refresh_required: !follows,
-      changes: position ?? stream,
-    }
+  private subscribe(...args: Parameters<RepositoryWatches['subscribe']>) {
+    return this.watches.subscribe(...args)
   }
   request(actor: AuthorityContext, method: string, p: Record<string, unknown>): Promise<unknown> {
     // The injected runner controls the whole-read budget as well as individual
@@ -4066,10 +1715,10 @@ export class RepositoryService {
             }
             break
           case 'repository.v1.divergence':
-            result = await this.divergence(actor, target, p)
+            result = await this.revisions.divergence(actor, target, p)
             break
           case 'repository.v1.refs':
-            result = await this.refs(actor, target, method, p)
+            result = await this.revisions.refs(actor, target, method, p)
             break
           case 'repository.v1.observe': {
             const includeIgnored = Boolean(p.include_ignored)
@@ -4096,8 +1745,8 @@ export class RepositoryService {
               snapshot: after,
               ...(target.kind === 'external'
                 ? {
-                    registration: this.registrationIdentity(
-                      await this.deletionRegistration(target)
+                    registration: registrationIdentity(
+                      await this.deletions.deletionRegistration(target)
                     ),
                   }
                 : {}),
@@ -4140,13 +1789,13 @@ export class RepositoryService {
             let entries: TreeEntry[]
             const omissions: string[] = []
             if (revision!.kind === 'commit')
-              entries = await this.commitTree(target, revision!.commit, String(p.path))
+              entries = await this.objects.commitTree(target, revision!.commit, String(p.path))
             else {
               const o = await this.observation(actor, target, revision!, directIgnored)
               const path = String(p.path ?? '')
               // Clients remember expanded directories after their contents are
               // deleted. Absence is a normal lookup result, not an unsafe path.
-              if (existingEntry(path, () => this.checked(target, path)) === undefined)
+              if (existingEntry(path, () => checkedPath(target, path)) === undefined)
                 throw new ChannelError('not_found')
               if (
                 path &&
@@ -4154,15 +1803,15 @@ export class RepositoryService {
                 (!o.includeIgnored || o.snapshot.byPath.has(path))
               )
                 throw new ChannelError('unsafe_path')
-              if (o.snapshot.stamps.has(path)) this.checkObservedPath(target, o.snapshot, path)
+              if (o.snapshot.stamps.has(path)) checkObservedPath(target, o.snapshot, path)
               entries = o.snapshot.children.get(path) ?? []
               if (o.snapshot.truncated)
                 omissions.push('observation truncated; narrow the observed path')
               // An explicit directory listing reads only its immediate children,
               // including a dependency directory deliberately pruned at observe.
               if (o.includeIgnored && path && path !== o.snapshot.scope) {
-                await this.checkWorkingBoundary(target, path)
-                const full = this.checkedWorkingPath(target, path)
+                await checkWorkingBoundary(this.r.git, target, path)
+                const full = checkedWorkingPath(target, path)
                 if (pathMetadata(join(full, '.git')) !== null) throw new ChannelError('unsafe_path')
                 const parentStamp = pathMetadata(full)
                 const children = readdirSync(full, { withFileTypes: true })
@@ -4220,7 +1869,7 @@ export class RepositoryService {
             result = await this.blob(actor, target, p)
             break
           case 'repository.v1.content': {
-            const bytes = this.content(target, String(p.content_id)),
+            const bytes = this.objects.content(target, String(p.content_id)),
               offset = Number(p.offset)
             result = {
               offset,
@@ -4231,19 +1880,21 @@ export class RepositoryService {
           }
           case 'repository.v1.history':
           case 'repository.v1.commit':
-            result = await this.history(actor, target, method, p)
+            result = await this.revisions.history(actor, target, method, p)
             break
           case 'repository.v1.compare':
-            result = await this.compare(actor, target, method, p)
+            result = await this.revisions.compare(actor, target, method, p)
             break
           case 'repository.v1.patch':
-            result = await this.patch(actor, target, p)
+            result = await this.revisions.patch(actor, target, p)
             break
           case 'repository.v1.blame':
-            result = await this.r.git.bounded(5000, () => this.blame(actor, target, p))
+            result = await this.r.git.bounded(5000, () => this.revisions.blame(actor, target, p))
             break
           case 'repository.v1.search':
-            result = await this.r.git.bounded(5000, () => this.search(actor, target, method, p))
+            result = await this.r.git.bounded(5000, () =>
+              this.search.search(actor, target, method, p)
+            )
             break
           case 'repository.v1.watch':
             result = await this.subscribe(
@@ -4262,7 +1913,7 @@ export class RepositoryService {
                 s.target.worktree_id !== target.worktree_id)
             )
               throw new ChannelError('unauthorized')
-            this.unwatch(String(p.subscription_id))
+            this.watches.unwatch(String(p.subscription_id))
             result = { removed: true }
             break
           }
@@ -4273,16 +1924,16 @@ export class RepositoryService {
           const o = await this.observation(actor, target, revision, directIgnored)
           if (method === 'repository.v1.tree') {
             const path = String(p.path ?? '')
-            this.checked(target, path)
+            checkedPath(target, path)
             const direct = this.directTreeParents.get(result as object)
             if (direct) {
               if (pathMetadata(join(target.path, direct.path)) !== direct.stamp)
                 throw new ChannelError('stale_revision')
-            } else this.checkObservedPath(target, o.snapshot, path)
+            } else checkObservedPath(target, o.snapshot, path)
           }
           if (method === 'repository.v1.blame') {
-            this.checked(target, String(p.path))
-            this.checkObservedPath(target, o.snapshot, String(p.path))
+            checkedPath(target, String(p.path))
+            checkObservedPath(target, o.snapshot, String(p.path))
           }
           if (
             ['repository.v1.tree', 'repository.v1.status', 'repository.v1.search'].includes(method)
@@ -4293,7 +1944,7 @@ export class RepositoryService {
                   pathMetadata(join(target.path, entry.path)) !== this.directTreeStamps.get(entry)
                 )
                   throw new ChannelError('stale_revision')
-              } else this.checkObservedPath(target, o.snapshot, entry.path)
+              } else checkObservedPath(target, o.snapshot, entry.path)
             }
         }
         await this.validate(target)
@@ -4305,84 +1956,25 @@ export class RepositoryService {
     }
   }
   revoked(installation: string) {
-    this.explicitRenewalInstallations.delete(installation)
-    this.clearObjectCache()
-    for (const [id, s] of this.subscriptions)
-      if (s.owner.installation_id === installation) this.unwatch(id)
+    this.objects.clear()
+    this.watches.revoked(installation)
     for (const [id, o] of this.observations)
       if (o.owner === installation) this.observations.delete(id)
     for (const [id, c] of this.cursors) if (c.owner === installation) this.cursors.delete(id)
-    for (const [id, c] of this.comparisons)
-      if (c.owner === installation) this.comparisons.delete(id)
+    for (const [id, c] of this.revisions.comparisons)
+      if (c.owner === installation) this.revisions.comparisons.delete(id)
   }
   async stop() {
     this.stopped = true
-    this.explicitRenewalInstallations.clear()
     for (const reader of [...this.readers]) reader.cancel()
     for (const monitor of this.monitors.values()) monitor.close()
     this.monitors.clear()
     this.snapshots.clear()
     this.watchProbes.clear()
-    this.clearObjectCache()
-    for (const id of this.subscriptions.keys()) this.unwatch(id)
+    this.objects.clear()
+    this.watches.close()
     this.changes.clear()
-    await Promise.all([...this.workers].map((w) => w.terminate()))
+    await this.search.stop()
     await Promise.allSettled([...this.reconciliations])
-    this.workers.clear()
   }
 }
-
-export const searchWorker = String.raw`
-const { parentPort } = require('node:worker_threads');
-let query, mode, sensitive, expression, glob;
-const compileGlob = pattern => {
-  let source = '';
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === '*') {
-      if (pattern[i + 1] === '*') {
-        i++;
-        if (pattern[i + 1] === '/') { i++; source += '(?:.*/)?'; }
-        else source += '.*';
-      } else source += '[^/]*';
-    } else if (c === '?') source += '[^/]';
-    else if (c === '{') source += '(?:';
-    else if (c === '}') source += ')';
-    else if (c === ',') source += '|';
-    else source += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
-  }
-  const re = new RegExp('^' + source + '$');
-  return path => re.test(pattern.includes('/') ? path : path.slice(path.lastIndexOf('/') + 1));
-};
-parentPort.on('message', data => {
-  if (data.init) {
-    try {
-      query = data.query; mode = data.mode; sensitive = data.case_sensitive;
-      if (mode === 'regex') expression = new RegExp(query, sensitive ? '' : 'i');
-      if (data.path_glob) {
-        glob = compileGlob(data.path_glob);
-      }
-      parentPort.postMessage({ ok: true });
-    } catch { parentPort.postMessage({ error: true }); }
-    return;
-  }
-  if (data.filter_paths) {
-    parentPort.postMessage({ included: data.filter_paths.map(path => !glob || glob(path)) });
-    return;
-  }
-  const matches = []; let truncated = false, next;
-  if (!glob || glob(data.path)) {
-    const match = text => mode === 'regex' ? expression.test(text) : (sensitive ? text : text.toLowerCase()).includes(sensitive ? query : query.toLowerCase());
-    if (mode === 'filename') { if (match(data.path)) matches.push({ line: 0, text: data.path }); }
-    else {
-      const lines = data.text.split('\n');
-      for (let i = data.start || 0; i < lines.length; i++) if (match(lines[i])) {
-        if (matches.length >= data.max) { truncated = true; next = i; break; }
-        if (lines[i].length > 4096) truncated = true;
-        matches.push({ line: i + 1, text: lines[i].slice(0,4096) });
-      }
-    }
-  }
-  parentPort.postMessage({ matches, truncated, next });
-});
-`

@@ -59,6 +59,8 @@ const phases: [string, (d: Daemon) => unknown][] = [
       cleanups.push(() => client.disconnect())
     },
   ],
+  ['debugged programs', stuck((core) => core.debuggerLaunches, 'close')],
+  ['trace recordings', stuck((core) => core.trace, 'stop')],
   ['sessions', stuck((core) => core.execution.live, 'detachAll')],
   ['runs', stuck((core) => core.execution, 'reconcile')],
   [

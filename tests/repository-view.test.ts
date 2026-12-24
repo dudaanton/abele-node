@@ -930,3 +930,24 @@ it('compares the current files with an older branch that has files they no longe
     'stale_revision'
   )
 })
+
+it('shows no added line in the patch of a new empty file', async () => {
+  const s = await setup(),
+    worktree_id = (await s.catalog()).entries[0].worktree_id
+  writeFileSync(join(s.repo, 'empty'), '')
+  writeFileSync(join(s.repo, 'blank'), '\n')
+  const base = await s.request('repository.v1.resolve', { worktree_id, ref: 'HEAD' })
+  const head = (await s.request('repository.v1.observe', { worktree_id })).revision
+  const { comparison_id } = await s.request('repository.v1.compare', { worktree_id, base, head })
+  const patch = async (path: string) => {
+    const { content_id } = await s.request('repository.v1.patch', {
+      worktree_id,
+      comparison_id,
+      path,
+    })
+    const { base64 } = await s.request('repository.v1.content', { worktree_id, content_id })
+    return Buffer.from(base64, 'base64').toString()
+  }
+  expect(await patch('empty')).toBe('--- /dev/null\n+++ "b/empty"\n')
+  expect(await patch('blank')).toBe('--- /dev/null\n+++ "b/blank"\n@@ -0,0 +1,1 @@\n+\n')
+})

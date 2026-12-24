@@ -391,6 +391,9 @@ export async function startDaemon(
     const shutdown = new Shutdown(limitMs)
     // From the start, so that no git write begins now; the resources phase waits for the rest.
     void core?.resources.repositoryGit.stop(shutdown)
+    // Nothing else ends a debugged program: the service manager may leave it holding its port.
+    const programs = core?.debuggerLaunches.close()
+    programs?.catch(() => {})
     let failed: { error: unknown } | undefined
     const phase = async (name: string, share: number, work: () => unknown) => {
       try {
@@ -408,6 +411,8 @@ export async function startDaemon(
     )
     await phase('requests', 0.5, () => Promise.allSettled([...channels]))
     clearTimeout(late)
+    await phase('debugged programs', 0.6, () => programs)
+    await phase('trace recordings', 0.65, () => core?.trace.stop())
     // A restart or an update leaves long-lived sessions running; the next node adopts them.
     // What cannot be confirmed gone stays recorded, and the next start retries it.
     await phase('processes', 0.83, () =>

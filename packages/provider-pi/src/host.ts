@@ -237,6 +237,12 @@ export class PiEventMapper {
         },
       }
     }
+    // The SDK repeats every message of the whole run here. Each one was reported when it ended,
+    // and together they may exceed what one line to the node can carry.
+    if (raw.type === 'agent_end' && Array.isArray(raw.messages)) {
+      const { messages, ...rest } = raw
+      raw = { ...rest, message_count: messages.length }
+    }
     const e = safe(raw)
     if (raw.type === 'model_select')
       return {

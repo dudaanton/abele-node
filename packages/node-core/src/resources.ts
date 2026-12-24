@@ -423,6 +423,13 @@ export class WorkspaceService {
     )
       throw new ChannelError('workspace_dirty')
   }
+  /** Whether a worktree whose removal failed is still all there: registered, bound to its branch
+   * and without a tracked file missing. */
+  async intact(workspace: Workspace) {
+    await this.bound(workspace, true)
+    const status = decodeGit(await this.resources.git.run(workspace.path, { kind: 'status' }))
+    return !status.split('\0').some((entry) => /^.D /.test(entry))
+  }
   async status(p: Params) {
     const workspace = this.get(String(p.workspace_id)),
       project = await this.bound(workspace)
@@ -810,10 +817,20 @@ export class JobService {
         // Shutdown stopped the checkout: the job stays running and the next start reconciles it.
         // It may come before stop(), while requests in flight still hold the shutdown back.
         if (e.code === 'git_interrupted') return
+        let kept = false
+        if (job.kind === 'workspace.remove') {
+          try {
+            kept = await this.resources.workspaces.intact(workspace)
+          } catch (error) {
+            // Asking was interrupted as well: left to the next start, as above.
+            if (error instanceof ChannelError && error.code === 'git_interrupted') return
+          }
+        }
         this.resources.core.transaction(() => {
-          workspace.state = 'needs_attention'
+          // Git refused and touched nothing: the worktree is what it was, and may be asked again.
+          workspace.state = kept ? 'ready' : 'needs_attention'
           this.resources.workspaces.save(workspace)
-          job.state = 'needs_attention'
+          job.state = kept ? 'failed' : 'needs_attention'
           job.error = e.code
           this.save(job)
         })

@@ -11,7 +11,8 @@ import {
   type WorkerReport,
   type ObsidianToolsSnapshot,
 } from '@abele/node-protocol'
-import { canonical, type NodeCore } from './index.js'
+import type { NodeCore } from './index.js'
+import { canonical } from './canonical.js'
 import type { DebuggerToolBridge } from '@abele/provider-contract'
 
 type Params = Record<string, unknown>
@@ -412,6 +413,7 @@ export class DelegationService {
           const d = DelegationSchema.parse(JSON.parse(row.body))
           if (active(d)) this.cancel(d)
         }
+        this.core.permissionsChanged()
         return updated
       })
     }
@@ -805,7 +807,18 @@ export class DelegationService {
       }
       const parsed = WorkerReportSchema.safeParse(report)
       if (!parsed.success) return
-      this.recordReport(session_id, run_id, parsed.data)
+      try {
+        this.recordReport(session_id, run_id, parsed.data)
+      } catch (error) {
+        // Through the tool the agent sees this and corrects itself. A message has nobody to tell,
+        // and its run must not end for it: the first report stands.
+        if (!(error instanceof ChannelError) || error.code !== 'idempotency_mismatch') throw error
+        console.debug('[delegation] Report id repeated with other text, ignored', {
+          delegation_id: row.delegation_id,
+          run_id,
+          report_id: parsed.data.report_id,
+        })
+      }
     } else if (
       !this.core.db
         .prepare(

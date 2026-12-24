@@ -1,3 +1,4 @@
+import { bounded } from './claude-updates.js'
 import type { PlanEntry, SessionCommand, SessionUpdate, ToolContent } from './session-update.js'
 
 /**
@@ -74,6 +75,10 @@ const PLAN: Record<string, PlanEntry['status']> = {
 }
 
 export function codexSessionUpdates(type: string, data: unknown): SessionUpdate[] {
+  return mapCodex(type, data).map(bounded)
+}
+
+function mapCodex(type: string, data: unknown): SessionUpdate[] {
   const d = (data && typeof data === 'object' ? data : {}) as Data
   const item = str(d.item_id)
   switch (type) {

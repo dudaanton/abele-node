@@ -112,6 +112,8 @@ export class DebuggerLaunches {
   private readonly operations = new Map<string, Promise<DebuggerStartResult>>()
   private readonly attachments = new Map<string, Promise<DebuggerStartResult>>()
   private readonly sourceContexts = new WeakMap<LaunchedRun, SourceContext>()
+  private readonly beginning = new Set<Promise<unknown>>()
+  private stopping = false
   constructor(
     private readonly core: NodeCore,
     private readonly profile: LaunchProfile
@@ -338,11 +340,12 @@ export class DebuggerLaunches {
           .prepare('UPDATE debug_launches SET body=? WHERE debug_session_id=?')
           .run(JSON.stringify(recipe), context.recipe!)
         for (const [id, path] of next) context.sources.set(id, path)
+        let proven = false
         for (const source of result.sources) {
           const path = next.get(source.source_id)!
           const digest = digests.get(path)
           if (digest) context.digests.set(path, digest)
-          if (runtime.mapped.has(path)) context.candidates?.delete(path)
+          if (runtime.mapped.has(path)) proven = context.candidates?.delete(path) || proven
           else if (candidates.has(path)) context.candidates?.set(path, candidates.get(path)!)
         }
         const programProven = result.sources.some(
@@ -362,6 +365,14 @@ export class DebuggerLaunches {
                 build_identity: 'matched',
               })
           }
+          // Restored breakpoints with expressions are not sent before their source is proven.
+          if (proven)
+            void this.sessions
+              .get(id)
+              ?.syncBreakpoints()
+              .catch((error) =>
+                console.debug('[debugger] Breakpoints of a loaded source not sent', error)
+              )
         }
         return {
           incarnation: state.incarnation,
@@ -420,7 +431,16 @@ export class DebuggerLaunches {
     }
   }
 
-  private async remember(kind: 'start' | 'attach', params: StartParams | AttachParams) {
+  private remember(kind: 'start' | 'attach', params: StartParams | AttachParams) {
+    if (this.stopping) return Promise.reject(new ChannelError('debugger_stopping'))
+    const work = this.begin(kind, params)
+    // A program started just before the node stops is not among the runs yet.
+    this.beginning.add(work)
+    const ended = () => void this.beginning.delete(work)
+    work.then(ended, ended)
+    return work
+  }
+  private async begin(kind: 'start' | 'attach', params: StartParams | AttachParams) {
     const result =
       kind === 'start'
         ? await this.launch(params as StartParams)
@@ -465,32 +485,70 @@ export class DebuggerLaunches {
       const recipe = JSON.parse(String(row.body))
       const previous = this.sessionRuns.get(p.debug_session_id)
       if (previous) await this.closeRun(previous)
+      const before = new Set(this.runs)
       const result = await this.remember(recipe.kind, recipe.params)
-      if (state.breakpoints.length) {
-        const next = this.core.debugger.snapshot(result.debug_session_id).snapshot
-        const requests = state.breakpoints.flatMap(
-          ({ status, resolved_line, resolved_column, message, ...request }) => {
-            const path = recipe.admitted?.find(
-              (s: { source_id: string }) => s.source_id === request.source_id
-            )?.path
-            const source_id =
-              path === undefined
-                ? request.source_id
-                : result.sources.find((s) => s.path === path)?.source_id
-            return source_id ? [{ ...request, source_id }] : []
-          }
-        )
-        this.core.debugger.patchBreakpoints(
-          result.debug_session_id,
-          next.breakpoint_revision,
-          requests,
-          []
-        )
-        this.restoreRecordPoints(p.debug_session_id, result.debug_session_id, requests)
-        await this.sessions.get(result.debug_session_id)?.syncBreakpoints()
+      try {
+        return await this.restore(p.debug_session_id, state, recipe.admitted ?? [], result)
+      } catch (error) {
+        // A failed restart leaves nothing running: a retry starts from the old session again.
+        // An attachment that was already there belongs to whoever made it.
+        const run = this.sessionRuns.get(result.debug_session_id)
+        if (run && !before.has(run))
+          await this.closeRun(run).catch((failure) =>
+            console.debug('[debugger] Closing a failed restart failed', failure)
+          )
+        throw error
       }
-      return result
     })
+  }
+  /** Gives a restarted run the sources and breakpoints of the session it replaces. */
+  private async restore(
+    from: string,
+    state: DebuggerSnapshot,
+    admitted: DebuggerStartResult['sources'],
+    started: DebuggerStartResult
+  ): Promise<DebuggerStartResult> {
+    if (!state.breakpoints.length) return started
+    const id = started.debug_session_id
+    let result = started
+    let refused: DebuggerAddSourcesResult['refused'] = []
+    // A program without a build on disk, and a source that only its loader compiles, are admitted
+    // the way the owner admitted them the first time: at once, or pending until they are loaded.
+    if (
+      this.core.debugger.snapshot(id).snapshot.target.build_identity !== 'matched' ||
+      admitted.some((source) => !started.sources.some((s) => s.path === source.path))
+    ) {
+      ;({ refused } = await this.addSources({
+        operation_id: randomUUID(),
+        debug_session_id: id,
+        sources: admitted.map((source) => source.path),
+      }))
+      result = { ...started, sources: this.sources(id).sources }
+    }
+    const requests = state.breakpoints.flatMap(
+      ({ status, resolved_line, resolved_column, message, ...request }) => {
+        const path = admitted.find((s) => s.source_id === request.source_id)?.path
+        if (path === undefined) return [request]
+        const source_id = result.sources.find((s) => s.path === path)?.source_id
+        if (source_id) return [{ ...request, source_id }]
+        const code =
+          refused.find((source) => source.path === path)?.code ?? 'debugger_source_unavailable'
+        // The build no longer has this source, so no line of it can be stopped at any more. For
+        // any other reason the program would run past a place it was to stop at.
+        if (code !== 'debugger_source_no_map') throw new ChannelError(code, `${code}: ${path}`)
+        console.debug('[debugger] Breakpoint not restored', { path, code })
+        return []
+      }
+    )
+    this.core.debugger.patchBreakpoints(
+      id,
+      this.core.debugger.snapshot(id).snapshot.breakpoint_revision,
+      requests,
+      []
+    )
+    this.restoreRecordPoints(from, id, requests)
+    await this.sessions.get(id)?.syncBreakpoints()
+    return result
   }
   private restoreRecordPoints(from: string, to: string, breakpoints: { breakpoint_id: string }[]) {
     const ids = new Set(breakpoints.map((point) => point.breakpoint_id))
@@ -844,6 +902,10 @@ export class DebuggerLaunches {
     owned: boolean
   ): Promise<DebuggerStartResult> {
     this.runs.add(run)
+    if (this.stopping) {
+      await this.closeRun(run)
+      throw new ChannelError('debugger_stopping')
+    }
     const unregister: (() => void)[] = []
     const off = run.onSession((session) => {
       const context = this.sourceContexts.get(run)
@@ -989,8 +1051,15 @@ export class DebuggerLaunches {
     return work
   }
 
+  /** Ends every program the node started, also one that is only starting, and lets go of those it
+   * attached to. No other begins from now on. */
   async close() {
-    const outcomes = await Promise.allSettled([...this.runs].map((run) => this.closeRun(run)))
+    this.stopping = true
+    let outcomes = await Promise.allSettled([...this.runs].map((run) => this.closeRun(run)))
+    await Promise.allSettled(this.beginning)
+    outcomes = outcomes.concat(
+      await Promise.allSettled([...this.runs].map((run) => this.closeRun(run)))
+    )
     const failure = outcomes.find((o) => o.status === 'rejected')
     this.attachments.clear()
     if (failure?.status === 'rejected') throw failure.reason

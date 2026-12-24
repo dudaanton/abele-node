@@ -20,7 +20,8 @@ import type {
   ProviderAction as PiAction,
 } from '@abele/provider-contract'
 import { recordProcess, recordedProcess } from '@abele/provider-claude'
-import { canonical, type NodeCore } from './index.js'
+import type { NodeCore } from './index.js'
+import { canonical } from './canonical.js'
 import { missingPiDependencies } from './pi-diagnostics.js'
 import type { ProviderAdapter } from './providers.js'
 import { Shutdown } from './shutdown.js'
@@ -34,10 +35,12 @@ import {
   newCleanupRetry,
   type CleanupRetry,
 } from './cleanup-retry.js'
-import { LiveSessions, type LiveOptions } from './live-sessions.js'
+import { LiveSessions, startedSoon, type LiveOptions } from './live-sessions.js'
 
 type Input = Record<string, string | number | null>
 const actor = { kind: 'node' } as const
+/** A question goes to every device whole; the owner approves exactly what it shows. */
+const PROMPT_BYTES = 128 * 1024
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 type ActiveRun = {
   run_id: string
@@ -62,6 +65,7 @@ export class ProviderSessions {
     )
   }
   private stopping = false
+  private startError?: { error: unknown }
   /** Long-lived processes for owner sessions; delegated work stays one process per message. */
   readonly live: LiveSessions
   constructor(
@@ -350,6 +354,8 @@ export class ProviderSessions {
       .all() as Input[]) {
       const session_id = String(input.session_id)
       if (this.core.workspaceProvisioning(session_id)) continue
+      // A start under way finds out and reports it itself.
+      if (this.active.get(session_id)?.starting) continue
       const path = this.core.resources.targets.pathForSession(session_id)
       if (path && !existsSync(path))
         this.core.transaction(() => {
@@ -434,6 +440,8 @@ export class ProviderSessions {
     const rows = this.core.db
       .prepare("SELECT * FROM inputs WHERE state IN ('accepted','queued') ORDER BY ordinal")
       .all() as Input[]
+    const begun: Promise<void>[] = [],
+      admissions: Promise<void>[] = []
     for (const input of rows) {
       if (
         this.stopping ||
@@ -456,319 +464,354 @@ export class ProviderSessions {
       )
         continue
       // Reserve worker ownership before any asynchronous validation; no two drain calls can select it.
-      const run_id = randomUUID()
-      const slot: ActiveRun = { run_id, starting: true }
+      const slot: ActiveRun = { run_id: randomUUID(), starting: true }
       this.active.set(session.session_id, slot)
+      admissions.push(
+        new Promise((admitted) => {
+          // Never rejects: an error a start could not record itself fails the next pass instead.
+          begun.push(
+            this.start(input, session, adapter, slot, admitted)
+              .catch((error: unknown) => {
+                this.startError ??= { error }
+              })
+              .finally(admitted)
+          )
+        })
+      )
+    }
+    // The node's own checks belong to this pass; how long a provider takes to start does not.
+    await Promise.all(admissions)
+    await startedSoon(begun)
+    const failed = this.startError
+    this.startError = undefined
+    if (failed) throw failed.error
+  }
+  /** One bounded run, from its admission to a provider that runs it. A slow one goes on by itself:
+   * its slot keeps the session, and the messages of every other chat are delivered meanwhile. */
+  private async start(
+    input: Input,
+    session: ReturnType<NodeCore['session']>,
+    adapter: ProviderAdapter,
+    slot: ActiveRun,
+    admitted: () => void
+  ) {
+    const { run_id } = slot
+    try {
+      const toolPermissions = this.assertPermissionPolicy(session.session_id)
+      const expected = (
+        JSON.parse(String(input.body)) as { expected_target?: ExpectedExecutionTarget }
+      ).expected_target
+      this.core.checkExecution(String(input.principal_id), session.session_id, expected)
+      const executionTarget = await this.core.resources.targets.runtime(session.session_id)
+      const project = executionTarget.project
+      if (!this.core.resources.targets.canLease(executionTarget, session.session_id)) {
+        this.active.delete(session.session_id)
+        return
+      }
+      if (project.trust !== 'trusted') throw new ChannelError('project_untrusted')
+      const releaseAdmission = tryRunAdmission(this.core.stateDir)
+      if (!releaseAdmission) {
+        this.active.delete(session.session_id)
+        return
+      }
+      let useRepositoryPermissions = false
       try {
-        const toolPermissions = this.assertPermissionPolicy(session.session_id)
-        const expected = (
-          JSON.parse(String(input.body)) as { expected_target?: ExpectedExecutionTarget }
-        ).expected_target
-        this.core.checkExecution(String(input.principal_id), session.session_id, expected)
-        const executionTarget = await this.core.resources.targets.runtime(session.session_id)
-        const project = executionTarget.project
-        if (!this.core.resources.targets.canLease(executionTarget, session.session_id)) {
-          this.active.delete(session.session_id)
-          continue
-        }
-        if (project.trust !== 'trusted') throw new ChannelError('project_untrusted')
-        const releaseAdmission = tryRunAdmission(this.core.stateDir)
-        if (!releaseAdmission) {
+        if (this.stopping || updateInProgress(this.core.stateDir, true)) {
           this.active.delete(session.session_id)
           return
         }
-        let useRepositoryPermissions = false
-        try {
-          if (this.stopping || updateInProgress(this.core.stateDir, true)) {
-            this.active.delete(session.session_id)
-            return
-          }
-          // Recheck cancellation and principal after async filesystem checks, before durable dispatch.
-          const current = this.core.db
-            .prepare('SELECT * FROM inputs WHERE input_id=?')
-            .get(String(input.input_id)) as Input
-          if (!['accepted', 'queued'].includes(String(current.state))) {
-            this.active.delete(session.session_id)
-            continue
-          }
-          this.core.transaction(() => {
-            const currentProject = this.core.resources.projects.get(project.project_id)
-            if (currentProject.trust !== 'trusted') throw new ChannelError('project_untrusted')
-            useRepositoryPermissions = currentProject.use_repository_claude_permissions
-            this.core.checkExecution(String(input.principal_id), session.session_id, expected)
-            if (!this.core.resources.targets.lease(executionTarget, session.session_id, run_id))
-              throw new ChannelError('resource_busy')
-            input.run_id = run_id
-            this.core.db
-              .prepare('UPDATE inputs SET run_id=? WHERE input_id=?')
-              .run(run_id, String(input.input_id))
-            this.core.transition(input, 'dispatching')
-            this.core.db
-              .prepare("INSERT INTO provider_runs(run_id,session_id,state) VALUES(?,?,'active')")
-              .run(run_id, session.session_id)
-            this.core.append(session.session_id, 'run.started', actor, {
-              run_id,
-              input_id: input.input_id,
-              configuration: adapter.configurationForTurn({
-                permission_mode: toolPermissions.permission_mode,
-                use_repository_claude_permissions: useRepositoryPermissions,
-              }),
-              native_session_id: session.native_session_id ?? null,
-            })
-          })
-        } finally {
-          releaseAdmission()
+        // Recheck cancellation and principal after async filesystem checks, before durable dispatch.
+        const current = this.core.db
+          .prepare('SELECT * FROM inputs WHERE input_id=?')
+          .get(String(input.input_id)) as Input
+        if (!['accepted', 'queued'].includes(String(current.state))) {
+          this.active.delete(session.session_id)
+          return
         }
-        if (
-          session.provider === 'codex' &&
-          !session.native_session_id &&
+        this.core.transaction(() => {
+          const currentProject = this.core.resources.projects.get(project.project_id)
+          if (currentProject.trust !== 'trusted') throw new ChannelError('project_untrusted')
+          useRepositoryPermissions = currentProject.use_repository_claude_permissions
+          this.core.checkExecution(String(input.principal_id), session.session_id, expected)
+          if (!this.core.resources.targets.lease(executionTarget, session.session_id, run_id))
+            throw new ChannelError('resource_busy')
+          input.run_id = run_id
           this.core.db
-            .prepare('SELECT 1 FROM provider_runs WHERE session_id=? AND run_id<>?')
-            .get(session.session_id, run_id)
-        )
-          throw new Error('codex_native_binding_missing')
-        const body = JSON.parse(String(input.body)) as { text: string }
-
-        if (this.core.debugger.enabled && ['claude', 'pi'].includes(session.provider)) {
-          slot.debugger = new DebuggerRunBinding(this.core, {
-            authority: this.core.authority.forInstallation(String(input.principal_id)),
+            .prepare('UPDATE inputs SET run_id=? WHERE input_id=?')
+            .run(run_id, String(input.input_id))
+          this.core.transition(input, 'dispatching')
+          this.core.db
+            .prepare("INSERT INTO provider_runs(run_id,session_id,state) VALUES(?,?,'active')")
+            .run(run_id, session.session_id)
+          this.core.append(session.session_id, 'run.started', actor, {
             run_id,
-            conversation_id: session.session_id,
-            workspace_id: session.workspace_id ?? null,
-            active: () => {
-              const current = this.core.db
-                .prepare('SELECT state FROM inputs WHERE input_id=?')
-                .get(String(input.input_id))
-              return (
-                !this.stopping &&
-                !!current &&
-                ['dispatching', 'delivered'].includes(String(current.state))
-              )
-            },
+            input_id: input.input_id,
+            configuration: adapter.configurationForTurn({
+              permission_mode: toolPermissions.permission_mode,
+              use_repository_claude_permissions: useRepositoryPermissions,
+            }),
+            native_session_id: session.native_session_id ?? null,
           })
-        }
-        if (this.core.resources.targets.bound(session.session_id)) {
-          slot.debugger = new RunTargetTools(
-            this.core,
-            this.core.authority.forInstallation(String(input.principal_id)),
-            session.session_id,
-            run_id,
-            () => {
-              const current = this.core.db
-                .prepare('SELECT state FROM inputs WHERE input_id=?')
-                .get(String(input.input_id)) as { state: string } | undefined
-              return (
-                !this.stopping &&
-                this.active.get(session.session_id) === slot &&
-                !!current &&
-                ['dispatching', 'delivered'].includes(current.state)
-              )
-            },
-            slot.debugger
+        })
+      } finally {
+        releaseAdmission()
+      }
+      if (
+        session.provider === 'codex' &&
+        !session.native_session_id &&
+        this.core.db
+          .prepare(
+            // An earlier run may have made a thread nobody recorded. The process folder and the
+            // process are recorded before anything is asked of Codex, so a run with neither ended
+            // in the node's own checks and made none.
+            "SELECT 1 FROM provider_runs WHERE session_id=? AND run_id<>? AND (ipc_path IS NOT NULL OR processes<>'[]')"
           )
-        }
-        if (session.provider !== 'claude')
-          slot.debugger = new LspTools(
-            this.core,
-            session.session_id,
-            String(input.principal_id),
-            () =>
-              !this.stopping &&
-              !!this.core.db
-                .prepare("SELECT 1 FROM provider_runs WHERE run_id=? AND state='active'")
-                .get(run_id),
-            slot.debugger
-          )
+          .get(session.session_id, run_id)
+      )
+        throw new Error('codex_native_binding_missing')
+      const body = JSON.parse(String(input.body)) as { text: string }
 
-        if (this.core.obsidianTools.configured(session.session_id))
-          slot.debugger = this.core.obsidianTools.bridge(
-            this.core.authority.forInstallation(String(input.principal_id)),
-            session.session_id,
-            run_id,
-            () =>
+      if (this.core.debugger.enabled && ['claude', 'pi'].includes(session.provider)) {
+        slot.debugger = new DebuggerRunBinding(this.core, {
+          authority: this.core.authority.forInstallation(String(input.principal_id)),
+          run_id,
+          conversation_id: session.session_id,
+          workspace_id: session.workspace_id ?? null,
+          active: () => {
+            const current = this.core.db
+              .prepare('SELECT state FROM inputs WHERE input_id=?')
+              .get(String(input.input_id))
+            return (
+              !this.stopping &&
+              !!current &&
+              ['dispatching', 'delivered'].includes(String(current.state))
+            )
+          },
+        })
+      }
+      if (this.core.resources.targets.bound(session.session_id)) {
+        slot.debugger = new RunTargetTools(
+          this.core,
+          this.core.authority.forInstallation(String(input.principal_id)),
+          session.session_id,
+          run_id,
+          () => {
+            const current = this.core.db
+              .prepare('SELECT state FROM inputs WHERE input_id=?')
+              .get(String(input.input_id)) as { state: string } | undefined
+            return (
               !this.stopping &&
               this.active.get(session.session_id) === slot &&
-              !!this.core.db
-                .prepare(
-                  "SELECT 1 FROM inputs WHERE input_id=? AND state IN ('dispatching','delivered')"
-                )
-                .get(String(input.input_id)),
-            slot.debugger
-          )
-        if (session.provider === 'pi' && this.core.delegations.isActive(session.session_id))
-          slot.debugger = this.core.delegations
-            .reporter(session.session_id, run_id)
-            .bridge(slot.debugger)
-        slot.run = await adapter.startTurn(
-          {
-            session_id: session.session_id,
-            run_id,
-            cwd: executionTarget.path,
-            text: this.core.delegations.turnText(session.session_id, body.text),
-            durable_permissions: this.core.delegations.isActive(session.session_id),
-            permission_mode: toolPermissions.permission_mode,
-            codex_network_enabled: project.codex_network_enabled,
-            ...(session.provider === 'codex' ? { effort: session.settings?.effort } : {}),
-            native_session_id: session.native_session_id,
-            native_session_file: session.native_session_file,
-            ...(session.provider === 'codex' && session.native_session_id
-              ? { native_binding: this.codexBinding(session.session_id) }
-              : {}),
-            use_repository_claude_permissions: useRepositoryPermissions,
-          },
-          {
-            ...(slot.debugger ? { debugger: slot.debugger } : {}),
-            processes: (evidence) => this.persistProcesses(run_id, evidence),
-            reaped: (leader) =>
-              this.core.transaction(() => {
-                const row = this.core.db
-                  .prepare('SELECT processes FROM provider_runs WHERE run_id=?')
-                  .get(run_id) as { processes: string }
-                const remaining = (JSON.parse(row.processes) as ProcessIdentity[]).filter(
-                  (p) => p.group !== leader.group
-                )
-                this.core.db
-                  .prepare('UPDATE provider_runs SET processes=? WHERE run_id=?')
-                  .run(JSON.stringify(remaining), run_id)
-                this.core.append(session.session_id, 'pi.process.group_reaped', actor, {
-                  run_id,
-                  group: leader.group,
-                })
-              }),
-            ipc: (directory) =>
-              this.core.transaction(() =>
-                this.core.db
-                  .prepare('UPDATE provider_runs SET ipc_path=? WHERE run_id=?')
-                  .run(directory, run_id)
-              ),
-            event: (event) => this.record(input, event),
-            report: (report) =>
-              this.core.delegations.reporter(session.session_id, run_id).report(report),
-            permission: (action, signal) => this.permission(input, action, signal),
-            question: (action, signal) => this.permission(input, action, signal),
-          }
-        )
-        if (this.stopping || this.core.ownerStopRefusal(session.session_id))
-          await slot.run.interrupt()
-        slot.completion = slot.run.done
-          .then((result) => {
-            slot.debugger?.close()
-            this.core.debuggerControl.settleRun(run_id)
-            this.core.transaction(() => {
-              const current = this.core.db
-                .prepare('SELECT * FROM inputs WHERE input_id=?')
-                .get(String(input.input_id)) as Input
-              // An interrupt is already unknown and must never be upgraded by a late terminal record.
-              if (['dispatching', 'delivered'].includes(String(current.state))) {
-                const success =
-                  !result.reason &&
-                  result.result?.subtype === 'success' &&
-                  result.result?.is_error !== true
-                const state = success
-                  ? 'completed'
-                  : result.result && !result.reason
-                    ? 'failed'
-                    : 'delivery_unknown'
-                this.core.transition(current, state)
-                this.core.append(
-                  session.session_id,
-                  success ? 'run.completed' : state === 'failed' ? 'run.failed' : 'run.interrupted',
-                  actor,
-                  {
-                    run_id,
-                    outcome: success ? 'success' : state === 'failed' ? 'failed' : 'unknown',
-                    reason:
-                      result.reason ??
-                      (result.result?.is_error === true
-                        ? (result.result.terminal_reason ?? 'provider_error')
-                        : success
-                          ? null
-                          : (result.result?.subtype ?? null)),
-                  }
-                )
-              }
-              this.core.append(session.session_id, 'input.reply', actor, {
-                input_id: String(input.input_id),
-                run_id,
-                turn_id: run_id,
-                outcome:
-                  current.state === 'completed'
-                    ? 'success'
-                    : current.state === 'failed'
-                      ? 'failed'
-                      : 'interrupted',
-                final_reply: this.finalReply(session.session_id, run_id),
-              })
-              void this.core.resources.lsp.afterEdit(session.session_id)
-              this.invalidate(run_id)
-              if (result.reason === 'process_cleanup_unconfirmed') slot.terminal = true
-              else
-                this.core.db
-                  .prepare("UPDATE provider_runs SET state='settled' WHERE run_id=?")
-                  .run(run_id)
-              if (result.reason !== 'process_cleanup_unconfirmed')
-                this.core.resources.targets.settle(session.session_id, run_id)
-            })
-            if (
-              result.reason !== 'process_cleanup_unconfirmed' &&
-              this.active.get(session.session_id) === slot
+              !!current &&
+              ['dispatching', 'delivered'].includes(current.state)
             )
-              this.active.delete(session.session_id)
-          })
-          .catch(() => {
-            this.stopping = true
-          })
-      } catch (error) {
-        try {
+          },
+          slot.debugger
+        )
+      }
+      if (session.provider !== 'claude')
+        slot.debugger = new LspTools(
+          this.core,
+          session.session_id,
+          String(input.principal_id),
+          () =>
+            !this.stopping &&
+            !!this.core.db
+              .prepare("SELECT 1 FROM provider_runs WHERE run_id=? AND state='active'")
+              .get(run_id),
+          slot.debugger
+        )
+
+      if (this.core.obsidianTools.configured(session.session_id))
+        slot.debugger = this.core.obsidianTools.bridge(
+          this.core.authority.forInstallation(String(input.principal_id)),
+          session.session_id,
+          run_id,
+          () =>
+            !this.stopping &&
+            this.active.get(session.session_id) === slot &&
+            !!this.core.db
+              .prepare(
+                "SELECT 1 FROM inputs WHERE input_id=? AND state IN ('dispatching','delivered')"
+              )
+              .get(String(input.input_id)),
+          slot.debugger
+        )
+      if (session.provider === 'pi' && this.core.delegations.isActive(session.session_id))
+        slot.debugger = this.core.delegations
+          .reporter(session.session_id, run_id)
+          .bridge(slot.debugger)
+      const starting = adapter.startTurn(
+        {
+          session_id: session.session_id,
+          run_id,
+          cwd: executionTarget.path,
+          text: this.core.delegations.turnText(session.session_id, body.text),
+          durable_permissions: this.core.delegations.isActive(session.session_id),
+          permission_mode: toolPermissions.permission_mode,
+          codex_network_enabled: project.codex_network_enabled,
+          ...(session.provider === 'codex' ? { effort: session.settings?.effort } : {}),
+          native_session_id: session.native_session_id,
+          native_session_file: session.native_session_file,
+          ...(session.provider === 'codex' && session.native_session_id
+            ? { native_binding: this.codexBinding(session.session_id) }
+            : {}),
+          use_repository_claude_permissions: useRepositoryPermissions,
+        },
+        {
+          ...(slot.debugger ? { debugger: slot.debugger } : {}),
+          processes: (evidence) => this.persistProcesses(run_id, evidence),
+          reaped: (leader) =>
+            this.core.transaction(() => {
+              const row = this.core.db
+                .prepare('SELECT processes FROM provider_runs WHERE run_id=?')
+                .get(run_id) as { processes: string }
+              const remaining = (JSON.parse(row.processes) as ProcessIdentity[]).filter(
+                (p) => p.group !== leader.group
+              )
+              this.core.db
+                .prepare('UPDATE provider_runs SET processes=? WHERE run_id=?')
+                .run(JSON.stringify(remaining), run_id)
+              this.core.append(session.session_id, 'pi.process.group_reaped', actor, {
+                run_id,
+                group: leader.group,
+              })
+            }),
+          ipc: (directory) =>
+            this.core.transaction(() =>
+              this.core.db
+                .prepare('UPDATE provider_runs SET ipc_path=? WHERE run_id=?')
+                .run(directory, run_id)
+            ),
+          event: (event) => this.record(input, event),
+          report: (report) =>
+            this.core.delegations.reporter(session.session_id, run_id).report(report),
+          permission: (action, signal) => this.permission(input, action, signal),
+          question: (action, signal) => this.permission(input, action, signal),
+        }
+      )
+      admitted()
+      slot.run = await starting
+      if (this.stopping || this.core.ownerStopRefusal(session.session_id))
+        await slot.run.interrupt()
+      slot.completion = slot.run.done
+        .then((result) => {
           slot.debugger?.close()
           this.core.debuggerControl.settleRun(run_id)
-        } catch {
-          this.stopping = true
-        }
-        let cleaned = false
-        try {
-          const persisted = this.core.db
-            .prepare('SELECT processes,ipc_path FROM provider_runs WHERE run_id=?')
-            .get(run_id) as { processes: string; ipc_path: string | null } | undefined
-          cleaned = true
-          if (persisted) {
-            try {
-              await adapter.reconcile(
-                JSON.parse(persisted.processes).map(recordedProcess),
-                persisted.ipc_path ?? undefined
-              )
-            } catch {
-              cleaned = false
-              slot.terminal = true
-            }
-          }
           this.core.transaction(() => {
             const current = this.core.db
               .prepare('SELECT * FROM inputs WHERE input_id=?')
               .get(String(input.input_id)) as Input
-            if (['accepted', 'queued', 'dispatching'].includes(String(current.state)))
-              this.core.transition(current, current.run_id ? 'delivery_unknown' : 'failed')
-            this.admissionFailed(
-              session.session_id,
-              String(input.input_id),
+            // An interrupt is already unknown and must never be upgraded by a late terminal record.
+            if (['dispatching', 'delivered'].includes(String(current.state))) {
+              const success =
+                !result.reason &&
+                result.result?.subtype === 'success' &&
+                result.result?.is_error !== true
+              const state = success
+                ? 'completed'
+                : result.result && !result.reason
+                  ? 'failed'
+                  : 'delivery_unknown'
+              this.core.transition(current, state)
+              this.core.append(
+                session.session_id,
+                success ? 'run.completed' : state === 'failed' ? 'run.failed' : 'run.interrupted',
+                actor,
+                {
+                  run_id,
+                  outcome: success ? 'success' : state === 'failed' ? 'failed' : 'unknown',
+                  reason:
+                    result.reason ??
+                    (result.result?.is_error === true
+                      ? (result.result.terminal_reason ?? 'provider_error')
+                      : success
+                        ? null
+                        : (result.result?.subtype ?? null)),
+                }
+              )
+            }
+            this.core.append(session.session_id, 'input.reply', actor, {
+              input_id: String(input.input_id),
               run_id,
-              error instanceof Error ? error.message : 'provider_failed',
-              input.run_id ? 'unknown' : 'not_dispatched'
-            )
+              turn_id: run_id,
+              outcome:
+                current.state === 'completed'
+                  ? 'success'
+                  : current.state === 'failed'
+                    ? 'failed'
+                    : 'interrupted',
+              final_reply: this.finalReply(session.session_id, run_id),
+            })
+            void this.core.resources.lsp.afterEdit(session.session_id)
             this.invalidate(run_id)
-            if (persisted && cleaned)
+            if (result.reason === 'process_cleanup_unconfirmed') slot.terminal = true
+            else
               this.core.db
                 .prepare("UPDATE provider_runs SET state='settled' WHERE run_id=?")
                 .run(run_id)
-            if (cleaned) this.core.resources.targets.settle(session.session_id, run_id)
+            if (result.reason !== 'process_cleanup_unconfirmed')
+              this.core.resources.targets.settle(session.session_id, run_id)
           })
-        } finally {
-          if (cleaned && this.active.get(session.session_id) === slot)
+          if (
+            result.reason !== 'process_cleanup_unconfirmed' &&
+            this.active.get(session.session_id) === slot
+          )
             this.active.delete(session.session_id)
-        }
-      } finally {
-        slot.starting = false
+        })
+        .catch(() => {
+          this.stopping = true
+        })
+    } catch (error) {
+      try {
+        slot.debugger?.close()
+        this.core.debuggerControl.settleRun(run_id)
+      } catch {
+        this.stopping = true
       }
+      let cleaned = false
+      try {
+        const persisted = this.core.db
+          .prepare('SELECT processes,ipc_path FROM provider_runs WHERE run_id=?')
+          .get(run_id) as { processes: string; ipc_path: string | null } | undefined
+        cleaned = true
+        if (persisted) {
+          try {
+            await adapter.reconcile(
+              JSON.parse(persisted.processes).map(recordedProcess),
+              persisted.ipc_path ?? undefined
+            )
+          } catch {
+            cleaned = false
+            slot.terminal = true
+          }
+        }
+        this.core.transaction(() => {
+          const current = this.core.db
+            .prepare('SELECT * FROM inputs WHERE input_id=?')
+            .get(String(input.input_id)) as Input
+          if (['accepted', 'queued', 'dispatching'].includes(String(current.state)))
+            this.core.transition(current, current.run_id ? 'delivery_unknown' : 'failed')
+          this.admissionFailed(
+            session.session_id,
+            String(input.input_id),
+            run_id,
+            error instanceof Error ? error.message : 'provider_failed',
+            input.run_id ? 'unknown' : 'not_dispatched'
+          )
+          this.invalidate(run_id)
+          if (persisted && cleaned)
+            this.core.db
+              .prepare("UPDATE provider_runs SET state='settled' WHERE run_id=?")
+              .run(run_id)
+          if (cleaned) this.core.resources.targets.settle(session.session_id, run_id)
+        })
+      } finally {
+        if (cleaned && this.active.get(session.session_id) === slot)
+          this.active.delete(session.session_id)
+      }
+    } finally {
+      slot.starting = false
     }
   }
   /** Inside a transaction: the exact thread, workspace, policy and model a Codex session runs under. */
@@ -791,13 +834,16 @@ export class ProviderSessions {
       previous &&
       (previous.thread_id !== thread_id ||
         previous.workspace_path !== binding.workspace_path ||
-        previous.policy_fingerprint !== binding.policy_fingerprint ||
+        // A thread keeps its policy, or the adapter checked exactly this record against it.
+        ![binding.policy_fingerprint, binding.resumed_policy_fingerprint].includes(
+          previous.policy_fingerprint
+        ) ||
         previous.model !== binding.model)
     )
       throw new Error('codex_native_binding_mismatch')
     this.core.db
       .prepare(
-        'INSERT INTO codex_thread_bindings(session_id,thread_id,workspace_path,policy_fingerprint,model) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING'
+        'INSERT INTO codex_thread_bindings(session_id,thread_id,workspace_path,policy_fingerprint,model) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET policy_fingerprint=excluded.policy_fingerprint'
       )
       .run(session_id, thread_id, binding.workspace_path, binding.policy_fingerprint, binding.model)
   }
@@ -1085,7 +1131,8 @@ export class ProviderSessions {
       .digest('hex')
     let prompt!: Prompt
     const reservation_id = randomUUID()
-    let reserved = false
+    let reserved = false,
+      oversized = false
     this.core.transaction(() => {
       if (!owner.active()) throw new ChannelError('stale_revision')
       this.core.checkExecution(owner.principal, session_id)
@@ -1125,7 +1172,24 @@ export class ProviderSessions {
           ...Object.fromEntries(Object.entries(action).filter(([key]) => key !== 'ttl_ms')),
         })
       const bytes = Buffer.byteLength(JSON.stringify(prompt))
-      if (bytes > 128 * 1024) throw new ChannelError('record_too_large')
+      if (bytes > PROMPT_BYTES) {
+        // Kept, unlike the refusal itself: otherwise nobody learns why the agent was denied.
+        oversized = true
+        const { tool_name, input } = action
+        const path = [input.file_path, input.path, input.notebook_path].find(
+          (value) => typeof value === 'string'
+        ) as string | undefined
+        this.core.append(session_id, 'session.update', actor, {
+          run_id,
+          update: {
+            kind: 'notice',
+            level: 'warning',
+            code: 'approval_too_large',
+            text: `${tool_name.slice(0, 128)}${path ? ` of ${path.slice(0, 1024)}` : ''} was denied without asking you: the request takes ${Math.ceil(bytes / 1024)} KB and a question can show at most ${PROMPT_BYTES / 1024} KB. Ask the agent to do it in smaller steps.`,
+          },
+        })
+        return
+      }
       if (!this.core.db.prepare('SELECT 1 FROM prompts WHERE prompt_id=?').get(prompt.prompt_id)) {
         this.core.db
           .prepare('INSERT INTO prompts VALUES(?,?,?,?)')
@@ -1147,6 +1211,7 @@ export class ProviderSessions {
       )
         prompt = this.core.resolvePrompt(prompt, 'resolved', 'allow', null)
     })
+    if (oversized) throw new ChannelError('record_too_large')
     if (!reserved) return { choice: 'deny' as const, delivered: () => false }
     for (;;) {
       prompt = this.core.prompt(prompt.prompt_id)

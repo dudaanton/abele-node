@@ -22,7 +22,7 @@ import { appendFile, mkdir, writeFile, rename } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import type { TraceRunResult } from '@abele/node-protocol'
 import { ChannelError } from '@abele/channel-protocol'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { gunzipSync, gzipSync, gzip } from 'node:zlib'
 import { briefOf, formatOf, TRACE_PARSE_LIMIT, type TraceFormat } from './values.js'
 
@@ -334,6 +334,8 @@ export class TraceStore {
     string,
     { ino: number; size: number; mtime: number; rows: TraceStoredStep[] }
   >()
+  /** The runs being written now, for a reader in a worker: they are written in another thread. */
+  recording?: ReadonlySet<string>
   constructor(readonly root: string) {}
 
   large(id: string) {
@@ -392,7 +394,10 @@ export class TraceStore {
     return new Promise((resolve, reject) => {
       const seq = ++this.sequence
       this.pending.set(seq, { resolve, reject })
-      this.worker!.postMessage({ seq, operation, params })
+      const recording = [...writing.keys()]
+        .map((dir) => basename(dir))
+        .filter((id) => writing.has(join(this.root, id)))
+      this.worker!.postMessage({ seq, operation, params, recording })
     })
   }
   async close() {
@@ -491,8 +496,12 @@ export class TraceStore {
   private meta(id: string): TraceRunMeta {
     const dir = this.dir(id)
     const meta = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as TraceRunMeta
-    // A run still marked as recording counts its steps from the timeline itself.
-    if (meta.state === 'recording') meta.steps = this.timeline(id).length
+    if (meta.state === 'recording') {
+      // A run still marked as recording counts its steps from the timeline itself.
+      meta.steps = this.timeline(id).length
+      // Nobody writes it: the node that did was killed.
+      if (!(this.recording ? this.recording.has(id) : writing.has(dir))) meta.state = 'cut'
+    }
     return meta
   }
 

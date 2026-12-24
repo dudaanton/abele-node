@@ -1,4 +1,12 @@
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -131,6 +139,29 @@ describe('a run on disk', () => {
     appendFileSync(join(root, run.id, 'timeline.jsonl'), '{"id":"t0002","kin')
     expect(store.read(run.id).steps).toHaveLength(1)
     expect(store.list()[0]).toMatchObject({ id: run.id, state: 'recording' })
+  })
+
+  it.each([1, 3000])('reads a run whose node was killed as cut, with %i steps', async (steps) => {
+    const root = scratch(),
+      left = scratch()
+    const run = new TraceStore(root).create({ session: 'debug-1', started, points: [] })
+    for (let i = 0; i < steps; i++) run.append({ kind: 'probe', label: 'one', at: 1, values: [] })
+    // What is on disk at that moment is all the next node has: nobody writes the copy.
+    cpSync(root, left, { recursive: true })
+    for (const [folder, state] of [
+      [root, 'recording'],
+      [left, 'cut'],
+    ] as const) {
+      const store = new TraceStore(folder)
+      expect(store.large(run.id)).toBe(steps > 1)
+      expect(store.list()).toMatchObject([{ id: run.id, state, steps }])
+      expect(store.read(run.id).run.state).toBe(state)
+      // A large timeline is read by a worker, which writes no run itself.
+      expect(await store.readOperation('list', {})).toMatchObject([{ id: run.id, state, steps }])
+      expect((await store.page(run.id, 0, 1)).run.state).toBe(state)
+      await store.close()
+    }
+    run.close('done', 1)
   })
 
   it('lists the newest run first, renames and deletes a run with its files', () => {

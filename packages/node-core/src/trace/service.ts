@@ -119,8 +119,12 @@ export class TraceService {
   attach(session: DapSession) {
     return this.recorder.attach(session)
   }
+  /** Ends every recording and waits until each is on disk. */
+  async stop() {
+    await this.recorder.close()
+  }
   close() {
-    this.recorder.close()
+    void this.recorder.close()
     for (const store of this.stores.values()) void store.close()
   }
 

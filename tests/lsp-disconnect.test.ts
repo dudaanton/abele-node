@@ -98,6 +98,7 @@ it.each(['socket', 'heartbeat', 'revocation'] as const)(
         signal: AbortSignal
       ) => lsp.request(context, method, raw, signal),
       checkPublication: () => {},
+      subscribePublications: () => () => {},
     } as unknown as NodeCore
     const closed = vi.fn(async () => {
       incoming.end()

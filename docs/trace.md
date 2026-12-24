@@ -146,7 +146,8 @@ returns to the default).
 
 A value of 256 bytes or less is kept in its step. The same content taken twice is one file, which
 is also how a step says a value is the same as the last time. A run is `recording` while it is
-written, `done` when the program ended or was detached and `cut` when the connection was lost. A
+written, `done` when the program ended or was detached and `cut` when the connection was lost
+or the node ended before it could close the run. A
 line cut by a crash at the end of the timeline is skipped; everything before it stays readable. A
 run being recorded cannot be deleted.
 

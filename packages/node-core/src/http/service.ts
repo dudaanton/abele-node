@@ -13,7 +13,7 @@ import {
 import type { NodeCore } from '../index.js'
 import { applicationListeners } from '../debugger/programs.js'
 import type { TraceChain } from '../trace/recorder.js'
-import { masker, sendRequest, MASK, DEFAULT_TIMEOUT_MS } from './send.js'
+import { carriesBody, masker, sendRequest, MASK, DEFAULT_TIMEOUT_MS } from './send.js'
 import { HttpStore, newSendId, type HttpSendRecord } from './store.js'
 
 /** The start of a body that travels with an answer; the rest is read in pages of this size. */
@@ -51,6 +51,8 @@ const environmentAnswer = (
 
 interface InFlight {
   project: string
+  /** The saved request it is a send of, by its name now: its history follows a rename. */
+  request?: string
   summary: HttpSendSummary
   outcome: HttpOutcomeDoc
   transportOutcome?: HttpOutcomeDoc
@@ -127,6 +129,9 @@ export class HttpService {
           create: p.create,
           revision: p.revision,
         })
+        if (p.from && p.from !== id)
+          for (const sent of this.sends.values())
+            if (sent.project === p.project_id && sent.request === p.from) sent.request = id
         return { id, ...(p.with_revision || p.revision ? { revision } : {}) }
       }
       case 'http.v1.request.delete':
@@ -188,7 +193,11 @@ export class HttpService {
         key: h.key,
         value: SENSITIVE.test(h.key) && p.secrets.length ? maskWhole(mask, h.value) : mask(h.value),
       })),
-      ...(p.body !== undefined ? { body: mask(p.body) } : {}),
+      // What is kept is what goes out.
+      ...(p.body !== undefined && carriesBody(p.method) ? { body: mask(p.body) } : {}),
+      ...(p.body && !carriesBody(p.method)
+        ? { note: `The body was not sent: a ${p.method} request goes without one.` }
+        : {}),
     }
     const summary: HttpSendSummary = {
       id,
@@ -202,6 +211,7 @@ export class HttpService {
     let transportSettled!: () => void
     const entry: InFlight = {
       project: p.project_id,
+      ...(p.request_id ? { request: p.request_id } : {}),
       summary,
       outcome: { state: 'sending' },
       abort,
@@ -295,7 +305,7 @@ export class HttpService {
               : { unknown: { reason: outcome.reason, after_ms: outcome.after_ms } }),
         }
         try {
-          store.keep(p.request_id, record, body)
+          store.keep(entry.request, record, body)
         } catch (error) {
           console.debug('[http] Send not kept', error)
         }

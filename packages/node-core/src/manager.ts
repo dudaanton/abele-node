@@ -4,13 +4,15 @@ import { existsSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
+import { processSnapshots, type ProcessSnapshot } from '@abele/provider-claude'
 import {
   PromptSchema,
   type Prompt,
   type CommandRunRequest,
   type GitIntegrateRequest,
 } from '@abele/node-protocol'
-import { canonical, type NodeCore } from './index.js'
+import type { NodeCore } from './index.js'
+import { canonical } from './canonical.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { wireFingerprint } from './filesystem-identity.js'
 
@@ -73,6 +75,18 @@ const terminal = (run: Run) => !['pending_approval', 'running'].includes(run.sta
 // Deliberately do not inherit daemon credentials, provider tokens, NODE_OPTIONS or GIT_*.
 const ENV =
   /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|TERM|COLORTERM|CI|NO_COLOR)$/
+
+/** How long output still in the pipes of a command that ended is waited for. */
+const OUTPUT_GRACE_MS = 1000
+/** Zombies count as alive here: only a process snapshot tells them apart. */
+function groupAlive(pid: number) {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
 
 /** Exact approval-backed effects, with durable receipts and no replay of interrupted effects. */
 export class ManagerService {
@@ -849,7 +863,6 @@ export class ManagerService {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
     started(child)
-    const timer = p.timeout_ms ? setTimeout(() => stop('timed_out'), p.timeout_ms) : undefined
     const cap = p.output_bytes ?? 16384
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
     const output = (stream: 'stdout' | 'stderr', text: string) => {
@@ -876,20 +889,73 @@ export class ManagerService {
     }
     child.stdout.on('data', (b: Buffer) => output('stdout', decoders.stdout.write(b)))
     child.stderr.on('data', (b: Buffer) => output('stderr', decoders.stderr.write(b)))
+    let left: ReturnType<typeof setInterval> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await new Promise<void>((done, reject) => {
         child.once('error', reject)
+        // The command is over once its process group is and its output is read. A background job
+        // stays in the group, so a timeout and a cancel still reach it when it holds no output. A
+        // helper that made a group of its own is out of their reach, and may hold the output open
+        // for as long as it lives: that is waited for only a little.
+        let closed = false,
+          exited = false,
+          looking = false,
+          zombies = false,
+          ended: number | undefined
+        // Where nothing reaps orphans, as in some containers, the zombies of a group stay for good.
+        const look = async (snapshot: Promise<ProcessSnapshot>) => {
+          try {
+            zombies ||= (await snapshot).onlyZombies(child.pid!)
+          } catch {
+            // Not seen is not ended: the next look tells.
+          }
+        }
+        const settle = () => {
+          // A stop has already killed what it may; what is left runs as another user.
+          if (ended === undefined && !stopped() && !zombies && groupAlive(child.pid!)) {
+            if (exited && !looking) {
+              looking = true
+              void look(processSnapshots.next()).then(() => (looking = false))
+            }
+            return
+          }
+          ended ??= performance.now()
+          if (closed) return done()
+          if (performance.now() - ended < OUTPUT_GRACE_MS) return
+          child.stdout.destroy()
+          child.stderr.destroy()
+        }
+        const over = () => closed && ended !== undefined
+        const expire = async () => {
+          // The command may have ended since the last look at its group.
+          settle()
+          if (closed && !over()) {
+            await look(processSnapshots.fresh())
+            // Ended or stopped meanwhile: its group's number may already be another's.
+            if (over() || stopped()) return
+            settle()
+          }
+          if (!over()) stop('timed_out')
+        }
+        if (p.timeout_ms) timer = setTimeout(() => void expire(), p.timeout_ms)
+        child.once('exit', () => {
+          exited = true
+          left = setInterval(settle, 100)
+        })
         child.once('close', (code, signal) => {
           run.exit_code = code
           run.signal = signal
-          done()
+          closed = true
+          settle()
         })
       })
       output('stdout', decoders.stdout.end())
       output('stderr', decoders.stderr.end())
       run.state = stopped() ?? 'exited'
     } finally {
-      if (timer) clearTimeout(timer)
+      clearTimeout(timer)
+      clearInterval(left)
     }
   }
   private async integrate(run: Run, check: () => void) {

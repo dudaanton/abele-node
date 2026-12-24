@@ -137,6 +137,19 @@ it('answers like the system probe: zombies run nothing, absence needs the kernel
     expect(() => new ProcessSnapshot(output)).toThrow('process_inventory_unavailable')
 })
 
+it('calls a group ended only when it is seen to hold zombies and nothing else', () => {
+  const snapshot = new ProcessSnapshot(
+    row(99999980, 1, 99999970, 'Z') +
+      row(99999981, 1, 99999970, 'Z+') +
+      row(99999982, 1, 99999971, 'Z') +
+      row(99999983, 1, 99999971)
+  )
+  expect(snapshot.onlyZombies(99999970)).toBe(true)
+  expect(snapshot.onlyZombies(99999971)).toBe(false)
+  // Nothing listed is no proof: the system may hide the processes of another user.
+  expect(snapshot.onlyZombies(99999972)).toBe(false)
+})
+
 it('does not list its own ps, which would keep the group of its starter alive', async () => {
   // A worker ends its own process group and must then find it empty.
   const seen = await new ProcessSnapshots().fresh()

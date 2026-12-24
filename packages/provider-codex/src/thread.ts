@@ -1,6 +1,6 @@
 import { opaqueId } from './mapper.js'
 import type { DebuggerToolDefinition } from '@abele/provider-contract'
-import { checkEffective, policyFingerprint, type PolicyPaths } from './policy.js'
+import { checkEffective, samePolicy, type PolicyPaths } from './policy.js'
 import { isCodexAuthenticated } from './auth.js'
 import { codexModelAvailable, validCodexModel, validCodexCatalog } from './models.js'
 
@@ -20,7 +20,7 @@ export function checkNativeBinding(
     native_session_id &&
     (!opaqueId(native_session_id) ||
       binding?.workspace_path !== paths.workspace ||
-      binding?.policy_fingerprint !== policyFingerprint(paths) ||
+      !samePolicy(paths, binding?.policy_fingerprint) ||
       !validCodexModel(binding?.model) ||
       (model !== undefined && binding?.model !== model))
   )

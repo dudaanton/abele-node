@@ -1,5 +1,13 @@
 import { afterEach, expect, it } from 'vitest'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ChannelError } from '@abele/channel-protocol'
@@ -194,7 +202,31 @@ it('survives a disconnect after the folder is gone', async () => {
   const s = setup(['a.ts'])
   await s.open('a.ts', 'viewer')
   await s.open('a.ts', 'typist', 'typed', 1)
-  rmSync(s.root, { recursive: true })
+  // The language server runs on and may still write its log into the folder being removed.
+  rmSync(s.root, { recursive: true, maxRetries: 20, retryDelay: 50 })
+  expect(existsSync(s.root)).toBe(false)
   s.service.releaseOwner('typist')
   expect(s.slot().docs.get('a.ts').owners.size).toBe(1)
 })
+
+it.each(['deleted', 'renamed'])(
+  'releases the document of a %s file when its tab closes',
+  async (how) => {
+    const s = setup(['a.ts', 'b.ts'])
+    await s.open('a.ts', 'client')
+    await s.open('a.ts', 'other')
+    await s.open('b.ts', 'client')
+    const sent = s.sent()
+    if (how === 'deleted') rmSync(join(s.root, 'a.ts'))
+    else renameSync(join(s.root, 'a.ts'), join(s.root, 'c.ts'))
+    expect(s.service.closeDocument(s.root, 'a.ts', 'client')).toEqual({ closed: true })
+    expect(sent).toEqual([])
+    expect(s.service.closeDocument(s.root, 'a.ts', 'other')).toEqual({ closed: true })
+    expect(sent.map((m) => [m.method, m.params.textDocument.uri.split('/').at(-1)])).toEqual([
+      ['textDocument/didClose', 'a.ts'],
+    ])
+    expect([...s.slot().docs.keys()]).toEqual(['b.ts'])
+    // Closed already, by a refresh or by the disconnect: there is nothing left to fail.
+    expect(s.service.closeDocument(s.root, 'a.ts', 'client')).toEqual({ closed: true })
+  }
+)

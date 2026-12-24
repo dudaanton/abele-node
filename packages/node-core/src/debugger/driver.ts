@@ -632,6 +632,8 @@ export class DapSession {
         const requested = state.breakpoints.filter(
           (bp) => bp.source_id === source && bp.enabled !== false
         )
+        // Only a restart restores expressions on an unproven source. They stay with the node, not
+        // sent and shown as pending, until the source is proven and the set is sent again.
         if (
           this.provisionalSource?.(this.sources.get(source)!) &&
           requested.some(
@@ -640,8 +642,18 @@ export class DapSession {
               bp.log_message !== undefined ||
               bp.hit_condition !== undefined
           )
-        )
-          throw new ChannelError('debugger_source_pending')
+        ) {
+          this.observe({
+            kind: 'breakpoints_result',
+            revision,
+            results: requested.map((bp) => ({
+              breakpoint_id: bp.breakpoint_id,
+              verified: false,
+              message: 'debugger_source_pending',
+            })),
+          })
+          continue
+        }
         if (requested.length && this.validateSource)
           await this.validateSource(this.sources.get(source)!)
         const breakpoints = requested.map((bp) => ({

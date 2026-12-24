@@ -55,6 +55,9 @@ export interface SendInput {
   secrets?: string[]
 }
 
+/** `fetch` sends no body with these methods. */
+export const carriesBody = (method: string) => !['GET', 'HEAD'].includes(method)
+
 const REDIRECT = new Set([301, 302, 303, 307, 308])
 const MAX_HOPS = 10
 /** What a browser drops when a redirect leaves the origin, and headers named as keys. */
@@ -78,7 +81,7 @@ async function follow(input: SendInput, signal: AbortSignal): Promise<Response> 
     const response = await fetch(url, {
       method,
       headers: h,
-      ...(body !== undefined && !['GET', 'HEAD'].includes(method) ? { body } : {}),
+      ...(body !== undefined && carriesBody(method) ? { body } : {}),
       redirect: 'manual',
       signal,
     })

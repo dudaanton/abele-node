@@ -289,6 +289,8 @@ bytes, default 16384. Dropped prefixes set the corresponding truncation flag and
 prepend `[truncated]\n` to status text (the marker is additional to the capacity).
 UTF-8 characters are decoded incrementally. A process exit, including a nonzero
 exit, settles as `exited` with `exit_code` and `signal` (`null` when inapplicable).
+Background jobs left in the command's process group are waited for; a helper that made a
+group of its own is not: its hold on the output ends one second after the group does.
 Launch failures settle as `failed`. Deadline expiry settles as `timed_out`.
 
 `command.v1.cancel` takes `{ session_id, run_id }` and an `operation_id`. It

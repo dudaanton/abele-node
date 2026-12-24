@@ -178,6 +178,12 @@ selection in its own environment and updates its availability. After logging in,
 run doctor again; no restart is needed. To diagnose alternate executable/model
 options, stop the daemon first or persist the new options through the installer.
 
+A check that only did not finish (a timeout, a lost app-server, an executable being
+replaced) fails the launch it belongs to and nothing else: messages are still
+accepted, and the next launch repeats the whole check. Status reports
+`readiness: "failed_for_now"` with the diagnostic meanwhile. A login, policy,
+version or model failure keeps Codex off until the owner fixes it and runs doctor.
+
 Doctor checks the stdio handshake, schemas, effective configuration, managed
 requirements, authentication type, and exposed/explicit model availability with low
 reasoning effort. It creates no thread or model turn. Startup uses these same
@@ -272,6 +278,12 @@ setting cannot change while project execution is active. It authorizes network
 for that project's Codex process, not only npm. Existing thread bindings pin this
 policy: create a new Codex session after changing network or upgrading the tool
 environment instead of weakening a thread's recorded binding.
+
+The checked-out branch is not part of that binding. After a branch switch, or on a
+detached HEAD during a rebase, the next launch resumes the same thread and may write
+only the branch that is checked out then (none on a detached HEAD). Bindings of
+releases up to 0.4.89 included the branch; they are recognized by the branches of the
+folder and its HEAD reflog, and rewritten when the thread resumes.
 
 A new worktree does not inherit another checkout's `node_modules`. When a Node
 manifest declares dependencies and they are absent, the node emits a startup

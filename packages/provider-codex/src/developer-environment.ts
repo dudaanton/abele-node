@@ -87,3 +87,29 @@ export function prepareDeveloperEnvironment(
     throw new Error('codex_git_binding_unavailable')
   return { root, nodeBin, nodeRoot, gitBin, gitRoot, ref: ref || null, network }
 }
+/** Branches there are, and those this folder was once on, which may be renamed or deleted since. */
+export function knownBranches(workspace: string, gitdir: string): Set<string> {
+  const listed = spawnSync('/usr/bin/git', ['for-each-ref', '--format=%(refname)', 'refs/heads'], {
+    cwd: workspace,
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: {
+      PATH: '/usr/bin:/bin',
+      HOME: '/nonexistent',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    },
+  })
+  const branches = new Set((listed.stdout ?? '').split('\n').filter(Boolean))
+  let history = ''
+  try {
+    history = readFileSync(join(gitdir, 'logs', 'HEAD'), 'utf8')
+  } catch {}
+  for (const [, from, to] of history.matchAll(
+    /\t(?:checkout: moving from|Branch: renamed) (\S+) to (\S+)$/gm
+  ))
+    for (const name of [from!, to!])
+      branches.add(name.startsWith('refs/heads/') ? name : 'refs/heads/' + name)
+  return branches
+}

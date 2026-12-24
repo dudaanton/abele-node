@@ -31,7 +31,8 @@ function setup(idleMs: number | undefined = 100) {
   })
   cleanup.push(async () => {
     await service.stop()
-    rmSync(root, { recursive: true, force: true })
+    // A server released as idle may still write its log here while it ends.
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
   return {
     root,

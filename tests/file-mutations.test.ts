@@ -927,3 +927,48 @@ it('analyses what an agent wrote after a client typed text and saved it through 
   await lsp.service.refresh(s.repo)
   expect(text()).toBe('agent')
 })
+
+it.each([0o755, 0o600, 0o444])('copies a file with its mode %o', async (mode) => {
+  const s = await setup()
+  chmodSync(join(s.repo, 'sample.txt'), mode)
+  await expect(
+    s.core.request(
+      s.actor,
+      'workspace.file.copy',
+      {
+        workspace_id: s.params.workspace_id,
+        from: 'sample.txt',
+        to: 'copy.txt',
+        expected_content_id: hash('before'),
+      },
+      'copy'
+    )
+  ).resolves.toMatchObject({ state: 'applied' })
+  expect(readFileSync(join(s.repo, 'copy.txt'), 'utf8')).toBe('before')
+  expect(posixMetadata(join(s.repo, 'copy.txt')).mode).toBe(mode)
+})
+
+it.each([
+  [0o022, 0o775],
+  [0o077, 0o755],
+])('copies a file with its mode whatever the umask of the node is: %o, %o', async (mask, mode) => {
+  const s = await setup()
+  chmodSync(join(s.repo, 'sample.txt'), mode)
+  const before = process.umask(mask)
+  try {
+    await s.core.request(
+      s.actor,
+      'workspace.file.copy',
+      {
+        workspace_id: s.params.workspace_id,
+        from: 'sample.txt',
+        to: 'copy.txt',
+        expected_content_id: hash('before'),
+      },
+      'copy'
+    )
+  } finally {
+    process.umask(before)
+  }
+  expect(posixMetadata(join(s.repo, 'copy.txt')).mode).toBe(mode)
+})

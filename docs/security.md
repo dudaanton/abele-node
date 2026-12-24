@@ -368,8 +368,10 @@ remain outside the same-user boundary. Native child IDs are not node session IDs
 Binary UTF-8 JSON records are bounded: 256 KiB records, 16 KiB first auth record,
 10-second admission deadline, bounded replay pages/outbound queues, 2 MiB
 unacknowledged events per connection, 32 connections and 256 subscriptions per
-connection. Heartbeat/dead timers are 25/75 seconds. Slow consumers disconnect and
-replay later without blocking workers. Control replies outrank artifact traffic.
+connection. Heartbeat/dead timers are 25/75 seconds. At the
+unacknowledged limit the node waits and goes on as acknowledgements arrive; a
+client that acknowledges nothing for 30 seconds is disconnected and replays later.
+Neither blocks workers. Control replies outrank artifact traffic.
 Large payloads use authorized bounded artifact/content reads; oversized outputs
 fail explicitly rather than silently truncating snapshots. Session execution and
 provisioning each have bounded concurrency.

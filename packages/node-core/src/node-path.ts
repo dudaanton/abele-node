@@ -22,7 +22,7 @@ import {
   type FileOperationMethod,
 } from '@abele/node-protocol'
 import type { ResourceServices } from './resources.js'
-import { canonical } from './index.js'
+import { canonical } from './canonical.js'
 import type { ChangeBaseline } from './repository-changes.js'
 import type { WatchHandle } from './watch-service.js'
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')

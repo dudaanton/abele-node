@@ -130,6 +130,8 @@ const terminal: Record<string, 'done' | 'cut' | undefined> = {
 
 export class TraceRecorder {
   private readonly live = new Map<string, Live>()
+  /** Runs that ended and are still being written for the last time. */
+  private readonly ending = new Set<Promise<void>>()
   private readonly offPoints: () => void
   constructor(private readonly host: TraceRecorderHost) {
     this.offPoints = host.points.onChange((session) => {
@@ -274,11 +276,12 @@ export class TraceRecorder {
     await l.queue
   }
 
+  /** Ends every recording. Those that ended by themselves just before are waited for as well. */
   async close() {
     const live = [...this.live.values()]
     for (const l of live) this.detach(l, 'cut')
     this.offPoints()
-    await Promise.all(live.map((l) => l.queue))
+    await Promise.all([...live.map((l) => l.queue), ...this.ending])
   }
 
   private pointCopies(l: Live, snapshot: DebuggerSnapshot): TracePointCopy[] {
@@ -359,13 +362,17 @@ export class TraceRecorder {
     l.http = []
     l.httpSteps.clear()
     l.chains.clear()
-    if (writer)
+    if (writer) {
       l.queue = l.queue
         .then(async () => {
           await writer.flush()
           if (!writer.discardEmpty()) await writer.closeAsync(state, this.now() - writer.startedAt)
         })
         .catch((error) => this.host.log?.('[trace] Could not close the run', error))
+      const ended = l.queue
+      this.ending.add(ended)
+      void ended.then(() => this.ending.delete(ended))
+    }
   }
 
   private startHttp(l: Live, writer: TraceRunWriter) {

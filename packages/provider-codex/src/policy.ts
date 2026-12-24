@@ -1,6 +1,6 @@
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { createHash } from 'node:crypto'
-import type { DeveloperEnvironment } from './developer-environment.js'
+import { knownBranches, type DeveloperEnvironment } from './developer-environment.js'
 export interface PolicyPaths {
   home: string
   isolated?: boolean
@@ -184,8 +184,23 @@ export function launchOverrides(p: PolicyPaths): string[] {
   )
   return args
 }
+/** What a thread is recorded under: the whole launch policy with the branch checked out now. The
+ * branch is no part of what must stay the same, see samePolicy, but releases up to 0.4.89 compare
+ * this very hash, so a node that is downgraded resumes the thread on that branch. */
 export const policyFingerprint = (p: PolicyPaths) =>
   createHash('sha256').update(buildConfig(p)).digest('hex')
+/** Whether a recorded fingerprint is this policy, whatever branch it was recorded on: the one
+ * checked out now, none (a detached HEAD), or another branch this folder has or had. Everything
+ * else in it, the network permission included, must still be the same. The launch itself grants
+ * the current branch and no other. */
+export function samePolicy(p: PolicyPaths, recorded: string | undefined) {
+  if (recorded === policyFingerprint(p)) return true
+  const { developer } = p
+  if (!recorded || !developer || !p.gitdir) return false
+  const onBranch = (ref: string | null) =>
+    policyFingerprint({ ...p, developer: { ...developer, ref } }) === recorded
+  return onBranch(null) || [...knownBranches(p.workspace, p.gitdir)].some(onBranch)
+}
 export function checkEffective(config: any, requirements: any, p: PolicyPaths) {
   if (requirements?.requirements?.allowRemoteControl !== false)
     throw new Error('managed_remote_control_ban_missing')

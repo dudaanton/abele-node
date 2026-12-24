@@ -117,6 +117,15 @@ interface Subscription {
   bytes: number
   sent: Array<{ seq: number; bytes: number }>
 }
+/** How long a full connection may go without an acknowledgement before the client counts as gone.
+ * Below the heartbeat's own limit: such a client may still answer pings. */
+export const ACK_STALL_MS = 30_000
+/** How often a connection looks at everything it follows without being told to. Whatever nobody
+ * announced, such as an event another process wrote, waits no longer than this. */
+const SWEEP_MS = 1000
+/** How long a changed permission may leave an idle connection open. Whatever is published is
+ * checked on its own; the wait lets a device that disconnects itself get its reply. */
+const PERMISSION_MS = 10
 /** Journal reads are the source of truth. Socket notifications never carry canonical events. */
 export async function serveChannel(
   transport: RecordTransport,
@@ -186,14 +195,50 @@ export async function serveChannel(
     if (Date.now() - last > LIMITS.dead_ms) void close('dead_connection')
     else if (ready) void send({ kind: 'ping' }).catch(() => close('send_failed'))
   }, LIMITS.heartbeat_ms)
-  const pump = setInterval(() => {
-    if (!ready || !actor || closed || pumping) return
+  /** The next event does not fit under the unacknowledged limit; it is sent as room appears. */
+  let paused: { since: number; bytes: number } | undefined
+  const room = (bytes: number) =>
+    [...subscriptions.values()].reduce((sum, s) => sum + s.bytes, bytes) <= LIMITS.unacked_bytes
+  /** Followed streams that may have events past their cursor. */
+  const pending = new Set<string>()
+  let turn: NodeJS.Immediate | undefined,
+    stall: NodeJS.Timeout | undefined,
+    recheck: NodeJS.Timeout | undefined,
+    again = false
+  /** Publishes in the next turn: after the transaction that appends has ended, after the reply to
+   * the request that caused it, and once for everything that happened in this turn. */
+  const wake = () => {
+    if (closed || turn) return
+    turn = setImmediate(() => {
+      turn = undefined
+      pump()
+    })
+  }
+  /** Its token is revoked, so nothing but the reply may go out, and that closes the channel. */
+  const disconnecting = () => selfDisconnectReply !== undefined
+  const pump = () => {
+    if (!ready || !actor || closed || disconnecting()) return
+    if (pumping) {
+      again = true
+      return
+    }
+    if (paused && !room(paused.bytes)) {
+      // Slow is not gone: only a client that acknowledges nothing for this long is let go.
+      const left = ACK_STALL_MS - (Date.now() - paused.since)
+      clearTimeout(stall)
+      if (left <= 0) void close('publication_failed')
+      else stall = setTimeout(pump, left)
+      return
+    }
     pumping = true
     void (async () => {
       core.authority.check(actor!, 'publish')
       for (const [stream, subscription] of subscriptions) {
+        // Cleared before the read, so an event appended from here on marks it again.
+        if (!pending.delete(stream)) continue
         core.authority.check(actor!, 'publish', stream)
-        for (const event of core.read(stream, subscription.cursor)) {
+        const before = subscription.cursor
+        for (const event of core.read(stream, before)) {
           // A skipped sequence makes contiguous clients replay the same gap forever.
           // Preserve only stream/sequence identity; none of the fenced event's type,
           // actor, timestamp or payload may cross the publication boundary.
@@ -210,27 +255,68 @@ export async function serveChannel(
                 data: { refresh_required: true },
               }
           const bytes = FrameCodec.encode(published)
-          const unacked = [...subscriptions.values()].reduce((sum, s) => sum + s.bytes, 0)
-          if (unacked + bytes.byteLength > LIMITS.unacked_bytes)
-            throw new ChannelError('slow_consumer')
+          if (!room(bytes.byteLength)) {
+            paused = { since: Date.now(), bytes: bytes.byteLength }
+            // The others get their turn first when there is room again.
+            if (subscriptions.get(stream) === subscription) {
+              subscriptions.delete(stream)
+              subscriptions.set(stream, subscription)
+              pending.add(stream)
+            }
+            return
+          }
+          paused = undefined
           subscription.bytes += bytes.byteLength
           subscription.sent.push({ seq: event.seq, bytes: bytes.byteLength })
           subscription.cursor = event.seq
           await send(published, 1, () => {
             if (!core.canPublishEvent(actor!, published)) throw new ChannelError('unauthorized')
           })
-          if (closed) return
+          if (closed || disconnecting()) return
+          // Left, or followed again from another place, while the event was written.
+          if (subscriptions.get(stream) !== subscription) break
         }
+        // A page has a limit; the rest comes after the other streams had theirs. A head with no
+        // event behind it gives an empty page: only the sweep looks there again.
+        if (
+          subscription.cursor > before &&
+          subscriptions.get(stream) === subscription &&
+          core.head(stream) > subscription.cursor
+        )
+          pending.add(stream)
       }
     })()
       .catch(() => close('publication_failed'))
       .finally(() => {
         pumping = false
+        if (again || pending.size) wake()
+        again = false
       })
-  }, 10)
+  }
+  const sweep = () => {
+    for (const stream of subscriptions.keys()) pending.add(stream)
+    pump()
+  }
+  const sweeper = setInterval(sweep, SWEEP_MS)
+  const unsubscribePublications = core.subscribePublications({
+    appended: (stream) => {
+      if (!subscriptions.has(stream)) return
+      pending.add(stream)
+      wake()
+    },
+    permissions: () => {
+      if (closed) return
+      recheck ??= setTimeout(() => {
+        recheck = undefined
+        sweep()
+      }, PERMISSION_MS)
+    },
+  })
   try {
     for await (const bytes of transport.receive()) {
       if (closed) break
+      // Nothing it still says counts, nor keeps the channel open if it never reads the reply.
+      if (disconnecting()) continue
       last = Date.now()
       if (!actor && bytes.byteLength > LIMITS.auth_bytes) throw new ChannelError('auth_too_large')
       const frame = FrameCodec.decode(bytes)
@@ -367,6 +453,8 @@ export async function serveChannel(
               const after = Number(p.after_seq)
               if (after > core.head(p.stream_id)) throw new ChannelError('resync_required')
               subscriptions.set(p.stream_id, { cursor: after, ack: after, bytes: 0, sent: [] })
+              pending.add(p.stream_id)
+              wake()
               if (!watches.has(p.stream_id)) watches.set(p.stream_id, core.watch(p.stream_id))
               result = { head_seq: core.head(p.stream_id) }
             } else if ('seq' in p) {
@@ -374,10 +462,14 @@ export async function serveChannel(
               const s = subscriptions.get(p.stream_id)
               if (!s || seq > s.cursor || seq < s.ack) throw new ChannelError('invalid_ack')
               s.ack = seq
+              if (paused && s.sent[0] && s.sent[0].seq <= seq) paused.since = Date.now()
               while (s.sent[0] && s.sent[0].seq <= seq) s.bytes -= s.sent.shift()!.bytes
+              if (paused) wake()
               result = { seq }
             } else {
               subscriptions.delete(p.stream_id)
+              pending.delete(p.stream_id)
+              if (paused) wake()
               unwatch(p.stream_id)
               result = { unsubscribed: true }
             }
@@ -459,7 +551,11 @@ export async function serveChannel(
   } finally {
     clearTimeout(authDeadline)
     clearInterval(heartbeat)
-    clearInterval(pump)
+    unsubscribePublications()
+    clearInterval(sweeper)
+    clearImmediate(turn)
+    clearTimeout(stall)
+    clearTimeout(recheck)
     for (const stream of [...watches.keys()]) unwatch(stream)
     await close('channel_closed')
     await Promise.allSettled(requests)
