@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url'
-import { systemProcessProbe, descendants } from '@abele/provider-claude'
+import { systemProcessProbe, processSnapshots, watchProcesses } from '@abele/provider-claude'
 import { ParentMessageSchema } from './wire.js'
 import type { PiEvent, PiTurnResult } from './host.js'
 import { managedBashOperations } from './processes.js'
@@ -43,7 +43,7 @@ async function stop() {
   stopping = true
   abort.abort()
   core.release()
-  clearInterval(inventory)
+  cancelInventory()
   // A hung SDK abort must not prevent independent group cleanup. Never exit
   // merely because a timer fired: that would abandon live descendants.
   await Promise.race([
@@ -74,15 +74,16 @@ process.once('SIGTERM', () => {
 process.once('SIGINT', () => {
   void stop()
 })
-const inventory = setInterval(() => {
-  try {
-    const evidence = descendants(process.pid)
+const cancelInventory = watchProcesses(
+  () => processSnapshots.next(() => started || owned.size > 1),
+  (view) => {
+    const evidence = view.descendants(process.pid)
     for (const p of evidence) owned.set(p.pid, p)
     send({ kind: 'inventory', evidence })
-  } catch {
-    void stop()
-  }
-}, 250)
+  },
+  () => void stop(),
+  true
+)
 process.on('message', (raw) => {
   void (async () => {
     const m = ParentMessageSchema.parse(raw)
@@ -120,7 +121,7 @@ process.on('message', (raw) => {
     } catch {
       reason = abort.signal.aborted ? 'pi_aborted' : 'pi_host_failed'
     }
-    clearInterval(inventory)
+    cancelInventory()
     try {
       await core.cleanupOwned()
     } catch {

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import {
   ProcessSupervisor,
   observe,
+  retryInventory,
   sameProcess,
   unchanged,
   systemProcessProbe,
@@ -494,28 +495,38 @@ export class PiProviderAdapter {
             !evidence.has(worker.pid!)
           )
             throw new Error('invalid_process_claim')
-          const actual = this.probe.identity(p.pid)
-          if (!actual || !unchanged(p, actual)) throw new Error('invalid_process_claim')
-          evidence.set(p.pid, p)
-          sink.processes([p]) // transaction commits before the child may launch a shell
-          send({ kind: 'registered', id: m.id, confirmed: true })
+          await retryInventory(async () => {
+            const view = await observe(this.probe, [p])
+            abort.signal.throwIfAborted()
+            const actual = view.identity(p.pid)
+            if (!actual) return send({ kind: 'registered', id: m.id, confirmed: false })
+            if (!unchanged(p, actual)) throw new Error('invalid_process_claim')
+            evidence.set(p.pid, p)
+            sink.processes([p]) // commit before the child may launch a shell
+            send({ kind: 'registered', id: m.id, confirmed: true })
+          }, abort.signal)
         } else if (m.kind === 'group_reaped') {
-          const p = m.evidence,
-            known = evidence.get(p.pid)
-          if (
-            !known ||
-            sameProcess(known, p) !== 'same' ||
-            known.group !== p.group ||
-            p.pid !== p.group ||
-            p.pid === worker.pid
-          )
-            throw new Error('invalid_group_release')
-          // Independently verify the worker's claimed cleanup before discarding
-          // recovery obligations, then commit that removal before acknowledging.
-          if (this.probe.groupMembers(p).length) throw new Error('process_cleanup_unconfirmed')
-          sink.reaped?.(p)
-          for (const [pid, member] of evidence) if (member.group === p.group) evidence.delete(pid)
-          send({ kind: 'registered', id: m.id, confirmed: true })
+          await retryInventory(async () => {
+            const p = m.evidence
+            const view = await observe(this.probe, [p])
+            abort.signal.throwIfAborted()
+            const known = evidence.get(p.pid)
+            if (
+              (known && (sameProcess(known, p) !== 'same' || known.group !== p.group)) ||
+              p.pid !== p.group ||
+              p.pid === worker.pid ||
+              p.pid === process.pid
+            )
+              throw new Error('invalid_group_release')
+            // Independently verify before discarding recovery obligations.
+            if (view.groupMembers(p).length) throw new Error('process_cleanup_unconfirmed')
+            if (known) {
+              sink.reaped?.(p)
+              for (const [pid, member] of evidence)
+                if (member.group === p.group) evidence.delete(pid)
+            }
+            send({ kind: 'registered', id: m.id, confirmed: true })
+          }, abort.signal)
         } else if (m.kind === 'inventory') {
           for (const p of m.evidence) evidence.set(p.pid, p)
           sink.processes(m.evidence)
@@ -575,6 +586,7 @@ export class PiProviderAdapter {
           reason ??= m.reason
         }
       })().catch(() => {
+        if (abort.signal.aborted) return
         reason ??= 'pi_worker_protocol_or_sink_failed'
         void interrupt().catch(() => {})
       })

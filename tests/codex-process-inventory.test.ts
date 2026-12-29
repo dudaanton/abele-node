@@ -87,31 +87,33 @@ it('refreshes a sampled descendant group only for the same birth identity, and f
   inventory.refresh()
   expect(saved.at(-1)).toEqual([])
 })
-it('ends the group of a tool whose leader is gone and whose member keeps no marker', async () => {
-  // The member was born between two samples and dropped its environment: only its group tells.
+it('ends a previously observed member after its leader exits, even without a marker', async () => {
   const leader = spawn(
     '/bin/sh',
-    ['-c', 'env -i /bin/sleep 120 >/dev/null 2>&1 & read line; echo $!'],
+    ['-c', 'env -i /bin/sleep 120 >/dev/null 2>&1 & echo $!; read line'],
     { detached: true, stdio: ['pipe', 'pipe', 'ignore'] }
   )
-  let member = 0
-  leader.stdout.on('data', (data) => (member = Number(data)))
   const closed = new Promise((r) => leader.once('close', r))
+  let member = 0
   const saved: any[][] = []
   try {
+    member = await new Promise<number>((resolve) =>
+      leader.stdout.once('data', (data) => resolve(Number(data)))
+    )
     const inventory = new CodexProcessInventory('c'.repeat(64), (p) => saved.push(p))
-    inventory.add([systemProcessProbe.identity(leader.pid!)!])
+    inventory.add([systemProcessProbe.identity(leader.pid!)!, systemProcessProbe.identity(member)!])
     leader.stdin.end('\n')
     await closed
     expect(systemProcessProbe.identity(member)?.group).toBe(leader.pid)
     inventory.refresh()
-    expect(saved.at(-1)!.map((p) => p.pid)).toEqual([leader.pid])
+    expect(saved.at(-1)!.map((p) => p.pid)).toEqual([leader.pid, member])
     await inventory.cleanup()
     expect(systemProcessProbe.identity(member)).toBeUndefined()
-    // Nothing of the group is left, so neither is its leader.
     inventory.refresh()
     expect(saved.at(-1)).toEqual([])
   } finally {
+    leader.stdin.end()
+    await closed
     if (member && systemProcessProbe.identity(member)) process.kill(member, 'SIGKILL')
   }
 })

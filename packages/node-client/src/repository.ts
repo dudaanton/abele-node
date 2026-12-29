@@ -36,7 +36,11 @@ export class RepositoryClient {
         params: unknown,
         operation?: string
       ) => Promise<{ operation_id: string }>
-      result: (operation: string) => Promise<{ result?: unknown; error?: string } | undefined>
+      result: (
+        operation: string
+      ) => Promise<
+        { result?: unknown; error?: string; details?: Record<string, unknown> } | undefined
+      >
     }
   ) {
     this.git = new RepositoryGitClient(request, durable?.mutation)
@@ -76,7 +80,7 @@ export class RepositoryClient {
   async mutationResult(operation_id: string) {
     if (!this.durable) throw new Error('durable_client_required')
     const receipt = await this.durable.result(operation_id)
-    if (receipt?.error) throw new ChannelError(receipt.error)
+    if (receipt?.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return receipt ? RepositoryMutationResultSchema.parse(receipt.result) : undefined
   }
   async readRecovery(params: RepositoryParams<'repository.v1.recovery.read'>) {

@@ -5,14 +5,21 @@ import { PassThrough } from 'node:stream'
 const mocks = vi.hoisted(() => ({
   identity: vi.fn(),
   descendants: vi.fn(),
+  next: vi.fn(),
+  fillLegacyFingerprints: vi.fn(),
   cleanup: vi.fn(),
   spawn: vi.fn(),
   createServer: vi.fn(),
 }))
 vi.mock('../packages/provider-claude/src/supervisor.js', () => ({
   identity: mocks.identity,
-  descendants: mocks.descendants,
+  systemProcessProbe: {},
   ProcessSupervisor: { cleanup: mocks.cleanup },
+}))
+vi.mock('../packages/provider-claude/src/snapshot.js', async (original) => ({
+  ...(await original<typeof import('../packages/provider-claude/src/snapshot.js')>()),
+  processSnapshots: { next: mocks.next },
+  fillLegacyFingerprints: mocks.fillLegacyFingerprints,
 }))
 vi.mock('../packages/provider-claude/src/ipc.js', () => ({
   HOST_PROTOCOL: 1,
@@ -35,6 +42,12 @@ async function fixture() {
   const provider = { pid: 101, group: 100, fingerprint: 'fake-provider' }
   mocks.identity.mockImplementation((pid) => (pid === 100 ? self : provider))
   mocks.descendants.mockReturnValue([provider])
+  mocks.fillLegacyFingerprints.mockResolvedValue(undefined)
+  mocks.next.mockImplementation(async () => ({
+    identity: mocks.identity,
+    descendants: mocks.descendants,
+    groupMembers: () => [],
+  }))
   const child = Object.assign(new EventEmitter(), {
     pid: 101,
     stdin: new PassThrough(),
@@ -114,19 +127,42 @@ it.each(['process_probe_unavailable', 'process_inventory_unavailable'])(
   }
 )
 
-it('reports the inventory failure and child signal when probes remain unavailable', async () => {
+it('keeps streaming for a minute of unavailable inventory and refreshes on recovery', async () => {
+  const f = await fixture()
+  mocks.descendants.mockReturnValue([{ pid: 199, group: 199, fingerprint: 'previous tool' }])
+  await vi.advanceTimersByTimeAsync(500)
+  const before = inventories(f)
+  expect(before.at(-1)).toEqual([100, 101, 199])
+  mocks.descendants.mockImplementation(() => {
+    throw new Error('process_inventory_unavailable')
+  })
+  await vi.advanceTimersByTimeAsync(60_000)
+  f.child.stdout.write('still streaming')
+  expect(mocks.cleanup).not.toHaveBeenCalled()
+  expect(mocks.next.mock.calls.length).toBeLessThan(25)
+  expect(inventories(f)).toEqual(before)
+  expect(f.socket.write.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
+    expect.objectContaining({
+      kind: 'stdout',
+      base64: Buffer.from('still streaming').toString('base64'),
+    })
+  )
+  const tool = { pid: 200, group: 200, fingerprint: 'tool' }
+  mocks.descendants.mockReturnValue([tool])
+  await vi.advanceTimersByTimeAsync(4500)
+  expect(inventories(f).at(-1)).toEqual([100, 101, 200])
+})
+
+it('announces a real child close immediately during an inventory outage', async () => {
   const f = await fixture()
   mocks.descendants.mockImplementation(() => {
     throw new Error('process_inventory_unavailable')
   })
-  await vi.advanceTimersByTimeAsync(4000)
-  expect(mocks.cleanup).toHaveBeenCalled()
-  const messages = f.socket.write.mock.calls.map(([line]) => JSON.parse(line))
-  expect(messages.find((m) => m.kind === 'exit')).toMatchObject({
-    reason: 'process_inventory_unavailable',
-    code: null,
-    signal: 'SIGTERM',
-  })
+  await vi.advanceTimersByTimeAsync(60_000)
+  f.child.emit('close', 7, null)
+  expect(
+    f.socket.write.mock.calls.map(([line]) => JSON.parse(line)).filter((m) => m.kind === 'exit')
+  ).toEqual([{ kind: 'exit', code: 7, signal: null, offset: 0 }])
 })
 
 it('stops immediately on a changed process identity', async () => {
@@ -191,4 +227,70 @@ it('asks again with the exact text when a question was cut inside a character', 
     .map(([line]) => JSON.parse(line))
     .filter((m) => m.kind === 'attached')
   expect(attached.at(-1).pending).toEqual([question])
+})
+
+it('forwards output while a snapshot is pending and ignores its result after close', async () => {
+  const f = await fixture()
+  let complete!: (value: unknown) => void
+  mocks.next.mockReturnValue(new Promise((resolve) => (complete = resolve)))
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(mocks.next).toHaveBeenCalledOnce()
+  f.child.stdout.write('output before snapshot')
+  expect(f.socket.write.mock.calls.map(([line]) => JSON.parse(line)).at(-1)).toMatchObject({
+    kind: 'stdout',
+    base64: Buffer.from('output before snapshot').toString('base64'),
+  })
+  f.child.emit('close', 0, null)
+  complete({ identity: mocks.identity, descendants: mocks.descendants })
+  await vi.advanceTimersByTimeAsync(4000)
+  expect(inventories(f)).toEqual([])
+})
+
+it('passes the proven child identity to cleanup when stopped during an outage', async () => {
+  const f = await fixture()
+  mocks.next.mockRejectedValue(new Error('process_inventory_unavailable'))
+  await vi.advanceTimersByTimeAsync(500)
+  f.socket.emit('data', Buffer.from('{"kind":"stop"}\n'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(mocks.cleanup).toHaveBeenCalledWith(expect.any(Array), 500, expect.any(Object), {
+    pid: 101,
+    group: 100,
+    fingerprint: 'fake-provider',
+  })
+})
+
+it.each(['input', 'stdout', 'stderr'])(
+  'samples actively for 60 seconds after any %s activity',
+  async (source) => {
+    const f = await fixture()
+    await vi.advanceTimersByTimeAsync(500)
+    const isActive = mocks.next.mock.calls[0]![0] as () => boolean
+    expect(isActive()).toBe(false)
+    if (source === 'input')
+      f.socket.emit(
+        'data',
+        Buffer.from(JSON.stringify({ kind: 'write', line: 'plain input' }) + '\n')
+      )
+    else f.child[source as 'stdout' | 'stderr'].write('unsolicited output')
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(isActive()).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(isActive()).toBe(false)
+  }
+)
+
+it('publishes fresh tool evidence while a legacy conversion is pending', async () => {
+  const f = await fixture()
+  mocks.fillLegacyFingerprints.mockReturnValue(new Promise(() => {}))
+  const tool = { pid: 200, group: 200, fingerprint: 'utc:Thu Oct 8 13:00:00 2026' }
+  mocks.descendants.mockReturnValue([tool])
+  await vi.advanceTimersByTimeAsync(500)
+  expect(inventories(f).at(-1)).toEqual([100, 101, 200])
+  const another = { ...tool, pid: 201, group: 201 }
+  mocks.descendants.mockReturnValue([tool, another])
+  await vi.advanceTimersByTimeAsync(500)
+  expect(inventories(f).at(-1)).toEqual([100, 101, 200, 201])
+  expect(mocks.fillLegacyFingerprints).toHaveBeenCalledOnce()
+  const records = f.socket.write.mock.calls.map(([line]) => JSON.parse(line)).at(-1).evidence
+  expect(records.at(-1)).toMatchObject({ pid: another.pid, start: another.fingerprint })
 })

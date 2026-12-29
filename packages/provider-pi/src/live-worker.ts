@@ -4,10 +4,11 @@
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import {
-  descendants,
+  processSnapshots,
+  recentProcessActivity,
+  watchProcesses,
   inheritedFingerprint,
   stillOwned,
-  systemProcessProbe,
 } from '@abele/provider-claude'
 import { LiveParentMessageSchema, LiveConfigurationSchema } from './wire.js'
 import type { PiEvent } from './host.js'
@@ -15,6 +16,12 @@ import { managedBashOperations } from './processes.js'
 import { createWorkerCore } from './worker-core.js'
 import { PiLiveController, type PiLiveHost } from './live-control.js'
 process.umask(0o077)
+let lastActivity = -Infinity
+const writeStderr = process.stderr.write.bind(process.stderr)
+process.stderr.write = ((chunk: any, ...rest: any[]) => {
+  lastActivity = performance.now()
+  return (writeStderr as any)(chunk, ...rest)
+}) as typeof process.stderr.write
 const write = process.stdout.write.bind(process.stdout)
 process.stdout.write = ((chunk: any, ...rest: any[]) =>
   (process.stderr.write as any)(chunk, ...rest)) as typeof process.stdout.write
@@ -22,6 +29,7 @@ const abort = new AbortController()
 let open = true
 function send(message: any): void {
   if (!open) throw new Error('pi_parent_lost')
+  lastActivity = performance.now()
   // The node that answers may be of an earlier release, which takes these three fields only.
   if (message.evidence)
     message = {
@@ -49,7 +57,7 @@ async function stop(code = 1) {
   stopping = true
   abort.abort()
   core.release()
-  clearInterval(inventory)
+  cancelInventory()
   // A hung SDK abort must not prevent independent group cleanup.
   await Promise.race([
     (async () => {
@@ -72,15 +80,22 @@ async function stop(code = 1) {
 }
 process.once('SIGTERM', () => void stop())
 process.once('SIGINT', () => void stop())
-const inventory = setInterval(() => {
-  try {
-    const owned = stillOwned([...core.owned.values()], descendants(process.pid), systemProcessProbe)
+const cancelInventory = watchProcesses(
+  () =>
+    processSnapshots.next(
+      () =>
+        !!controller?.active ||
+        recentProcessActivity(lastActivity) ||
+        [...core.owned.keys()].some((pid) => pid !== process.pid)
+    ),
+  (view) => {
+    const owned = stillOwned([...core.owned.values()], view.descendants(process.pid), view)
     core.owned.clear()
     for (const p of owned) core.owned.set(p.pid, p)
-  } catch {
-    void stop()
-  }
-}, 250)
+  },
+  () => void stop(),
+  true
+)
 async function handle(raw: unknown) {
   const m = LiveParentMessageSchema.parse(raw)
   if (m.kind === 'stop') return stop(0)
@@ -109,6 +124,7 @@ async function handle(raw: unknown) {
 let buffer = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (data: string) => {
+  lastActivity = performance.now()
   buffer += data
   if (buffer.length > 8 * 1024 * 1024) return void stop()
   let nl: number

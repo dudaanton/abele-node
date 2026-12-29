@@ -1,5 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { observe, processSnapshots, systemProcessProbe } from '@abele/provider-claude'
+import {
+  observe,
+  processSnapshots,
+  recentProcessActivity,
+  retryInventory,
+  systemProcessProbe,
+  watchProcesses,
+} from '@abele/provider-claude'
 import { CodexProcessInventory, CODEX_PROCESS_MARKER, newProcessMarker } from './processes.js'
 import type { ProcessProbe, ProcessIdentity } from '@abele/provider-contract'
 import type { CodexExecutable } from './discovery.js'
@@ -108,6 +115,7 @@ export interface RpcOptions {
   processes(evidence: ProcessIdentity[]): void
   notification?(msg: RpcMessage): void
   serverRequest?(msg: RpcMessage, signal: AbortSignal): Promise<unknown>
+  hasActiveTurn?(): boolean
   probe?: ProcessProbe
   marker?: string
   timeoutMs?: number
@@ -125,7 +133,9 @@ export class RpcPeer {
   private probe: ProcessProbe
   private evidence: ProcessIdentity[] = []
   private inventory: CodexProcessInventory
-  private sampler?: ReturnType<typeof setInterval>
+  private cancelSampler?: () => void
+  private childExited = false
+  private lastActivity = -Infinity
   private pending = new Map<
     number,
     {
@@ -193,11 +203,13 @@ export class RpcPeer {
     const decoder = new JsonlDecoder(undefined, options.streamLimit)
     let stderrBytes = 0
     this.child.stderr.on('data', (b) => {
+      this.lastActivity = performance.now()
       // Discarded either way; only a run with a total budget counts it.
       if (!this.longLived && (stderrBytes += b.length) > 1024 * 1024)
         this.fail('codex_diagnostic_limit')
     })
     this.child.stdout.on('data', (b) => {
+      this.lastActivity = performance.now()
       try {
         for (const msg of decoder.push(b)) this.receive(msg)
       } catch {
@@ -205,7 +217,11 @@ export class RpcPeer {
       }
     })
     this.child.once('error', () => this.fail('codex_spawn_failed'))
+    this.child.once('exit', () => {
+      this.childExited = true
+    })
     this.child.once('close', () => {
+      this.childExited = true
       try {
         decoder.end()
       } catch {
@@ -221,43 +237,41 @@ export class RpcPeer {
     try {
       for (let i = 0; i < 20 && !peer.evidence.length && !peer.reason; i++) {
         if (peer.child.pid) {
-          const identity = (await observe(peer.probe)).identity(peer.child.pid)
-          if (identity && identity.group === peer.child.pid) peer.evidence = [identity]
+          const view = await observe(peer.probe)
+          if (
+            peer.reason ||
+            peer.childExited ||
+            peer.child.exitCode !== null ||
+            peer.child.signalCode !== null
+          )
+            break
+          const identity = view.identity(peer.child.pid)
+          if (identity && identity.group === peer.child.pid) {
+            peer.inventory.add([identity])
+            peer.evidence = [identity]
+          }
         }
         if (!peer.evidence.length) await new Promise((r) => setTimeout(r, 10))
       }
       if (!peer.evidence.length) throw new Error('codex_process_identity_unconfirmed')
-      peer.inventory.add(peer.evidence)
-      let inventoryFailures = 0,
-        sampling = false
-      const sample = async () => {
-        if (sampling) return
-        sampling = true
-        try {
-          // The shared snapshot sets the pace of all sessions; it never blocks this process.
-          const view =
-            peer.probe === systemProcessProbe ? await processSnapshots.next() : peer.probe
-          if (peer.reason) return
-          peer.inventory.sample(peer.evidence[0]!, view)
-          inventoryFailures = 0
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error)
-          // A slow/failed ps is not proof of lost containment. Keep the last
-          // persisted identities and retry, bounded to three consecutive samples.
-          // Identity and persistence failures still fence the run immediately.
-          const transient = [
-            'process_probe_unavailable',
-            'process_inventory_unavailable',
-            'codex_process_inventory_unavailable',
-          ].includes(reason)
-          if (!transient || ++inventoryFailures >= 3)
-            peer.fail(`codex_process_inventory_unavailable:${reason}`.slice(0, 256))
-        } finally {
-          sampling = false
-        }
-      }
-      peer.sampler = setInterval(() => void sample(), 500)
       if (peer.reason) throw new Error(peer.reason)
+      peer.cancelSampler = watchProcesses(
+        () =>
+          peer.probe === systemProcessProbe
+            ? processSnapshots.next(
+                () =>
+                  !!options.hasActiveTurn?.() ||
+                  recentProcessActivity(peer.lastActivity) ||
+                  peer.inventory.hasDescendants(peer.evidence[0]!)
+              )
+            : peer.probe,
+        (view) => peer.inventory.sample(peer.evidence[0]!, view),
+        (error) => {
+          const reason = error instanceof Error ? error.message : String(error)
+          peer.fail(`codex_process_inventory_unavailable:${reason}`.slice(0, 256))
+        },
+        peer.probe === systemProcessProbe
+      )
       return peer
     } catch (error) {
       await peer.close()
@@ -267,7 +281,7 @@ export class RpcPeer {
   private fail(reason: string) {
     if (this.reason) return
     this.reason = reason
-    if (this.sampler) clearInterval(this.sampler)
+    this.cancelSampler?.()
     this.abort.abort()
     for (const slot of this.pending.values()) {
       this.timers.clearTimeout(slot.timer)
@@ -357,6 +371,7 @@ export class RpcPeer {
       return Promise.reject(new Error('codex_write_limit'))
     }
     this.queued += size
+    this.lastActivity = performance.now()
     return new Promise<void>((resolve, reject) =>
       this.child.stdin.write(line, (error) => {
         this.queued -= size
@@ -385,22 +400,23 @@ export class RpcPeer {
     return this.write({ method: 'initialized' })
   }
   close() {
+    this.cancelSampler?.()
     if (this.cleanup) return this.cleanup
     this.fail('codex_stopped')
     this.cleanup = (async () => {
-      const view = await observe(this.probe)
-      if (!this.evidence.length && this.child.pid) {
-        const identity = view.identity(this.child.pid)
-        if (identity) this.evidence = [identity]
-      }
-      if (this.evidence.length)
-        try {
-          this.inventory.add(this.evidence)
-          this.inventory.sample(this.evidence[0]!, view)
-        } catch (error) {
-          // The cleanup leaves a reused PID alone and still ends everything else.
-          if (!(error instanceof Error) || error.message !== 'process_identity_changed') throw error
-        }
+      if (!this.evidence.length && this.child.pid) throw new Error('process_cleanup_unconfirmed')
+      await retryInventory(async () => {
+        const view = await observe(this.probe)
+        if (this.evidence.length)
+          try {
+            this.inventory.add(this.evidence)
+            this.inventory.sample(this.evidence[0]!, view)
+          } catch (error) {
+            // The cleanup leaves a reused PID alone and still ends everything else.
+            if (!(error instanceof Error) || error.message !== 'process_identity_changed')
+              throw error
+          }
+      })
       await this.inventory.cleanup()
       await Promise.race([
         this.exited,

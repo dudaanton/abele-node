@@ -177,6 +177,10 @@ it('does not start a refused restore when it is repeated after a later message',
   s.finish()
   await expect(s.restore('slow')).rejects.toThrow('owner_restart_required')
   nothingRestored(s)
+  await expect(s.restart().restore('slow')).rejects.toMatchObject({
+    code: 'owner_restart_required',
+    details: { code: 'owner_restart_required', session_id: s.session_id },
+  })
 })
 it.each(['retry', 'edit', 'rewind'])(
   'lets the owner %s a chat that is already stopped',

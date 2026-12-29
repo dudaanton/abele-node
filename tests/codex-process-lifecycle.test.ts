@@ -12,6 +12,10 @@ vi.mock('node:child_process', async (original) => ({
   ...(await original<typeof import('node:child_process')>()),
   spawn: vi.fn(),
 }))
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  uptime: () => 86_400,
+}))
 afterEach(() => {
   vi.restoreAllMocks()
   vi.useRealTimers()
@@ -69,7 +73,7 @@ it('forgets a recycled child even when its exit was between samples, without sig
       if (pid === identity.pid || pid === -identity.group) live.delete(identity.pid)
     return true
   })
-  const cleanup = inventory.cleanup()
+  const cleanup = expect(inventory.cleanup()).resolves.toBeUndefined()
   await vi.runAllTimersAsync()
   await cleanup
   expect(live.get(unrelated.pid)).toEqual(unrelated)
@@ -111,7 +115,7 @@ it('still fences a changed root while sampling, and a cleanup leaves the replace
   inventory.add([root, child])
   expect(() => inventory.sample(root)).toThrow('process_identity_changed')
   const kill = vi.spyOn(process, 'kill').mockImplementation(() => true)
-  const cleanup = inventory.cleanup()
+  const cleanup = expect(inventory.cleanup()).resolves.toBeUndefined()
   await vi.runAllTimersAsync()
   await cleanup
   expect(kill).not.toHaveBeenCalled()
@@ -137,7 +141,15 @@ it('keeps the persisted inventory intact when a later probe fails during refresh
   expect(persist).toHaveBeenCalledExactlyOnceWith([root, child])
 })
 
-async function peerFixture(test: (peer: RpcPeer) => Promise<void>) {
+async function peerFixture(
+  test: (
+    peer: RpcPeer,
+    persist: ReturnType<typeof vi.fn>,
+    changeRoot: (p: ProcessIdentity) => void
+  ) => Promise<void>
+) {
+  let actual = root
+  const persist = vi.fn()
   vi.useFakeTimers()
   const dir = mkdtempSync(resolve('.scratch/codex-sampler-'))
   const child = Object.assign(new EventEmitter(), {
@@ -165,10 +177,10 @@ async function peerFixture(test: (peer: RpcPeer) => Promise<void>) {
       },
       cwd: dir,
       home: dir,
-      processes() {},
-      probe: { identity: () => root, groupMembers: () => [root] },
+      processes: persist,
+      probe: { identity: () => actual, groupMembers: () => [actual] },
     })
-    await test(peer)
+    await test(peer, persist, (p) => (actual = p))
   } finally {
     vi.mocked(CodexProcessInventory.prototype.sample).mockRestore?.()
     await peer?.close()
@@ -181,27 +193,34 @@ it.each([
   'process_inventory_unavailable',
   'codex_process_inventory_unavailable',
 ])(
-  'retries transient %s failures and resets the consecutive failure budget after recovery',
+  'survives indefinite %s outages and refreshes the persisted inventory after recovery',
   async (message) => {
-    await peerFixture(async (peer) => {
+    await peerFixture(async (peer, persist, changeRoot) => {
+      const actualSample = CodexProcessInventory.prototype.sample
+      let unavailable = true
       const sample = vi
         .spyOn(CodexProcessInventory.prototype, 'sample')
-        .mockImplementationOnce(() => {
-          throw new Error(message)
+        .mockImplementation(function (this: CodexProcessInventory, ...args) {
+          if (unavailable) throw new Error(message)
+          return actualSample.apply(this, args)
         })
-        .mockImplementationOnce(() => {
-          throw new Error(message)
-        })
-      await vi.advanceTimersByTimeAsync(1000)
-      expect(peer.signal.aborted).toBe(false)
-      await vi.advanceTimersByTimeAsync(500) // successful sample resets the retry budget
-      sample.mockImplementation(() => {
-        throw new Error(message)
-      })
-      await vi.advanceTimersByTimeAsync(1000)
-      expect(peer.signal.aborted).toBe(false)
-      await vi.advanceTimersByTimeAsync(500)
-      expect(await peer.lost).toBe(`codex_process_inventory_unavailable:${message}`)
+      for (const group of [root.group + 1, root.group + 2]) {
+        unavailable = true
+        const previous = persist.mock.lastCall
+        const before = sample.mock.calls.length
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(peer.signal.aborted).toBe(false)
+        expect(sample.mock.calls.length).toBeGreaterThan(before + 3)
+        expect(persist.mock.lastCall).toBe(previous)
+        const moved = { ...root, group }
+        changeRoot(moved)
+        unavailable = false
+        await vi.advanceTimersByTimeAsync(4000)
+        expect(persist).toHaveBeenLastCalledWith([moved])
+        sample.mockClear()
+        await vi.advanceTimersByTimeAsync(500)
+        expect(sample).toHaveBeenCalledOnce()
+      }
     })
   }
 )

@@ -1,10 +1,15 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createRunIpc, cleanupRunIpc, HOST_PROTOCOL } from '@abele/provider-claude'
 import type { ProcessIdentity } from '@abele/provider-contract'
 import { startPiLiveSession } from '../packages/provider-pi/src/live.js'
 import { createWorkerCore } from '../packages/provider-pi/src/worker-core.js'
+
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  uptime: () => 86400,
+}))
 
 // One pi process lives across many turns: its limits are about what is open at once.
 const cleanups: (() => unknown)[] = []
@@ -13,7 +18,7 @@ afterEach(async () => {
 })
 
 /** The daemon's half, attached to a host double that speaks for the worker. */
-async function daemon() {
+async function daemon(probeRead = () => {}) {
   const ipc = createRunIpc()
   let server!: Server, socket!: Socket
   const written: any[] = [],
@@ -55,8 +60,14 @@ async function daemon() {
       config: {} as never,
       detachedMs: 1000,
       probe: {
-        identity: (pid) => running.get(pid),
-        groupMembers: (leader) => [...running.values()].filter((p) => p.group === leader.group),
+        identity: (pid) => {
+          probeRead()
+          return running.get(pid)
+        },
+        groupMembers: (leader) => {
+          probeRead()
+          return [...running.values()].filter((p) => p.group === leader.group)
+        },
       },
     },
     {
@@ -186,4 +197,50 @@ it('runs any number of commands one after another, and bounds how many run at on
   expect(sent).toHaveLength(before)
   await core.groups.reaped(group(5000))
   await expect(core.groups.claim(extra)).resolves.toBeUndefined()
+})
+
+it('retries unavailable claim and release verification before acknowledging either', async () => {
+  let failures = 1
+  const d = await daemon(() => {
+    if (failures-- > 0) throw new Error('process_probe_unavailable')
+  })
+  const evidence = group(100_000_000)
+  d.running.set(evidence.pid, evidence)
+  d.say({ kind: 'process_claim', id: 'claim', evidence })
+  expect(await d.reply('registered', 'claim')).toMatchObject({ confirmed: true })
+  expect(d.recorded.at(-1)).toEqual([evidence])
+  failures = 1
+  d.running.delete(evidence.pid)
+  d.say({ kind: 'group_reaped', id: 'release', evidence })
+  expect(await d.reply('registered', 'release')).toMatchObject({ confirmed: true })
+  expect(d.recorded.at(-1)).toEqual([])
+})
+
+it('keeps a claim gated and its anchor recorded beyond the former registration deadline', async () => {
+  vi.useFakeTimers()
+  const sent: any[] = []
+  const core = createWorkerCore(
+    (m) => sent.push(m),
+    new AbortController().signal,
+    () => true
+  )
+  const evidence = group(93001)
+  let admitted = false
+  try {
+    const claim = core.groups.claim(evidence).then(() => {
+      admitted = true
+    })
+    const result = expect(claim).resolves.toBeUndefined()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(admitted).toBe(false)
+    expect(core.owned.get(evidence.pid)).toEqual(evidence)
+    core.resync()
+    expect(sent[1]).toEqual(sent[0])
+    core.handle({ kind: 'registered', id: sent[0].id, confirmed: true }, false)
+    await result
+    expect(admitted).toBe(true)
+  } finally {
+    core.release()
+    vi.useRealTimers()
+  }
 })

@@ -14,12 +14,13 @@ import {
   verifyRunIpc,
   HOST_PROTOCOL,
   SESSION_HOST,
+  ProcessSnapshot,
   ProcessSupervisor,
+  compareIn,
   groupGone,
-  inheritedFingerprint,
+  retryInventory,
   observe,
   recordedProcess,
-  sameProcess,
   type ProcessIdentity,
   type ProcessProbe,
   type RecordedProcess,
@@ -218,41 +219,49 @@ export async function startPiLiveSession(
         answer?.delivered() === true
       questions.delete(m.id)
       write({ kind: 'confirmed', id: m.id, confirmed })
-    } else if (m.kind === 'process_claim') {
+    } else if (m.kind === 'process_claim' || m.kind === 'group_reaped') {
       if (claims.has(m.id)) return
       markSeen(claims, m.id)
-      const p = m.evidence
-      const actual = launch.probe.identity(p.pid)
-      // The worker writes the start as every release reads it, in the zone the node had then.
-      const verdict = actual && sameProcess(p, actual, () => inheritedFingerprint(actual))
-      if (
-        p.pid !== p.group ||
-        p.pid === childPid ||
-        p.pid === process.pid ||
-        !actual ||
-        p.group !== actual.group ||
-        !(verdict === 'same' || (verdict === 'unknown' && /\d:\d\d:\d\d/.test(p.fingerprint)))
-      )
-        throw new Error('invalid_process_claim')
-      claimed.set(p.pid, actual)
-      save() // committed before the shell may start in that group
-      write({ kind: 'registered', id: m.id, confirmed: true })
-    } else if (m.kind === 'group_reaped') {
-      if (claims.has(m.id)) return
-      markSeen(claims, m.id)
-      const p = m.evidence,
-        known = claimed.get(p.pid) ?? evidence.get(p.pid)
-      if (
-        p.pid !== p.group ||
-        (known && sameProcess(p, known, () => inheritedFingerprint(known)) === 'replaced')
-      )
-        throw new Error('invalid_group_release')
-      // The host may have dropped it already: what matters is that nothing of it runs.
-      if (!groupGone(p, launch.probe)) throw new Error('process_cleanup_unconfirmed')
-      claimed.delete(p.pid)
-      evidence.delete(p.pid)
-      save()
-      write({ kind: 'registered', id: m.id, confirmed: true })
+      void retryInventory(async () => {
+        const p = m.evidence
+        const view = await observe(launch.probe)
+        if (view instanceof ProcessSnapshot) await view.recognise([p], true)
+        abort.signal.throwIfAborted()
+        if (m.kind === 'process_claim') {
+          if (p.pid !== p.group || p.pid === childPid || p.pid === process.pid)
+            throw new Error('invalid_process_claim')
+          const actual = view.identity(p.pid)
+          // A cancelled, unadmitted anchor can disappear while verification is pending.
+          if (!actual) return write({ kind: 'registered', id: m.id, confirmed: false })
+          // The worker writes the legacy start in the zone the node had then.
+          const verdict = compareIn(view)(p, actual)
+          if (
+            p.group !== actual.group ||
+            !(verdict === 'same' || (verdict === 'unknown' && /\d:\d\d:\d\d/.test(p.fingerprint)))
+          )
+            throw new Error('invalid_process_claim')
+          claimed.set(p.pid, actual)
+        } else {
+          const known = claimed.get(p.pid) ?? evidence.get(p.pid)
+          if (
+            p.pid !== p.group ||
+            (known && (known.group !== p.group || compareIn(view)(p, known) === 'replaced'))
+          )
+            throw new Error('invalid_group_release')
+          const actual = view.identity(p.pid)
+          if (actual && compareIn(view)(known ?? p, actual) === 'replaced')
+            throw new Error('process_identity_changed')
+          if (!groupGone(known ?? p, view)) throw new Error('process_cleanup_unconfirmed')
+          claimed.delete(p.pid)
+          evidence.delete(p.pid)
+        }
+        save()
+        write({ kind: 'registered', id: m.id, confirmed: true })
+      }, abort.signal).catch((error) => {
+        if (abort.signal.aborted) return
+        reason ??= error instanceof Error ? error.message : 'sink_failure'
+        void stop().catch(() => {})
+      })
     } else if (m.kind === 'debugger_call') {
       if (debuggerCalls.has(m.id)) return
       void debuggerCall(m.id, m.name, m.args).catch(() => {})

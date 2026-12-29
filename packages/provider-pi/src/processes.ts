@@ -45,7 +45,7 @@ export function managedBashOperations(
         return await new Promise<{ exitCode: number | null }>((resolve, reject) => {
           rejectRun = reject
           signal.addEventListener('abort', abort, { once: true })
-          // Deadline for the empty anchor's ready/claim handshake; tool timeout
+          // Deadline for the empty anchor to announce itself; tool timeout
           // starts only after the durable claim admits shell execution.
           timer = setTimeout(() => reject(new Error('pi_shell_claim_deadline')), 5000)
           child.on('message', (raw) => {
@@ -55,6 +55,7 @@ export function managedBashOperations(
                 if (proof || m.evidence.pid !== child.pid || m.evidence.group !== child.pid)
                   throw Error('invalid_pi_shell_evidence')
                 proof = m.evidence
+                clearTimeout(timer)
                 await callbacks.claim(proof)
                 if (closed || signal.aborted) throw Error('aborted')
                 clearTimeout(timer)

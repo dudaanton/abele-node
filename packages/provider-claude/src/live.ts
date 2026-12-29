@@ -509,7 +509,12 @@ export async function startLiveSession(
       try {
         if (hostPid && !evidence.has(hostPid) && (await observe(launch.probe)).identity(hostPid))
           throw new Error('worker_identity_unconfirmed')
-        await ProcessSupervisor.cleanup([...evidence.values()], 500, launch.probe)
+        await ProcessSupervisor.cleanup(
+          [...evidence.values()],
+          500,
+          launch.probe,
+          childPid ? evidence.get(childPid) : undefined
+        )
         cleanupRunIpc(dir)
         confirmed = true
       } catch {}

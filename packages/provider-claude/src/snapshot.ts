@@ -2,10 +2,26 @@
 // or hang on a loaded machine, so the daemon never waits for it on its own thread: there is one
 // at a time, its answer serves everybody who asked meanwhile, and a failure slows the next one.
 import { execFile } from 'node:child_process'
+import { setTimeout as abortableDelay } from 'node:timers/promises'
 import type { ProcessIdentity, ProcessProbe } from '@abele/provider-contract'
-import { PREFIX, PS_ENVIRONMENT, sameProcess, startFingerprint, unchanged } from './evidence.js'
+import {
+  cachedInheritedFingerprint,
+  plainFingerprint,
+  rememberInheritedFingerprint,
+  PREFIX,
+  PS_ENVIRONMENT,
+  sameProcess,
+  startFingerprint,
+  unchanged,
+  type RecordedProcess,
+} from './evidence.js'
 
 const LIMIT_MS = 2000
+const ACTIVE_MS = 500
+const MAX_ACTIVE_BACKOFF_MS = 4000
+
+export const recentProcessActivity = (lastActivity: number) =>
+  performance.now() - lastActivity < 60_000
 type PsOptions = { env?: NodeJS.ProcessEnv; accept?: number[]; limitMs?: number }
 /** `done` is called once, when `ps` is gone; so the output leaves out this `ps` itself. It ran in
  * the group of its starter, and a worker that ends its own group must be able to find it empty. */
@@ -112,6 +128,9 @@ export class ProcessSnapshot implements ProcessProbe {
       .filter((row) => row.pid > 1 && !row.state.startsWith('Z') && filter(row))
       .map((row) => this.read(row))
   }
+  lists(pid: number) {
+    return this.rows.has(pid)
+  }
   groupMembers = (leader: ProcessIdentity): ProcessIdentity[] => {
     // Even a zombie leader fences its group's number by its identity.
     const row = this.rows.get(leader.pid)
@@ -139,22 +158,83 @@ export class ProcessSnapshot implements ProcessProbe {
   }
   /** Reads the start of processes recorded by an earlier release the way that release did, so
    * that comparing them needs no process of its own. */
-  async recognise(recorded: Iterable<ProcessIdentity>) {
+  async recognise(recorded: Iterable<ProcessIdentity>, required = false) {
     const pids = [...recorded]
       .filter((p) => !p.fingerprint.startsWith(PREFIX) && this.rows.has(p.pid))
       .map((p) => p.pid)
     if (!pids.length) return
-    const output = await readPs(['-p', pids.join(','), '-o', 'pid=', '-o', 'lstart='], {
-      accept: [0, 1],
-    }).catch(() => '')
-    for (const line of output.split('\n')) {
-      const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
-      if (m) this.inherited.set(Number(m[1]), m[2]!)
+    try {
+      const output = await readPs(['-p', pids.join(','), '-o', 'pid=', '-o', 'lstart='], {
+        accept: [0, 1],
+      })
+      for (const line of output.split('\n')) {
+        const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
+        if (m) this.inherited.set(Number(m[1]), m[2]!)
+      }
+      if (required && pids.some((pid) => !this.inherited.has(pid)))
+        throw new Error('process_probe_unavailable')
+    } catch (error) {
+      if (required) throw error
     }
   }
   private inheritedStart = (pid: number) => this.inherited.get(pid)
   compare = (recorded: ProcessIdentity, actual: ProcessIdentity) =>
     sameProcess(recorded, actual, this.inheritedStart)
+}
+
+/** The wire always carries birth evidence, even before its legacy text can be verified. */
+export function cachedProcessRecords(evidence: ProcessIdentity[]): RecordedProcess[] {
+  return evidence.map((p) =>
+    p.fingerprint.startsWith(PREFIX)
+      ? {
+          ...p,
+          start: p.fingerprint,
+          fingerprint: cachedInheritedFingerprint(p) ?? plainFingerprint(p),
+        }
+      : p
+  )
+}
+
+export async function fillLegacyFingerprints(
+  evidence: ProcessIdentity[],
+  isLive: (pid: number) => boolean = () => true
+) {
+  const missing = evidence.filter(
+    (p) => cachedInheritedFingerprint(p) === undefined && isLive(p.pid)
+  )
+  if (!missing.length) return
+  const args = ['-p', missing.map(({ pid }) => pid).join(','), '-o', 'pid=']
+  const readStarts = async (env?: NodeJS.ProcessEnv) => {
+    const output = await readPs([...args, ...(env ? ['-o', 'stat='] : []), '-o', 'lstart='], {
+      accept: [0, 1],
+      env,
+    })
+    const rows = new Map<number, string>()
+    for (const line of output.split('\n')) {
+      const row = (
+        env ? /^\s*(\d+)\s+([RSDTtXIWU?]\S*)\s+(.+?)\s*$/ : /^\s*(\d+)\s+(.+?)\s*$/
+      ).exec(line)
+      if (row) rows.set(Number(row[1]), row[env ? 3 : 2]!)
+    }
+    return rows
+  }
+  try {
+    const legacy = await readStarts()
+    if (!legacy.size) return
+    const canonical = await readStarts(PS_ENVIRONMENT)
+    for (const p of missing) {
+      const start = canonical.get(p.pid)
+      const text = legacy.get(p.pid)
+      if (
+        start &&
+        text &&
+        sameProcess(p, { ...p, fingerprint: startFingerprint(p.pid, start) }) === 'same'
+      )
+        rememberInheritedFingerprint(p, text)
+    }
+  } catch (error) {
+    if (!inventoryUnavailable(error)) throw error
+  }
 }
 
 const ALL = ['-axo', 'pid=,ppid=,pgid=,uid=,stat=,lstart=']
@@ -163,6 +243,7 @@ type Request = {
   resolve(snapshot: ProcessSnapshot): void
   reject(error: Error): void
   urgent: boolean
+  active: Set<() => boolean>
 }
 export class ProcessSnapshots {
   private waiting?: Request
@@ -176,41 +257,50 @@ export class ProcessSnapshots {
   constructor(
     private read: (done: (error: Error | null, output: string) => void) => void = (done) =>
       ps(ALL, { env: PS_ENVIRONMENT }, done),
-    private everyMs = 2000
+    private everyMs = 2000,
+    private maxBackoffMs = 30_000
   ) {}
   /** For watching: the next snapshot of a steady, shared pace. */
-  next() {
-    return this.ask(false)
+  next(active?: () => boolean) {
+    return this.ask(false, active)
   }
   /** For acting on what it shows: taken after this call, as soon as possible. */
   fresh() {
     return this.ask(true)
   }
-  private ask(urgent: boolean) {
+  private ask(urgent: boolean, active?: () => boolean) {
     if (!this.waiting) {
       let resolve!: Request['resolve'], reject!: Request['reject']
       const promise = new Promise<ProcessSnapshot>((yes, no) => {
         resolve = yes
         reject = no
       })
-      this.waiting = { promise, resolve, reject, urgent }
+      this.waiting = { promise, resolve, reject, urgent, active: new Set() }
     }
     const { promise } = this.waiting
     this.waiting.urgent ||= urgent
+    if (active) this.waiting.active.add(active)
     this.schedule()
     return promise
   }
   private schedule() {
     clearTimeout(this.timer)
     if (!this.waiting || (this.running && !this.stuck)) return
-    const { urgent } = this.waiting
+    const { urgent, active } = this.waiting
+    const busy = [...active].some((isActive) => isActive())
     const pause = urgent
       ? this.failures && Math.min(250 * 2 ** (this.failures - 1), 1000)
-      : Math.min(this.everyMs * 2 ** this.failures, 30_000)
+      : busy
+        ? Math.min(ACTIVE_MS * 2 ** Math.max(0, this.failures - 1), MAX_ACTIVE_BACKOFF_MS)
+        : Math.min(this.everyMs * 2 ** this.failures, this.maxBackoffMs)
     const since = this.failures ? this.failedAt : urgent ? Number.NEGATIVE_INFINITY : this.startedAt
     const wait = since + pause - performance.now()
     if (wait <= 0) return this.start()
-    this.timer = setTimeout(() => this.start(), wait)
+    // Input or output can reactivate an idle request, even during backoff.
+    this.timer =
+      active.size && !urgent
+        ? setTimeout(() => this.schedule(), Math.min(wait, ACTIVE_MS))
+        : setTimeout(() => this.start(), wait)
     if (!urgent) this.timer.unref()
   }
   private start() {
@@ -247,4 +337,71 @@ export class ProcessSnapshots {
     })
   }
 }
-export const processSnapshots = new ProcessSnapshots()
+export const processSnapshots = new ProcessSnapshots(undefined, 2000, 4000)
+
+export function inventoryUnavailable(error: unknown) {
+  return (
+    error instanceof Error &&
+    [
+      'process_probe_unavailable',
+      'process_inventory_unavailable',
+      'codex_process_inventory_unavailable',
+    ].includes(error.message)
+  )
+}
+
+/** Cleanup needs a fresh result and must report when it cannot get one. */
+export async function retryInventory<T>(
+  read: () => T | Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  const deadline = Date.now() + 3000
+  let backoff = 25
+  for (;;) {
+    signal?.throwIfAborted()
+    try {
+      return await read()
+    } catch (error) {
+      if (!inventoryUnavailable(error) || (!signal && Date.now() >= deadline)) throw error
+      if (signal) await abortableDelay(backoff, undefined, { signal })
+      else await new Promise((resolve) => setTimeout(resolve, backoff))
+      backoff = Math.min(backoff * 2, signal ? 4000 : 250)
+    }
+  }
+}
+
+/** Observe serially, retaining evidence through outages. Cancel also fences a pending read. */
+export function watchProcesses<T>(
+  read: () => T | Promise<T>,
+  update: (view: T) => void | Promise<void>,
+  fail: (error: unknown) => void,
+  pacedRead = false
+) {
+  let stopped = false
+  let backoff = ACTIVE_MS
+  const sample = async () => {
+    let delay = ACTIVE_MS
+    let readSucceeded = false
+    try {
+      const view = await read()
+      readSucceeded = true
+      if (stopped) return
+      await update(view)
+      backoff = ACTIVE_MS
+    } catch (error) {
+      if (stopped) return
+      if (!inventoryUnavailable(error)) return fail(error)
+      // A shared read already has a backoff measured from the time it failed.
+      if (!pacedRead || readSucceeded) {
+        delay = backoff
+        backoff = Math.min(backoff * 2, MAX_ACTIVE_BACKOFF_MS)
+      }
+    }
+    if (!stopped) timer = setTimeout(sample, delay)
+  }
+  let timer = setTimeout(sample, ACTIVE_MS)
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+  }
+}

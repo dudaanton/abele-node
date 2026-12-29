@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { ProcessIdentity, ProcessProbe } from '@abele/provider-contract'
 import { sameProcess } from './evidence.js'
-import { processSnapshots, readPs } from './snapshot.js'
+import { processSnapshots, readPs, retryInventory } from './snapshot.js'
 import { ProcessSupervisor, observe, systemProcessProbe } from './supervisor.js'
 
 export const newRunMarker = () => randomBytes(32).toString('hex')
@@ -82,7 +82,7 @@ export async function cleanupMarkedRun(
 ) {
   let owned = evidence
   const find = async () => {
-    const marked = await sweep()
+    const marked = await retryInventory(sweep)
     if (marked.length) {
       owned = [...new Map([...owned, ...marked].map((p) => [p.pid, p])).values()]
       persist(owned)

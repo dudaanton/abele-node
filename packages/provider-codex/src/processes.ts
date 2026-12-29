@@ -7,6 +7,7 @@ import {
   markedProcesses as sweepMarked,
   newRunMarker,
   observe,
+  retryInventory,
   sameProcess,
   systemProcessProbe,
 } from '@abele/provider-claude'
@@ -35,6 +36,9 @@ export class CodexProcessInventory {
     ) => ProcessIdentity[] | Promise<ProcessIdentity[]> = markedProcesses
   ) {
     validateProcessMarker(marker)
+  }
+  hasDescendants(root: ProcessIdentity) {
+    return [...this.evidence.keys()].some((pid) => pid !== root.pid)
   }
   add(fresh: ProcessIdentity[]) {
     let changed = false
@@ -94,7 +98,7 @@ export class CodexProcessInventory {
   }
   /** The marker proves ownership by itself, whatever was recorded at the same PID before. */
   private async mark() {
-    const marked = await this.sweep(this.marker, this.probe)
+    const marked = await retryInventory(() => this.sweep(this.marker, this.probe))
     let changed = false
     for (const identity of marked) {
       const known = this.evidence.get(identity.pid)
@@ -107,7 +111,9 @@ export class CodexProcessInventory {
   async cleanup() {
     for (let pass = 0; pass < 3; pass++) {
       await this.mark()
-      this.refresh(undefined, await observe(this.probe, this.evidence.values()))
+      await retryInventory(async () =>
+        this.refresh(undefined, await observe(this.probe, this.evidence.values()))
+      )
       await ProcessSupervisor.cleanup([...this.evidence.values()], 100, this.probe)
       if (!(await this.mark())) return
     }

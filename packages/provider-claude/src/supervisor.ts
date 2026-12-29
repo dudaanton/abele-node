@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 
 import type { ProcessIdentity, ProcessProbe } from '@abele/provider-contract'
 import { beforeBoot, processState, sameProcess, unchanged } from './evidence.js'
-import { ProcessSnapshot, processSnapshots } from './snapshot.js'
+import { ProcessSnapshot, processSnapshots, retryInventory } from './snapshot.js'
 export type { ProcessIdentity, ProcessProbe } from '@abele/provider-contract'
 export function identity(pid: number): ProcessIdentity | undefined {
   const observed = processState(pid)
@@ -68,7 +68,8 @@ export class ProcessSupervisor {
   static async cleanup(
     evidence: ProcessIdentity[],
     grace = 500,
-    probe: ProcessProbe = systemProcessProbe
+    probe: ProcessProbe = systemProcessProbe,
+    root?: ProcessIdentity
   ): Promise<void> {
     const collected = new Map(evidence.map((p) => [p.pid, p])),
       uncertain = new Set<number>()
@@ -76,37 +77,30 @@ export class ProcessSupervisor {
     // One look serves a whole round of signals, which follows it without a pause.
     let view: ProcessProbe | undefined
     // Retry unavailable probes, never changed identities or signal failures.
-    const retryProbe = async <T>(read: (view: ProcessProbe) => T): Promise<T> => {
-      const deadline = Date.now() + 3000
-      let backoff = 25
-      for (;;) {
+    const retryProbe = <T>(read: (view: ProcessProbe) => T) =>
+      retryInventory(async () => {
         try {
           view ??= await observe(probe, collected.values())
           return read(view)
         } catch (error) {
           view = undefined
-          if (
-            !(error instanceof Error) ||
-            !['process_probe_unavailable', 'process_inventory_unavailable'].includes(
-              error.message
-            ) ||
-            Date.now() >= deadline
-          )
-            throw error
-          await delay(backoff)
-          backoff = Math.min(backoff * 2, 250)
+          throw error
         }
-      }
-    }
+      })
     /** The recorded process as it runs now, or nothing to signal. */
     const confirm = async (recorded: ProcessIdentity) => {
-      const { actual, verdict } = await retryProbe((view) => {
+      const { actual, verdict, listed } = await retryProbe((view) => {
         const actual = view.identity(recorded.pid)
-        return { actual, verdict: actual && compareIn(view)(recorded, actual) }
+        return {
+          actual,
+          verdict: actual && compareIn(view)(recorded, actual),
+          listed: view instanceof ProcessSnapshot && view.lists(recorded.pid),
+        }
       })
       if (!actual) {
         // Its group number may belong to somebody else since the machine started again.
-        if (beforeBoot(recorded)) collected.delete(recorded.pid)
+        if (recorded.pid === recorded.group && !listed && beforeBoot(recorded))
+          collected.delete(recorded.pid)
         return
       }
       if (verdict === 'same') {
@@ -118,19 +112,46 @@ export class ProcessSupervisor {
       if (verdict === 'unknown') uncertain.add(recorded.pid)
       collected.delete(recorded.pid)
     }
+    const leaderListed = (view: ProcessProbe, leader: ProcessIdentity) => {
+      if (view instanceof ProcessSnapshot) return view.lists(leader.pid)
+      const actual = view.identity(leader.pid)
+      return !!actual && actual.group === leader.group && compareIn(view)(leader, actual) === 'same'
+    }
+    const fencedViews = new Map<number, ProcessProbe>()
+    const collectGroup = (view: ProcessProbe, leader: ProcessIdentity) => {
+      const members = view.groupMembers(leader)
+      if (!leaderListed(view, leader)) {
+        fencedViews.delete(leader.pid)
+        return members.some((member) => {
+          const known = collected.get(member.pid)
+          return !known || compareIn(view)(known, member) !== 'same'
+        })
+      }
+      fencedViews.set(leader.pid, view)
+      for (const member of members) collected.set(member.pid, member)
+      return false
+    }
     for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
       view = undefined
-      for (const recorded of leaders()) await confirm(recorded)
-      for (const leader of leaders())
-        for (const member of await retryProbe((view) => view.groupMembers(leader)))
-          collected.set(member.pid, member)
+      fencedViews.clear()
+      if (root) {
+        const descendants = await retryProbe((view) => {
+          if (!(view instanceof ProcessSnapshot)) return []
+          const actual = view.identity(root.pid)
+          return actual && view.compare(root, actual) === 'same' ? view.descendants(root.pid) : []
+        })
+        for (const p of descendants) collected.set(p.pid, p)
+      }
+      // Refresh group moves before listing groups, including a member that became a leader.
+      for (const recorded of [...collected.values()]) await confirm(recorded)
+      for (const leader of leaders()) await retryProbe((view) => collectGroup(view, leader))
       const signalledGroups = new Set<number>()
       for (const expected of [...collected.values()].reverse()) {
         if (expected.pid === process.pid) continue
         const actual = await confirm(expected)
         if (!actual) continue
-        const leader =
-          actual.group !== process.pid ? leaders().find((p) => p.pid === actual.group) : undefined
+        const group = leaders().find((p) => p.pid === actual.group && p.pid !== process.pid)
+        const leader = group && view && fencedViews.get(group.pid) === view ? group : undefined
         try {
           if (leader) {
             if (!signalledGroups.has(actual.group)) {
@@ -164,13 +185,15 @@ export class ProcessSupervisor {
     for (;;) {
       view = undefined
       const live = await retryProbe((view) => {
-        for (const leader of leaders())
-          for (const member of view.groupMembers(leader)) collected.set(member.pid, member)
-        return [...collected.values()].some((expected) => {
+        let unproven = false
+        for (const leader of leaders()) unproven = collectGroup(view, leader) || unproven
+        const recordedLive = [...collected.values()].some((expected) => {
           if (expected.pid === process.pid) return false
           const actual = view.identity(expected.pid)
           return actual && compareIn(view)(expected, actual) !== 'replaced'
         })
+        if (!recordedLive && unproven) throw new Error('process_cleanup_unconfirmed')
+        return recordedLive
       })
       if (!live) {
         if (uncertain.size) throw new Error('process_identity_changed')

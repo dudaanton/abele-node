@@ -155,3 +155,47 @@ it('does not list its own ps, which would keep the group of its starter alive', 
   const seen = await new ProcessSnapshots().fresh()
   expect(seen.descendants(process.pid).map((found) => found.pid)).toEqual([process.pid])
 })
+
+it('shares a half-second cadence while any waiting session is active', async () => {
+  const f = fixture()
+  const first = f.snapshots.next()
+  f.end()
+  await first
+  let busy = false
+  const idle = f.snapshots.next()
+  const active = f.snapshots.next(() => busy)
+  await f.after(250)
+  busy = true
+  await f.after(250)
+  expect(f.started()).toBe(2)
+  f.end()
+  expect(await active).toBe(await idle)
+  expect(f.most()).toBe(1)
+})
+
+it('backs off active failures from 500 ms and resets on recovery', async () => {
+  const f = fixture()
+  let request = f.snapshots.next(() => true)
+  for (const [index, delay] of [500, 1000, 2000, 4000, 4000].entries()) {
+    const failed = failure(request)
+    expect(f.started()).toBe(index + 1)
+    f.end(new Error('ps failed'))
+    expect(await failed).toBe('process_inventory_unavailable')
+    request = f.snapshots.next(() => true)
+    await f.after(delay - 1)
+    expect(f.started()).toBe(index + 1)
+    await f.after(1)
+    expect(f.started()).toBe(index + 2)
+  }
+  f.end()
+  await request
+  const failed = failure(f.snapshots.next(() => true))
+  await f.after(500)
+  f.end(new Error('ps failed'))
+  await failed
+  const recovered = f.snapshots.next(() => true)
+  await f.after(500)
+  expect(f.started()).toBe(8)
+  f.end()
+  await recovered
+})

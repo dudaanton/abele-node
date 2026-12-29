@@ -65,6 +65,7 @@ export async function startCodexTurn(
     configArgs: launchOverrides(paths),
     processes: (p) => sink.processes(p),
     probe: options.probe,
+    hasActiveTurn: () => !!mapper.turnId && !mapper.result,
     notification: (msg) => {
       mapper.notification(msg)
       if (mapper.result) resolveTerminal()

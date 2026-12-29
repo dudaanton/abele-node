@@ -156,7 +156,12 @@ export interface ClientState {
   outbox: OutboxEntry[]
   results: Record<
     string,
-    { result?: unknown; error?: string; request?: { method: string; params: unknown } }
+    {
+      result?: unknown
+      error?: string
+      details?: Record<string, unknown>
+      request?: { method: string; params: unknown }
+    }
   >
 }
 /** Each transaction must isolate, atomically commit and roll back on rejection. Namespace by installation. */
@@ -216,6 +221,8 @@ export class NodeClient {
   private settling?: string
   private listeners = new Set<(event: JournalEvent) => void>()
   private streams = new FollowedStreams()
+  /** The current attempt for each stream, separate from its slot reservation. */
+  private subscriptions = new Map<string, { channel: RequestChannel }>()
   constructor(
     readonly target: NodeConnection,
     readonly store: ClientStore,
@@ -255,13 +262,16 @@ export class NodeClient {
   }
   /** Follows saved streams again, as many as the node takes; the rest wait to be opened. */
   private async resume() {
+    const channel = this.channel
     const saved = await this.store.transaction((s) => Object.keys(s.cursors))
     let followed = 0
     for (const stream of this.streams.order(saved)) {
+      if (this.streams.full && !this.streams.hasSlot(stream)) continue
       const after_seq = await this.cursor(stream)
+      if (this.channel !== channel) throw new ChannelError('disconnected')
       // The host may have opened it, or others, meanwhile: never at the cost of those.
-      if (this.streams.has(stream)) continue
-      if (this.streams.full) break
+      if (this.streams.has(stream) || this.subscriptions.has(stream)) continue
+      if (this.streams.full && !this.streams.hasSlot(stream)) continue
       try {
         await this.follow(stream, after_seq)
         followed++
@@ -278,28 +288,52 @@ export class NodeClient {
       RequestChannel.debug('[Abele node] saved streams', { saved: saved.length, followed })
   }
   /** No await before the requests are sent: the order here is the order on the wire. */
-  private follow(stream: string, after_seq: number): Promise<unknown> {
+  private async follow(stream: string, after_seq: number): Promise<unknown> {
     const { channel, streams } = this
-    if (!channel) return Promise.reject(new ChannelError('disconnected'))
-    const already = streams.has(stream)
-    for (const least of streams.add(stream))
-      channel.request('stream.unsubscribe', { stream_id: least }).catch((error: unknown) => {
-        const reason = error instanceof ChannelError ? error.code : 'failed'
-        RequestChannel.debug('[Abele node] stream not left', { reason })
-        if (this.channel === channel && isRefusal(error)) streams.restore(least)
-      })
-    return channel.request('stream.subscribe', { stream_id: stream, after_seq }).catch((error) => {
-      if (this.channel === channel && !already && isRefusal(error)) {
+    if (!channel) throw new ChannelError('disconnected')
+    const attempt = { channel }
+    const current = () =>
+      this.channel === attempt.channel && this.subscriptions.get(stream) === attempt
+    this.subscriptions.set(stream, attempt)
+    for (const eviction of streams.reserve(stream)) {
+      this.subscriptions.delete(eviction.stream)
+      channel
+        .request('stream.unsubscribe', { stream_id: eviction.stream })
+        .catch((error: unknown) => {
+          const reason = error instanceof ChannelError ? error.code : 'failed'
+          RequestChannel.debug('[Abele node] stream not left', { reason })
+          if (this.channel === channel && isRefusal(error)) streams.restore(eviction)
+        })
+    }
+    const subscribe = (cursor: number) =>
+      channel.request('stream.subscribe', { stream_id: stream, after_seq: cursor })
+    try {
+      let result: unknown
+      try {
+        result = await subscribe(after_seq)
+      } catch (error) {
+        if (!(error instanceof ChannelError) || error.code !== 'outcome_unknown' || !current())
+          throw error
+        const cursor = await this.cursor(stream)
+        if (!current()) throw error
+        result = await subscribe(cursor)
+      }
+      if (current()) streams.acknowledge(stream)
+      return result
+    } catch (error) {
+      if (current() && !streams.has(stream) && isRefusal(error)) {
         streams.remove(stream)
         // A node that follows no more has no place for another one either.
-        if (error.code === 'subscription_limit') throw error
+        if (error instanceof ChannelError && error.code === 'subscription_limit') throw error
         this.refill(channel).catch((failure: unknown) => {
           const reason = failure instanceof ChannelError ? failure.code : 'failed'
           RequestChannel.debug('[Abele node] stream not taken back', { reason })
         })
       }
       throw error
-    })
+    } finally {
+      if (current()) this.subscriptions.delete(stream)
+    }
   }
   /** Takes back what made room for a stream the node then refused, from its own cursor. */
   private async refill(channel: RequestChannel) {
@@ -310,7 +344,7 @@ export class NodeClient {
       const after_seq = await this.cursor(stream)
       if (this.channel !== channel || streams.full) return
       // Whoever opened it meanwhile follows it already.
-      if (!streams.has(stream)) await this.follow(stream, after_seq)
+      if (!streams.hasSlot(stream)) await this.follow(stream, after_seq)
     }
   }
   /** For injected transport tests/adapters; connect() is the usual API. */
@@ -321,11 +355,13 @@ export class NodeClient {
     const requests = new RequestChannel(channel)
     this.channel = requests
     this.streams.reset()
+    this.subscriptions.clear()
     requests.onEvent = (event) => this.receive(event)
     requests.onClose = () => {
       if (this.channel === requests) {
         this.debugger.disconnected()
         this.channel = undefined
+        this.subscriptions.clear()
       }
     }
   }
@@ -333,6 +369,7 @@ export class NodeClient {
     this.debugger.disconnected()
     const channel = this.channel
     this.channel = undefined
+    this.subscriptions.clear()
     await channel?.close()
   }
   onEvent(listener: (event: JournalEvent) => void) {
@@ -488,7 +525,7 @@ export class NodeClient {
     await this.settle(operation_id)
     const receipt = await this.operationResult(operation_id)
     if (!receipt) throw new ChannelError('outcome_unknown')
-    if (receipt.error) throw new ChannelError(receipt.error)
+    if (receipt.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return receipt.result
   }
   async createSession(
@@ -696,7 +733,7 @@ export class NodeClient {
   }
   async fileMutationResult(operation_id: string) {
     const receipt = await this.operationResult(operation_id)
-    if (receipt?.error) throw new ChannelError(receipt.error)
+    if (receipt?.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return receipt ? FileMutationResultSchema.parse(receipt.result) : undefined
   }
   async readFile(workspace_id: string, path: string) {
@@ -760,7 +797,7 @@ export class NodeClient {
   }
   async reviewResult(operation_id: string) {
     const receipt = await this.operationResult(operation_id)
-    if (receipt?.error) throw new ChannelError(receipt.error)
+    if (receipt?.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return receipt ? ReviewResultSchema.parse(receipt.result) : undefined
   }
   /** Owner-only project browsing opt-in; never expose this mutation as a model tool. */
@@ -866,7 +903,7 @@ export class NodeClient {
   /** Refusals are durable receipts too; reconnect/retry never substitutes a new target. */
   async sendResult(operation_id: string): Promise<TurnAdmissionResult | undefined> {
     const receipt = await this.operationResult(operation_id)
-    if (receipt?.error) throw new ChannelError(receipt.error)
+    if (receipt?.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return receipt ? TurnAdmissionResultSchema.parse(receipt.result) : undefined
   }
   async prompts(session_id: string, after_id?: string, state?: Prompt['state']) {
@@ -922,7 +959,7 @@ export class NodeClient {
     await this.settle(id)
     const receipt = await this.operationResult(id)
     if (!receipt) throw new ChannelError('outcome_unknown')
-    if (receipt.error) throw new ChannelError(receipt.error)
+    if (receipt.error) throw new ChannelError(receipt.error, receipt.error, receipt.details)
     return PromptSchema.parse(receipt.result)
   }
   private async enqueue(method: string, params: unknown, retainedOperationId?: string) {
@@ -1072,6 +1109,7 @@ export class NodeClient {
   private async deliver(channel: RequestChannel, entry: OutboxEntry) {
     let result: unknown,
       error: string | undefined,
+      details: Record<string, unknown> | undefined,
       params = entry.params
     try {
       // Debugger intent cannot be blindly replayed, even if an old/custom
@@ -1086,6 +1124,7 @@ export class NodeClient {
       )
         throw e
       error = e.code
+      details = e.details
     }
     // Failure here intentionally retains the same operation ID for reconnect/retry.
     await this.store.transaction((s) => {
@@ -1096,7 +1135,7 @@ export class NodeClient {
         const request = { method: entry.method, params }
         s.operationRequests ??= {}
         s.operationRequests[entry.operation_id] = request
-        s.results[entry.operation_id] = { ...(error ? { error } : { result }), request }
+        s.results[entry.operation_id] = { ...(error ? { error, details } : { result }), request }
       }
       settleEntry(s, entry.operation_id, s.results[entry.operation_id]!, (e) =>
         this.sending.has(e.operation_id)

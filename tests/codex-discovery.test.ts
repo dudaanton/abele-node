@@ -8,6 +8,18 @@ import {
   checkManagedRequirements,
 } from '../packages/provider-codex/src/discovery.js'
 
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    accessSync: (path: Parameters<typeof fs.accessSync>[0], mode?: number) => {
+      if (path === '/opt/homebrew/bin/codex' || path === '/usr/local/bin/codex')
+        throw Object.assign(new Error('not in discovery fixtures'), { code: 'ENOENT' })
+      fs.accessSync(path, mode)
+    },
+  }
+})
+
 it('does not route unknown providers to Claude', async () => {
   const dir = mkdtempSync(resolve('.scratch/codex-registry-'))
   const adapter: any = { available: true, capabilities: () => ({ provider: 'claude' }) }

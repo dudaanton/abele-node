@@ -22,7 +22,16 @@ afterEach(async () => {
 })
 
 type Sent = { method: string; params: { stream_id: string; after_seq?: number } }
-async function setup() {
+type Fault = (stream: string, dispatchWithoutReply: () => void) => Promise<void> | undefined
+function interruptedSubscribe() {
+  let reject!: (error: ChannelError) => void
+  const promise = new Promise<void>((_, fail) => {
+    reject = fail
+  })
+  return { promise, reject }
+}
+
+async function setup(fault?: Fault) {
   const dir = mkdtempSync(resolve('.scratch/many-streams-'))
   const core = new NodeCore(resolve(dir, 'state'))
   cleanup.push(async () => {
@@ -42,8 +51,16 @@ async function setup() {
         up.end()
         down.end()
       }
+      const lost = new Set<string>()
       const served = serveChannel(
-        { send: async (b) => down.push(b), receive: () => up, close: end },
+        {
+          send: async (bytes) => {
+            const frame = FrameCodec.decode(bytes)
+            if (frame.kind !== 'response' || !lost.delete(frame.request_id)) down.push(bytes)
+          },
+          receive: () => up,
+          close: end,
+        },
         core,
         actor
       )
@@ -59,6 +76,13 @@ async function setup() {
         send: async (bytes) => {
           const frame = FrameCodec.decode(bytes)
           if (frame.kind === 'request') sent.push(frame as unknown as Sent)
+          if (frame.kind === 'request' && frame.method === 'stream.subscribe') {
+            const interrupted = fault?.((frame.params as Sent['params']).stream_id, () => {
+              lost.add(frame.request_id)
+              up.push(bytes)
+            })
+            if (interrupted) return interrupted
+          }
           up.push(bytes)
         },
         receive: () => ({ [Symbol.asyncIterator]: () => frames }),
@@ -101,7 +125,19 @@ async function setup() {
   }
   const texts = async (client: NodeClient, id: string) =>
     (await client.history(id)).map((e) => (e.data as { text: string }).text)
-  return { core, store, open, stream, append, save, chats, followed, texts, sent: () => sent }
+  return {
+    core,
+    store,
+    open,
+    connector,
+    stream,
+    append,
+    save,
+    chats,
+    followed,
+    texts,
+    sent: () => sent,
+  }
 }
 
 it('connects with more saved streams than the node follows, and forgets none', async () => {
@@ -278,4 +314,127 @@ it('takes back every chat whose place was refused, and only as many as there is 
     expect(now.has('chat-0')).toBe(false)
     expect(now.has('new')).toBe(true)
   })
+})
+
+it('repeats a dropped saved subscription on the same connection', async () => {
+  let attempts = 0
+  const s = await setup(() => {
+    if (++attempts === 1) return Promise.resolve()
+  })
+  s.stream('chat')
+  await s.save({ chat: 0 })
+  const client = s.open()
+  const shown: number[] = []
+  client.onEvent((e) => shown.push(e.seq))
+  await client.connect()
+  expect(attempts).toBe(2)
+  s.append('chat', 'live')
+  await vi.waitFor(() => expect(shown).toEqual([1]))
+})
+
+it('repeats a subscription whose reply was lost from the latest stored cursor', async () => {
+  const interruption = interruptedSubscribe()
+  let attempts = 0
+  const s = await setup((_, dispatchWithoutReply) => {
+    if (++attempts !== 1) return
+    dispatchWithoutReply()
+    return interruption.promise
+  })
+  s.stream('chat')
+  const client = s.open()
+  await client.connect()
+  const shown: number[] = []
+  client.onEvent((e) => shown.push(e.seq))
+  s.append('chat', 'replay')
+  const opening = client.subscribe('chat')
+  await vi.waitFor(() => expect(shown).toEqual([1]))
+  interruption.reject(new ChannelError('outcome_unknown'))
+  await opening
+  const subscriptions = s.sent().filter((r) => r.method === 'stream.subscribe')
+  expect(subscriptions.map((r) => r.params.after_seq)).toEqual([0, 1])
+  s.append('chat', 'live')
+  await vi.waitFor(() => expect(shown).toEqual([1, 2]))
+  expect(await s.texts(client, 'chat')).toEqual(['replay', 'live'])
+})
+
+it('keeps new channel slots when an attempt on a replaced channel fails', async () => {
+  const interruption = interruptedSubscribe()
+  let attempts = 0
+  const s = await setup(() => {
+    if (++attempts === 1) return interruption.promise
+  })
+  s.stream('chat')
+  const client = s.open()
+  await client.connect()
+  const old = expect(client.subscribe('chat')).rejects.toThrow('not_found')
+  await vi.waitFor(() => expect(attempts).toBe(1))
+  client.attach(await s.connector.connect())
+  client['channel']!.start()
+  await client.subscribe('chat')
+  interruption.reject(new ChannelError('not_found'))
+  await old
+  await client['resume']()
+  expect(attempts).toBe(2)
+})
+
+it('counts pending attempts against the slot limit', async () => {
+  const interruption = interruptedSubscribe()
+  let attempts = 0
+  const s = await setup((stream, dispatchWithoutReply) => {
+    if (stream !== 'pending' || ++attempts !== 1) return
+    dispatchWithoutReply()
+    return interruption.promise
+  })
+  await s.chats(SERVER_LIMIT - 1)
+  s.stream('pending')
+  s.stream('new')
+  const client = s.open()
+  await client.connect()
+  const opening = client.subscribe('pending')
+  await vi.waitFor(() => expect(s.followed().has('pending')).toBe(true))
+  await client.subscribe('new')
+  expect(s.followed().size).toBe(SERVER_LIMIT)
+  expect(s.followed().has('chat-0')).toBe(false)
+  interruption.reject(new ChannelError('outcome_unknown'))
+  await opening
+  expect(attempts).toBe(2)
+})
+
+it('does not repeat a pending subscription that was evicted', async () => {
+  const interruption = interruptedSubscribe()
+  let attempts = 0
+  const s = await setup((stream) => {
+    if (stream === 'pending' && ++attempts === 1) return interruption.promise
+  })
+  s.stream('pending')
+  const client = s.open()
+  await client.connect()
+  const opening = expect(client.subscribe('pending')).rejects.toThrow('outcome_unknown')
+  await vi.waitFor(() => expect(attempts).toBe(1))
+  const ids = Array.from({ length: SERVER_LIMIT }, (_, i) => `new-${i}`)
+  for (const id of ids) {
+    s.stream(id)
+    await client.subscribe(id)
+  }
+  expect(s.followed()).toEqual(new Set(ids))
+  interruption.reject(new ChannelError('outcome_unknown'))
+  await opening
+  expect(attempts).toBe(1)
+})
+
+it('stops after one repeat and can follow the stream at the next resume', async () => {
+  let attempts = 0
+  const s = await setup(() => {
+    if (++attempts <= 2) return Promise.reject(new ChannelError('outcome_unknown'))
+  })
+  s.stream('chat')
+  await s.save({ chat: 0 })
+  const client = s.open()
+  await expect(client.connect()).rejects.toThrow('outcome_unknown')
+  expect(client.connected).toBe(true)
+  expect(attempts).toBe(2)
+  await client['resume']()
+  expect(attempts).toBe(3)
+  s.append('chat', 'live')
+  await vi.waitFor(async () => expect(await s.texts(client, 'chat')).toEqual(['live']))
 })

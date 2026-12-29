@@ -3,6 +3,9 @@ const MAX_FOLLOWED = 256
 const CATALOG = 'catalog'
 const isMailbox = (stream: string) => stream.startsWith('delegation/')
 
+type Slot = 'reserved' | 'acknowledged'
+type Eviction = { stream: string; slot: Slot }
+
 /**
  * Which streams this device follows live. It keeps a cursor for every chat and mailbox it ever
  * followed, and a node follows a limited number at once: the catalogue first, then mailboxes and
@@ -18,14 +21,15 @@ export class FollowedStreams {
   private clock = 0
   /** Order of last use as saved, from the last connection. */
   private saved = new Map<string, number>()
-  private followed = new Set<string>()
+  // A reservation may already exist at the node even if its answer was lost.
+  private slots = new Map<string, Slot>()
   /** Given up on this connection to make room; events already on their way still arrive. */
-  private left = new Set<string>()
+  private left = new Map<string, Eviction>()
 
   /** A new connection follows nothing yet. */
   reset() {
-    this.followed = new Set()
-    this.left = new Set()
+    this.slots.clear()
+    this.left.clear()
   }
   open(stream: string) {
     this.opened.set(stream, ++this.clock)
@@ -36,41 +40,51 @@ export class FollowedStreams {
     return [...saved].sort((a, b) => this.compare(b, a))
   }
   has(stream: string) {
-    return this.followed.has(stream)
+    return this.slots.get(stream) === 'acknowledged'
+  }
+  hasSlot(stream: string) {
+    return this.slots.has(stream)
   }
   hasLeft(stream: string) {
     return this.left.has(stream)
   }
   get full() {
-    return this.followed.size >= MAX_FOLLOWED
+    return this.slots.size >= MAX_FOLLOWED
   }
   /** What to follow again now that there is room: what matters most of what was given up. */
   next(): string | undefined {
     if (this.full || !this.left.size) return
-    return [...this.left].reduce((a, b) => (this.compare(b, a) > 0 ? b : a))
+    return [...this.left.keys()].reduce((a, b) => (this.compare(b, a) > 0 ? b : a))
   }
-  /** Counts the stream as followed; returns what the node must stop following first. */
-  add(stream: string): string[] {
-    const out: string[] = []
-    if (!this.followed.has(stream))
+  /** Reserves room before sending a request and returns any subscription to leave first. */
+  reserve(stream: string): Eviction[] {
+    const evictions: Eviction[] = []
+    if (!this.slots.has(stream)) {
       while (this.full) {
-        const least = [...this.followed].reduce((a, b) => (this.compare(b, a) < 0 ? b : a))
-        this.followed.delete(least)
-        this.left.add(least)
-        out.push(least)
+        const least = [...this.slots.keys()].reduce((a, b) => (this.compare(b, a) < 0 ? b : a))
+        const eviction = { stream: least, slot: this.slots.get(least)! }
+        this.slots.delete(least)
+        this.left.set(least, eviction)
+        evictions.push(eviction)
       }
-    this.followed.add(stream)
+      this.slots.set(stream, 'reserved')
+    }
     this.left.delete(stream)
-    return out
+    return evictions
+  }
+  acknowledge(stream: string) {
+    this.slots.set(stream, 'acknowledged')
   }
   /** The node refused to follow it. */
   remove(stream: string) {
-    this.followed.delete(stream)
+    this.slots.delete(stream)
   }
-  /** The node refused to stop following it, so it still counts. */
-  restore(stream: string) {
+  /** A refused unsubscribe leaves the previous reservation in place if it still applies. */
+  restore(eviction: Eviction) {
+    const { stream, slot } = eviction
+    if (this.left.get(stream) !== eviction) return
     this.left.delete(stream)
-    this.followed.add(stream)
+    this.slots.set(stream, slot)
   }
   private compare(a: string, b: string) {
     const rank = (stream: string) =>

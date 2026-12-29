@@ -19,23 +19,13 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
     if (abort.aborted || !connected()) throw new Error('pi_parent_lost')
     const id = randomUUID()
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      registrations.set(id, { kind, evidence, resolve, reject })
+      try {
+        send({ kind, id, evidence })
+      } catch (error) {
         registrations.delete(id)
-        reject(new Error('process_registration_deadline'))
-      }, 5000)
-      registrations.set(id, {
-        kind,
-        evidence,
-        resolve: () => {
-          clearTimeout(timer)
-          resolve()
-        },
-        reject: (error) => {
-          clearTimeout(timer)
-          reject(error)
-        },
-      })
-      send({ kind, id, evidence })
+        reject(error)
+      }
     })
   }
   const groups = {
@@ -48,8 +38,9 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
     },
     reaped: async (evidence: ProcessIdentity) => {
       // Refused at the limit: the daemon never heard of this group.
-      if (!openGroups.delete(evidence.pid)) return
+      if (!openGroups.has(evidence.pid)) return
       if (!abort.aborted) await register('group_reaped', evidence)
+      openGroups.delete(evidence.pid)
       for (const [pid, member] of owned) if (member.group === evidence.group) owned.delete(pid)
     },
   }
@@ -200,6 +191,7 @@ export function createWorkerCore(send: WorkerSend, abort: AbortSignal, connected
       p.lost()
     }
   }
-  const cleanupOwned = () => ProcessSupervisor.cleanup([...owned.values()], 100)
+  const cleanupOwned = () =>
+    ProcessSupervisor.cleanup([...owned.values()], 100, undefined, owned.get(process.pid))
   return { owned, groups, ask, debuggerCall, handle, resync, release, cleanupOwned }
 }

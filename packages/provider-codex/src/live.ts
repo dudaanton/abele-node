@@ -108,6 +108,7 @@ export async function startCodexLiveSession(
     streamLimit: Number.POSITIVE_INFINITY,
     processes: (p) => sink.processes(p, true),
     probe: options.probe,
+    hasActiveTurn: () => !!turn,
     notification: (msg) => notification(msg),
     serverRequest: (msg, signal) => {
       const activeSignal = turn ? AbortSignal.any([signal, turn.abort.signal]) : AbortSignal.abort()

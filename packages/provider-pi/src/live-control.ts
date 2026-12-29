@@ -32,6 +32,9 @@ export const PI_BUILTIN_COMMANDS = [
 const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 export class PiLiveController {
   private running = false
+  get active() {
+    return this.running
+  }
   private interrupted = false
   private turnInputs: string[] = []
   /** Steered into the running prompt, not taken by the model yet; FIFO like the SDK's queue. */

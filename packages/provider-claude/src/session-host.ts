@@ -9,13 +9,20 @@ import { chmodSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import {
-  descendants,
-  groupMembers,
   identity,
   ProcessSupervisor,
+  systemProcessProbe,
   type ProcessIdentity,
 } from './supervisor.js'
-import { recordProcess, stillOwned, unchanged } from './evidence.js'
+import {
+  cachedProcessRecords,
+  fillLegacyFingerprints,
+  inventoryUnavailable,
+  processSnapshots,
+  recentProcessActivity,
+  watchProcesses,
+} from './snapshot.js'
+import { recordProcess, stillOwned, unchanged, type RecordedProcess } from './evidence.js'
 import { cleanupRunIpc, HOST_PROTOCOL } from './ipc.js'
 
 interface HostConfig {
@@ -34,11 +41,12 @@ let config: HostConfig
 let child: ChildProcessWithoutNullStreams | undefined
 const self = identity(process.pid)
 let inventory: ProcessIdentity[] = self ? [self] : []
-const probe = { identity, groupMembers: (leader: ProcessIdentity) => groupMembers(leader) }
 // The inventory the daemon last heard; an unchanged one is not sent again.
+let wireInventory: RecordedProcess[] = self ? [recordProcess(self)] : []
 let reported = ''
 let childEvidence: ProcessIdentity | undefined
-let timer: ReturnType<typeof setInterval> | undefined
+let recordedChild: RecordedProcess | undefined
+let cancelWatch: (() => void) | undefined
 let orphan: ReturnType<typeof setTimeout> | undefined
 let stopping = false
 let stopReason: string | undefined
@@ -53,6 +61,9 @@ let exited: { code: number | null; signal: string | null; reason?: string } | un
 // CLI requests that wait for an answer on stdin (permission questions), by request id.
 const outstanding = new Map<string, string>()
 let tail = ''
+let lastActivity = -Infinity
+let convertingLegacy = false
+let nextLegacyAttempt = 0
 // A character can be split across chunks; the question kept here is the one the owner answers.
 const utf8 = new StringDecoder('utf8')
 
@@ -60,17 +71,10 @@ async function stop(code = 1, reason?: string) {
   if (stopping) return
   stopping = true
   stopReason = reason
-  if (timer) clearInterval(timer)
+  cancelWatch?.()
   if (orphan) clearTimeout(orphan)
-  if (child?.pid && childEvidence) {
-    try {
-      const actual = identity(child.pid)
-      if (actual && unchanged(childEvidence, actual))
-        inventory = [...inventory, ...descendants(child.pid)]
-    } catch {}
-  }
   try {
-    await ProcessSupervisor.cleanup(inventory)
+    await ProcessSupervisor.cleanup(inventory, 500, systemProcessProbe, childEvidence)
     cleanupRunIpc(config.ipc)
   } catch {
     code = 1
@@ -79,6 +83,14 @@ async function stop(code = 1, reason?: string) {
 }
 const send = (message: unknown) => {
   if (attached && !attached.destroyed) attached.write(JSON.stringify(message) + '\n')
+}
+const publishInventory = () => {
+  const records = cachedProcessRecords(inventory)
+  const current = JSON.stringify(records)
+  if (current === reported) return
+  wireInventory = records
+  reported = current
+  send({ kind: 'inventory', evidence: records })
 }
 const flush = (from: number) => {
   let offset = base
@@ -112,7 +124,7 @@ const detachedWait = () => {
   if (orphan) clearTimeout(orphan)
   orphan = setTimeout(() => void stop(), config.detachedMs)
 }
-// Only lines that may carry a pending CLI request are parsed.
+// Only decode lines that may carry a pending CLI control request.
 const track = (data: Buffer) => {
   const text = tail + utf8.write(data)
   const lines = text.split('\n')
@@ -172,8 +184,8 @@ const accept = (socket: Socket) => {
         send({
           kind: 'attached',
           version: HOST_PROTOCOL,
-          inventory: inventory.map(recordProcess),
-          child: childEvidence ? recordProcess(childEvidence) : null,
+          inventory: wireInventory,
+          child: recordedChild ?? null,
           pending: [...outstanding.values()],
         })
         flush(m.offset)
@@ -182,13 +194,15 @@ const accept = (socket: Socket) => {
       }
       if (attached !== socket) return void socket.destroy()
       if (m?.kind === 'write' && typeof m.line === 'string') {
-        if (m.line.includes('control_response'))
-          try {
-            const r = JSON.parse(m.line)
-            if (r?.type === 'control_response') outstanding.delete(String(r.response?.request_id))
-          } catch {}
-        if (child && !child.stdin.destroyed && !child.stdin.writableEnded)
+        try {
+          const message = JSON.parse(m.line)
+          if (message?.type === 'control_response')
+            outstanding.delete(String(message.response?.request_id))
+        } catch {}
+        if (child && !child.stdin.destroyed && !child.stdin.writableEnded) {
+          lastActivity = performance.now()
           child.stdin.write(m.line + '\n')
+        }
       } else if (m?.kind === 'ack' && Number.isSafeInteger(m.offset)) acknowledge(m.offset)
       else if (m?.kind === 'close_input') child?.stdin.end()
       else if (m?.kind === 'stop') void stop()
@@ -221,33 +235,47 @@ function start() {
         return void stop()
       }
       inventory = self ? [self, childEvidence] : [childEvidence]
-      announce({ kind: 'spawned', evidence: recordProcess(childEvidence) })
-      let unavailableSince: number | undefined
-      timer = setInterval(() => {
-        try {
-          const actual = identity(child!.pid!)
-          if (actual && !unchanged(childEvidence!, actual))
-            throw new Error('process_identity_changed')
-          inventory = stillOwned(inventory, actual ? descendants(child!.pid!) : [], probe)
-          unavailableSince = undefined
-          const current = JSON.stringify(inventory)
-          if (current === reported) return
-          reported = current
-          send({ kind: 'inventory', evidence: inventory.map(recordProcess) })
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : 'process_inventory_failed'
-          // A ps snapshot can race an exiting descendant or fail transiently.
-          // Keep the last proven inventory and retry; uncertainty is never proof
-          // of absence. Persistent failures still fence the process with cleanup.
-          if (['process_probe_unavailable', 'process_inventory_unavailable'].includes(reason)) {
-            unavailableSince ??= Date.now()
-            if (Date.now() - unavailableSince < 3000) return
+      recordedChild = recordProcess(childEvidence)
+      wireInventory.push(recordedChild)
+      announce({ kind: 'spawned', evidence: recordedChild })
+      const expected = childEvidence
+      cancelWatch = watchProcesses(
+        () =>
+          processSnapshots.next(
+            () =>
+              recentProcessActivity(lastActivity) ||
+              inventory.some((p) => p.pid !== process.pid && p.pid !== expected.pid)
+          ),
+        (view) => {
+          if (exited) return
+          const actual = view.identity(expected.pid)
+          if (actual && !unchanged(expected, actual)) throw new Error('process_identity_changed')
+          inventory = stillOwned(inventory, actual ? view.descendants(expected.pid) : [], view)
+          publishInventory()
+          if (!convertingLegacy && performance.now() >= nextLegacyAttempt) {
+            convertingLegacy = true
+            void fillLegacyFingerprints(inventory, (pid) => view.lists(pid) && !!view.identity(pid))
+              .then(() => {
+                if (!stopping && !exited && child?.exitCode == null && child?.signalCode == null)
+                  publishInventory()
+              })
+              .catch((error) => {
+                if (!inventoryUnavailable(error))
+                  void stop(1, error instanceof Error ? error.message : 'process_inventory_failed')
+              })
+              .finally(() => {
+                convertingLegacy = false
+                nextLegacyAttempt = performance.now() + 2000
+              })
           }
-          void stop(1, reason)
-        }
-      }, 500)
+        },
+        (error) =>
+          void stop(1, error instanceof Error ? error.message : 'process_inventory_failed'),
+        true
+      )
     })
     child.stdout.on('data', (data: Buffer) => {
+      lastActivity = performance.now()
       track(data)
       chunks.push(data)
       buffered += data.length
@@ -266,10 +294,15 @@ function start() {
     })
     let stderrBytes = 0
     child.stderr.on('data', (data: Buffer) => {
+      lastActivity = performance.now()
       stderrBytes += data.length
       if (stderrBytes <= 65536) send({ kind: 'stderr', base64: data.toString('base64') })
     })
+    // Exit can precede the final stdout bytes. Stop probing immediately and
+    // announce on close so the daemon can consume the complete stream.
+    child.once('exit', () => cancelWatch?.())
     child.once('close', (code, signal) => {
+      cancelWatch?.()
       exited = { code, signal, ...(stopReason ? { reason: stopReason } : {}) }
       send({ kind: 'exit', ...exited, offset: produced })
       if (base >= produced && attached) void stop(0)

@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import {
   processScenarioDeadline,
   waitForProcessCondition,
@@ -179,3 +179,85 @@ it(
   },
   processScenarioDeadline(4)
 )
+
+it('keeps serving requests through a minute of unavailable process probes', async () => {
+  const { CodexProcessInventory } = await import('../packages/provider-codex/src/processes.js')
+  let unavailable = false
+  let childPid: number | undefined
+  const identity = vi.fn((pid: number) => {
+    if (unavailable) throw new Error('process_probe_unavailable')
+    childPid ??= pid
+    return { pid, group: pid, fingerprint: 'fixture' }
+  })
+  const cleanup = vi
+    .spyOn(CodexProcessInventory.prototype, 'cleanup')
+    .mockImplementation(async () => {
+      if (childPid) process.kill(childPid, 'SIGKILL')
+    })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+  try {
+    await fixture(
+      'normal',
+      async (peer) => {
+        await peer.request('initialize', {})
+        unavailable = true
+        try {
+          await vi.advanceTimersByTimeAsync(60_000)
+          expect(peer.signal.aborted).toBe(false)
+          expect(identity.mock.calls.length).toBeLessThan(25)
+          await peer.request('config/read', {})
+        } finally {
+          unavailable = false
+        }
+        const before = identity.mock.calls.length
+        await vi.advanceTimersByTimeAsync(4500)
+        expect(identity.mock.calls.length).toBeGreaterThan(before)
+      },
+      { probe: { identity, groupMembers: () => [] } }
+    )
+  } finally {
+    cleanup.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
+it('does not adopt a PID seen only after the startup identity probe failed', async () => {
+  const { CodexProcessInventory } = await import('../packages/provider-codex/src/processes.js')
+  const dir = mkdtempSync(resolve('.scratch/codex-rpc-'))
+  let pid: number | undefined
+  const identity = vi.fn((observed: number) => {
+    if (!pid) {
+      pid = observed
+      throw new Error('process_probe_unavailable')
+    }
+    return { pid: observed, group: observed, fingerprint: 'unproven birth' }
+  })
+  const cleanup = vi.spyOn(CodexProcessInventory.prototype, 'cleanup').mockResolvedValue()
+  const processes = vi.fn()
+  try {
+    await expect(
+      RpcPeer.start({
+        executable: discoverCodex({
+          executable: resolve('tests/fixtures/codex.mjs'),
+          fixture: true,
+        }),
+        cwd: dir,
+        home: dir,
+        processes,
+        probe: { identity, groupMembers: () => [] },
+      })
+    ).rejects.toThrow('process_cleanup_unconfirmed')
+    expect(identity).toHaveBeenCalledOnce()
+    expect(processes).not.toHaveBeenCalled()
+  } finally {
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      }
+    }
+    cleanup.mockRestore()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

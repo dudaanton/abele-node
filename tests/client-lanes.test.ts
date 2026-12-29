@@ -48,13 +48,22 @@ function node() {
       capabilities: {},
     },
   }
-  const reply = (request: Request, body: { result?: unknown; error?: { code: string } }) => {
+  const reply = (
+    request: Request,
+    body: { result?: unknown; error?: { code: string; details?: Record<string, unknown> } }
+  ) => {
     queue.push(
       FrameCodec.encode({
         kind: 'response',
         request_id: request.request_id,
         ...(body.error
-          ? { error: { code: body.error.code, message: body.error.code, details: {} } }
+          ? {
+              error: {
+                code: body.error.code,
+                message: body.error.code,
+                details: body.error.details ?? {},
+              },
+            }
           : { result: body.result }),
       } as RecordFrame)
     )
@@ -71,8 +80,8 @@ function node() {
       reply(wire.filter((r) => r.method === method).at(-1)!, {
         error: { code: 'outcome_unknown' },
       }),
-    refuse: (method: string, code: string) =>
-      reply(wire.filter((r) => r.method === method).at(-1)!, { error: { code } }),
+    refuse: (method: string, code: string, details?: Record<string, unknown>) =>
+      reply(wire.filter((r) => r.method === method).at(-1)!, { error: { code, details } }),
   }
 }
 const target = () => ({
@@ -115,6 +124,32 @@ const reached = (f: Awaited<ReturnType<typeof setup>>, ...methods: string[]) =>
   vi.waitFor(() => expect(f.current.node.methods()).toEqual(methods), { timeout: 2000 })
 const PUSH = 'repository.v1.git.push'
 const DELETE = 'repository.v1.worktree.delete'
+
+it('preserves refusal details when a repository save receipt is read from the client store', async () => {
+  const f = await setup()
+  const method = 'repository.v1.write'
+  const details = { reason: 'folder_identity_changed', worktree_id: 'w' }
+  try {
+    const saved = f.client.repository.write({
+      worktree_id: 'w',
+      path: 'a',
+      expected_content_id: 'a'.repeat(64),
+      text: 'x',
+    })
+    await reached(f, method)
+    f.current.node.refuse(method, 'stale_resource', details)
+    const { operation_id } = await saved
+    await f.client.disconnect()
+    const reopened = new NodeClient(target(), f.store)
+    await expect(reopened.repository.mutationResult(operation_id)).rejects.toMatchObject({
+      code: 'stale_resource',
+      message: 'stale_resource',
+      details,
+    })
+  } finally {
+    await f.client.disconnect()
+  }
+})
 
 it('sends Stop, an answer and a message while a push has not been answered', async () => {
   const f = await setup()

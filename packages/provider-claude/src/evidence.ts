@@ -120,35 +120,51 @@ const environment = () =>
   [process.env.TZ, process.env.LC_ALL, process.env.LC_TIME, process.env.LANG].join('\n')
 let reading: { environment: string; plain: boolean } | undefined
 const readAsBefore = new Map<number, { fingerprint: string; text: string }>()
+export const plainFingerprint = ({ fingerprint }: ProcessIdentity) => {
+  const start = fingerprint.slice(PREFIX.length).split(' linux:')[0]!
+  const at = new Date(start + ' UTC')
+  if (Number.isNaN(at.getTime())) return start
+  const [day, month, , year, time] = at.toString().split(' ')
+  return `${day} ${month} ${String(at.getDate()).padStart(2)} ${time} ${year}`
+}
+export const hasPlainFingerprint = () => reading?.environment === environment() && reading.plain
+export function cachedInheritedFingerprint(p: ProcessIdentity) {
+  if (!p.fingerprint.startsWith(PREFIX)) return p.fingerprint
+  if (hasPlainFingerprint()) return plainFingerprint(p)
+  if (reading?.environment !== environment()) return
+  const known = readAsBefore.get(p.pid)
+  return known?.fingerprint === p.fingerprint ? known.text : undefined
+}
+
+export function rememberInheritedFingerprint(p: ProcessIdentity, text: string) {
+  if (reading?.environment !== environment()) {
+    reading = { environment: environment(), plain: false }
+    readAsBefore.clear()
+  }
+  if (readAsBefore.size >= 4096) readAsBefore.clear()
+  readAsBefore.set(p.pid, { fingerprint: p.fingerprint, text })
+}
 /** The start of a process as releases up to 0.4.88 read it: `ps` in the zone and language of this
  * process. Written without another `ps`, once one has shown that the result is the same. */
 export function inheritedFingerprint(p: ProcessIdentity): string {
   if (!p.fingerprint.startsWith(PREFIX)) return p.fingerprint
-  const plain = ({ fingerprint }: ProcessIdentity) => {
-    const start = fingerprint.slice(PREFIX.length).split(' linux:')[0]!
-    const at = new Date(start + ' UTC')
-    if (Number.isNaN(at.getTime())) return start
-    const [day, month, , year, time] = at.toString().split(' ')
-    return `${day} ${month} ${String(at.getDate()).padStart(2)} ${time} ${year}`
-  }
   try {
     const now = environment()
     if (reading?.environment !== now) {
       const self = processState(process.pid)!.identity
       const before = processState(process.pid, true)!.identity.fingerprint
-      reading = { environment: now, plain: plain(self) === before }
+      reading = { environment: now, plain: plainFingerprint(self) === before }
       readAsBefore.clear()
     }
-    if (reading.plain) return plain(p)
-    const known = readAsBefore.get(p.pid)
-    if (known?.fingerprint === p.fingerprint) return known.text
+    const known = cachedInheritedFingerprint(p)
+    if (known !== undefined) return known
     const text = processState(p.pid, true)?.identity.fingerprint
-    if (!text) return plain(p)
-    if (readAsBefore.size >= 4096) readAsBefore.clear()
-    readAsBefore.set(p.pid, { fingerprint: p.fingerprint, text })
+    const actual = text && processState(p.pid)?.identity
+    if (!text || !actual || sameProcess(p, actual) !== 'same') return plainFingerprint(p)
+    rememberInheritedFingerprint(p, text)
     return text
   } catch {
-    return plain(p)
+    return plainFingerprint(p)
   }
 }
 /** What is written where another release may read it: the database, and what a process that

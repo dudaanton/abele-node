@@ -27,7 +27,14 @@ import {
 export { ClaudeStreamDecoder, ClaudeEventMapper, ProcessSupervisor }
 export type { ProcessIdentity, ProcessProbe, ClaudeEvent }
 export { systemProcessProbe, descendants, observe, compareIn } from './supervisor.js'
-export { ProcessSnapshot, ProcessSnapshots, processSnapshots } from './snapshot.js'
+export {
+  ProcessSnapshot,
+  ProcessSnapshots,
+  processSnapshots,
+  watchProcesses,
+  recentProcessActivity,
+  retryInventory,
+} from './snapshot.js'
 export {
   RunScopes,
   carriesMarker,
@@ -865,6 +872,7 @@ export class ClaudeProviderAdapter {
     const done = new Promise<{ result?: Record<string, any>; reason?: string }>((resolve) => {
       resolveDone = resolve
     })
+    let childEvidence: ProcessIdentity | undefined
     let cleanupConfirmed = false
     let settled = false
     let finalizing: Promise<void> | undefined
@@ -889,7 +897,12 @@ export class ClaudeProviderAdapter {
             (await observe(this.probe)).identity(worker.pid)
           )
             throw new Error('worker_identity_unconfirmed')
-          await ProcessSupervisor.cleanup([...processEvidence.values()], 500, this.probe)
+          await ProcessSupervisor.cleanup(
+            [...processEvidence.values()],
+            500,
+            this.probe,
+            childEvidence
+          )
           cleanupConfirmed = true
           cleanupRunIpc(dir)
         } catch {
@@ -956,6 +969,7 @@ export class ClaudeProviderAdapter {
           else worker.send({ kind: 'start', executable, cwd: turn.cwd, args })
         } else if (m?.kind === 'spawned' && m.evidence) {
           persistProcesses([m.evidence])
+          childEvidence = m.evidence
           if (abort.signal.aborted) worker.send({ kind: 'stop' }, () => {})
           else worker.send({ kind: 'deliver', text: turn.text })
         } else if (m?.kind === 'inventory' && Array.isArray(m.evidence))
