@@ -1,3 +1,4 @@
+import { isWindows, signalProcessTree } from './platform.js'
 import { spawn } from 'node:child_process'
 import { dirname } from 'node:path'
 import { ChannelError } from '@abele/channel-protocol'
@@ -43,7 +44,7 @@ const tail = (text: string, bytes = 4000) => {
  */
 export class OwnerGit {
   constructor(
-    readonly executable = '/usr/bin/git',
+    readonly executable = isWindows ? 'git.exe' : '/usr/bin/git',
     readonly timeoutMs = 120000,
     /** How long a stopped git may take to remove its locks before it is killed. */
     readonly graceMs = 5000
@@ -150,7 +151,7 @@ export class OwnerGit {
             if ((e as NodeJS.ErrnoException).code !== 'ESRCH') return false
           }
         try {
-          return process.kill(-child.pid!, name)
+          return signalProcessTree(child.pid!, name)
         } catch {
           return child.kill(name)
         }

@@ -1,3 +1,4 @@
+import { isWindows, signalProcessTree } from './platform.js'
 import { spawn, fork } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { systemProcessProbe } from '@abele/provider-claude'
@@ -98,7 +99,7 @@ export class GitRunner {
   constructor(
     readonly timeoutMs = 15000,
     readonly outputBytes = 512 * 1024,
-    readonly executable = '/usr/bin/git',
+    readonly executable = isWindows ? 'git.exe' : '/usr/bin/git',
     readonly metadataOutputBytes = 64 * 1024 * 1024,
     /** Writing or deleting a whole checkout takes as long as the repository is large. */
     readonly checkoutTimeoutMs = 10 * 60 * 1000,
@@ -463,7 +464,7 @@ export class GitRunner {
         ...env,
         // Repository metadata is needed, but host-level executable customization is not.
         GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_GLOBAL: isWindows ? 'NUL' : '/dev/null',
         // Recognized by current Git; older versions may ignore this best-effort pin.
         GIT_NO_LAZY_FETCH: '1',
         // Fail closed on older Git too: repository protocol.*.allow cannot override this.
@@ -611,7 +612,7 @@ export class GitRunner {
         // The effect worker passes the request to its git, and disconnecting stops that as well.
         if (effect) return child.kill(name)
         try {
-          return process.kill(-child.pid!, name)
+          return signalProcessTree(child.pid!, name)
         } catch {
           return child.kill(name)
         }

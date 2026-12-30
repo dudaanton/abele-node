@@ -13,24 +13,26 @@ for file in ./*.tar.gz; do
   [ -f "$file" ] || fail 'Missing release archives.'
   count=$((count + 1))
 done
-[ "$count" = 3 ] || fail 'Expected exactly three platform archives.'
+[ "$count" = 4 ] || fail 'Expected exactly four platform archives.'
 checksum() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"
   else shasum -a 256 "$@"; fi
 }
 set --
 : > SHA256SUMS
-for platform in darwin-arm64 linux-arm64 linux-x64; do
+for platform in darwin-arm64 linux-arm64 linux-x64 win32-x64; do
   asset=abele-node-$version-$platform.tar.gz
   if [ ! -f "$asset" ] || [ -L "$asset" ]; then fail "Missing regular asset: $asset"; fi
   checksum "$asset" >> SHA256SUMS || fail 'Cannot compute release checksums.'
   set -- "$@" "$asset"
 done
 # Publish the installer from this tagged checkout, never from main.
-[ -f "$source_dir/install.sh" ] && [ ! -L "$source_dir/install.sh" ] || fail 'Missing regular install.sh in release checkout.'
-cp "$source_dir/install.sh" install.sh
-checksum install.sh >> SHA256SUMS || fail 'Cannot compute installer checksum.'
-set -- "$@" install.sh
+for installer in install.sh install.ps1; do
+  [ -f "$source_dir/$installer" ] && [ ! -L "$source_dir/$installer" ] || fail "Missing regular $installer in release checkout."
+  cp "$source_dir/$installer" "$installer"
+  checksum "$installer" >> SHA256SUMS || fail "Cannot compute $installer checksum."
+  set -- "$@" "$installer"
+done
 if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
   [ "$draft" = true ] || fail 'Release already published; refusing to replace public assets.'
 else
@@ -45,7 +47,7 @@ printf '%s\n' "$@" SHA256SUMS | LC_ALL=C sort > "$verify/expected-names"
 gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$verify/remote-names"
 LC_ALL=C sort "$verify/remote-names" > "$verify/sorted-names"
 cmp "$verify/expected-names" "$verify/sorted-names" || fail 'Remote release asset set is incomplete or unexpected.'
-gh release download "$RELEASE_TAG" --dir "$verify" --pattern "abele-node-$version-*.tar.gz" --pattern install.sh --pattern SHA256SUMS
+gh release download "$RELEASE_TAG" --dir "$verify" --pattern "abele-node-$version-*.tar.gz" --pattern install.sh --pattern install.ps1 --pattern SHA256SUMS
 cmp SHA256SUMS "$verify/SHA256SUMS" || fail 'Remote checksum manifest differs from the local manifest.'
 (cd "$verify" && checksum -c SHA256SUMS) || fail 'Downloaded release checksum verification failed.'
 # Only this final operation exposes the complete release as latest.

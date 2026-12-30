@@ -1,3 +1,4 @@
+import { commandShell, isWindows, signalProcessTree } from './platform.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, realpathSync, statSync } from 'node:fs'
@@ -73,6 +74,8 @@ interface Run {
 const node = { kind: 'node' } as const
 const terminal = (run: Run) => !['pending_approval', 'running'].includes(run.state)
 // Deliberately do not inherit daemon credentials, provider tokens, NODE_OPTIONS or GIT_*.
+const WINDOWS_ENV =
+  /^(SystemRoot|WINDIR|COMSPEC|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA|USERNAME|PATH|TEMP|TMP)$/i
 const ENV =
   /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|TERM|COLORTERM|CI|NO_COLOR)$/
 
@@ -751,7 +754,11 @@ export class ManagerService {
       stopped = reason
       if (child?.pid) {
         try {
-          process.kill(-child.pid, 'SIGKILL')
+          if (
+            (!isWindows || (child.exitCode === null && child.signalCode === null)) &&
+            !signalProcessTree(child.pid, 'SIGKILL')
+          )
+            child.kill('SIGKILL')
         } catch {
           child.kill('SIGKILL')
         }
@@ -847,21 +854,18 @@ export class ManagerService {
     stop: (reason: string) => void
   ) {
     const p = run.params as CommandRunRequest
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => ENV.test(k)))
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => ENV.test(k) || (isWindows && WINDOWS_ENV.test(k)))
+    )
     Object.assign(env, p.env)
-    const child = p.argv
-      ? spawn(p.argv[0]!, p.argv.slice(1), {
-          cwd: run.cwd,
-          env,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      : spawn('/bin/sh', ['-c', p.command!], {
-          cwd: run.cwd,
-          env,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
+    const [executable, ...args] = p.argv ?? commandShell(p.command!)
+    const child = spawn(executable!, args, {
+      cwd: run.cwd,
+      env,
+      detached: !isWindows,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
     started(child)
     const cap = p.output_bytes ?? 16384
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
@@ -913,7 +917,12 @@ export class ManagerService {
         }
         const settle = () => {
           // A stop has already killed what it may; what is left runs as another user.
-          if (ended === undefined && !stopped() && !zombies && groupAlive(child.pid!)) {
+          if (
+            ended === undefined &&
+            !stopped() &&
+            !zombies &&
+            (isWindows ? !exited : groupAlive(child.pid!))
+          ) {
             if (exited && !looking) {
               looking = true
               void look(processSnapshots.next()).then(() => (looking = false))
@@ -930,7 +939,7 @@ export class ManagerService {
         const expire = async () => {
           // The command may have ended since the last look at its group.
           settle()
-          if (closed && !over()) {
+          if (!isWindows && closed && !over()) {
             await look(processSnapshots.fresh())
             // Ended or stopped meanwhile: its group's number may already be another's.
             if (over() || stopped()) return

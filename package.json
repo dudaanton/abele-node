@@ -15,6 +15,7 @@
     "node": ">=22"
   },
   "scripts": {
+    "package:release": "node scripts/package-release.mjs",
     "build": "node scripts/prepare-pi.mjs && tsc -b",
     "acceptance": "npm run build && node scripts/acceptance.mjs",
     "acceptance:stage2": "npm run build && node scripts/acceptance-stage2.mjs",

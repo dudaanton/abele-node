@@ -66,6 +66,7 @@ export { canonical } from './canonical.js'
 import { AuthorityService } from './authority.js'
 export { AuthorityService } from './authority.js'
 export { canonicalStateDir } from './state.js'
+export * from './platform.js'
 export { CleanupUnconfirmed } from './cleanup-retry.js'
 export { SHUTDOWN_MS, CHECKOUT_GRACE_MS, Shutdown } from './shutdown.js'
 export { LiveSessions, DEFAULT_CONTINUATION, type LiveOptions } from './live-sessions.js'
@@ -526,7 +527,10 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       return this.obsidianTools.request(actor, method, raw, signal)
     if (method.startsWith('chat.'))
       return this.chatCheckpoints.request(actor, method, raw, operation)
-    if (method.startsWith('lsp.v1.')) return this.resources.lsp.request(actor, method, raw, signal)
+    if (method.startsWith('lsp.v1.')) {
+      if (process.platform === 'win32') throw new ChannelError('lsp_unavailable_on_windows')
+      return this.resources.lsp.request(actor, method, raw, signal)
+    }
     if (method.startsWith('debugger.v1.'))
       return this.debuggerControl.request(actor, method, raw, operation, signal)
     if (method.startsWith('trace.v1.')) return this.trace.request(actor, method, raw)

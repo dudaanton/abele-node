@@ -1,3 +1,4 @@
+import { isWindows, validNativeRelativePath } from './platform.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   constants,
@@ -522,10 +523,11 @@ export class NodePathService {
       case 'filesystem.v1.directories':
         return this.browse(actor, p)
       case 'filesystem.v1.mkdir': {
+        if (!validNativeRelativePath(String(p.name))) throw new ChannelError('unsupported_name')
         const d = this.directory(actor, String(p.directory_id)),
-          fd = openSync(d.path, constants.O_RDONLY | constants.O_NOFOLLOW)
+          fd = isWindows ? undefined : openSync(d.path, constants.O_RDONLY | constants.O_NOFOLLOW)
         try {
-          const s = fstatSync(fd)
+          const s = fd === undefined ? lstatSync(d.path) : fstatSync(fd)
           if (`${s.dev}:${s.ino}` !== d.identity) throw new ChannelError('stale_resource')
           const path = join(d.path, String(p.name))
           try {
@@ -541,12 +543,12 @@ export class NodePathService {
           mkdirSync(process.platform === 'linux' ? `/proc/self/fd/${fd}/${String(p.name)}` : path, {
             mode: 0o700,
           })
-          fsyncSync(fd)
+          if (fd !== undefined) fsyncSync(fd)
           this.fault?.()
           if (identity(d.path) !== d.identity) throw new ChannelError('outcome_unknown')
           return this.receipt(actor, method, p, operation!, { path })
         } finally {
-          closeSync(fd)
+          if (fd !== undefined) closeSync(fd)
         }
       }
       case 'project.git_init': {

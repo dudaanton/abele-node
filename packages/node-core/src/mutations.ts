@@ -1,3 +1,4 @@
+import { isWindows, syncDirectory } from './platform.js'
 import { randomUUID, createHash } from 'node:crypto'
 import {
   constants,
@@ -320,6 +321,7 @@ export class FileMutationCoordinator {
       id = String(params.worktree_id ?? params.workspace_id)
     const previous = core.operationReceipt(actor, method, params, operation)
     if (previous) return previous.result
+    if (isWindows) throw new ChannelError('filesystem_operation_unavailable_on_windows')
     const kind = method.split('.').at(-1)!,
       sourcePath = String(params.from ?? params.path),
       destPath = String(params.to ?? params.path)
@@ -653,12 +655,7 @@ export class FileMutationCoordinator {
     }
   }
   private syncDirectory(path: string) {
-    const fd = openSync(dirname(path), constants.O_RDONLY)
-    try {
-      fsyncSync(fd)
-    } finally {
-      closeSync(fd)
-    }
+    syncDirectory(dirname(path))
   }
   private copyRow(workspace: string, ref: string, repository = false): Copy {
     const row = this.r.core.db

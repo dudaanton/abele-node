@@ -16,7 +16,7 @@ see [pi configuration and limits](docs/pi.md). The experimental
 policy, the user's existing Codex login and model availability. Codex is discovered
 automatically and uses its own configured/built-in default model; override with `--codex-model`,
 or disable with `--no-codex`. Codex execution
-on Linux and Windows is unavailable. Windows deployment is untested. See
+on Linux and Windows is unavailable. Native Windows installation is pending validation in the Windows workflow. See
 [remote access, pairing and revocation](docs/remote-access.md).
 
 Language intelligence (definition, diagnostics, and private server installation) is available

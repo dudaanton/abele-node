@@ -1,3 +1,4 @@
+import { windowsSystem } from './platform.js'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
@@ -6,6 +7,21 @@ import { readFileSync } from 'node:fs'
  * when the OS does not say, which is never proof that the owner is gone. */
 export function processStart(pid: number): string | undefined {
   try {
+    if (process.platform === 'win32') {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+      const result = spawnSync(
+        windowsSystem('WindowsPowerShell\\v1.0\\powershell.exe'),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 5000 }
+      )
+      const start = result.stdout?.trim()
+      return result.status === 0 && start && /^\d+$/.test(start) ? `win32:${start}` : undefined
+    }
     if (process.platform === 'linux') {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
       const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]

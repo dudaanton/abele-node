@@ -2,8 +2,9 @@
 
 This is the recommended deployment: the daemon and your CLI share your local
 repositories, login and provider resume files. Run it as your ordinary user, not root.
-Windows is **untested**; Unix sockets, POSIX process groups and service support make
-this guide specific to macOS/Linux. macOS is the primary tested native host.
+This guide covers macOS and Linux. macOS is the primary tested native host.
+The Windows installer and x64 archive are pending validation in the
+[Windows workflow](../.github/workflows/windows.yml).
 The offline suite runs on both macOS and Linux: macOS checks native ACL/xattr
 preservation, while Linux checks POSIX modes/inodes/ownership. Linux service examples
 are provided; native service lifecycle and real-provider login/execution acceptance

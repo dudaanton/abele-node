@@ -1,3 +1,4 @@
+import { validNativeRelativePath } from './platform.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   constants,
@@ -10,7 +11,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { readdir } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { join } from 'node:path'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import { PreparedRequests } from './prepared-requests.js'
 import {
@@ -75,7 +76,7 @@ export class WorkspaceFileService {
     if (!RelativePathSchema.safeParse(path).success) throw new ChannelError('unsafe_path')
     // Protocol separators are '/'; a backslash is a native filename byte on POSIX, not traversal.
     // A non-POSIX adapter must not interpret that byte as an alternative separator.
-    if (sep !== '/' && path.includes(sep)) throw new ChannelError('unsupported_name')
+    if (!validNativeRelativePath(path)) throw new ChannelError('unsupported_name')
     let target = root
     try {
       const parts = path ? path.split('/') : []
@@ -93,6 +94,7 @@ export class WorkspaceFileService {
     }
   }
   childTarget(id: string, path: string, repository = false) {
+    if (!validNativeRelativePath(path)) throw new ChannelError('unsupported_name')
     const root = this.root(id, repository)
     if (!path || !RelativePathSchema.safeParse(path).success) throw new ChannelError('unsafe_path')
     const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
@@ -102,6 +104,7 @@ export class WorkspaceFileService {
     return join(directory, path.split('/').at(-1)!)
   }
   writeTarget(id: string, path: string, create = false, repository = false) {
+    if (!validNativeRelativePath(path)) throw new ChannelError('unsupported_name')
     const root = this.root(id, repository)
     if (create) {
       if (!path || !RelativePathSchema.safeParse(path).success)

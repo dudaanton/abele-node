@@ -6,6 +6,7 @@ import { LspService } from '../packages/node-core/src/lsp/service.js'
 import { NodeLsp } from '../packages/node-core/src/lsp/node.js'
 import type { AuthorityContext } from '@abele/channel-protocol'
 import type { ResourceServices } from '../packages/node-core/src/resources.js'
+import { trackLspShutdown } from './fixtures/lsp-shutdown.js'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -29,10 +30,10 @@ function setup(idleMs: number | undefined = 100) {
           }
         : null,
   })
+  const stop = trackLspShutdown(service)
   cleanup.push(async () => {
-    await service.stop()
-    // A server released as idle may still write its log here while it ends.
-    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+    await stop()
+    rmSync(root, { recursive: true, force: true })
   })
   return {
     root,
