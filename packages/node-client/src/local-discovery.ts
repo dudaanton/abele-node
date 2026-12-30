@@ -7,6 +7,7 @@ interface NativeStat {
   ino: number
   uid: number
   mode: number
+  ctimeMs?: number
   mtimeMs: number
   size: number
   isDirectory(): boolean
@@ -24,7 +25,10 @@ interface IpcSocket {
 }
 export interface DesktopRuntime {
   /** Native adapter must verify owner-only Windows ACLs and reject reparse points. */
-  windows?: { stateDirectory: string; isPrivate(path: string): boolean }
+  windows?: {
+    stateDirectory: string
+    checkState(directory: string, stamp: string): string | undefined
+  }
   fs: {
     lstatSync(path: string): NativeStat
     fstatSync(fd: number): NativeStat
@@ -55,6 +59,7 @@ interface Identity {
   ino: number
   uid: number
   mode: number
+  ctimeMs?: number
   mtimeMs: number
   size: number
 }
@@ -77,6 +82,7 @@ const identity = (stat: NativeStat): Identity => ({
   ino: stat.ino,
   uid: stat.uid,
   mode: stat.mode,
+  ctimeMs: stat.ctimeMs,
   mtimeMs: stat.mtimeMs,
   size: stat.size,
 })
@@ -85,6 +91,7 @@ const same = (a: Identity, b: Identity) =>
   a.ino === b.ino &&
   a.uid === b.uid &&
   a.mode === b.mode &&
+  a.ctimeMs === b.ctimeMs &&
   a.mtimeMs === b.mtimeMs &&
   a.size === b.size
 
@@ -118,9 +125,7 @@ export class LocalDiscovery {
             throw new Error('unprotected_local_runtime')
         } else {
           if (
-            (runtime.windows
-              ? !runtime.windows.isPrivate(name)
-              : stat.uid !== uid || (stat.mode & 0o077) !== 0) ||
+            (runtime.windows ? false : stat.uid !== uid || (stat.mode & 0o077) !== 0) ||
             !(kind === 'file'
               ? stat.isFile()
               : kind === 'socket'
@@ -136,6 +141,16 @@ export class LocalDiscovery {
     const directoryIdentity = inspectPath(stateDir, 'directory')
     const lockPath = path.join(stateDir, 'daemon.lock')
     const lockIdentity = inspectPath(lockPath, 'file')
+    const keyIdentity = runtime.windows
+      ? inspectPath(path.join(stateDir, 'control.key'), 'file')
+      : undefined
+    if (runtime.windows) {
+      const reason = runtime.windows.checkState(
+        stateDir,
+        JSON.stringify([stateDir, directoryIdentity, lockIdentity, keyIdentity])
+      )
+      if (reason) throw new Error(reason)
+    }
     const fd = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
     let raw: unknown
     try {
@@ -167,7 +182,7 @@ export class LocalDiscovery {
       if (!/^\\\\\.\\pipe\\abele-node-[a-f0-9-]{36}$/.test(value.control_socket))
         throw new Error('invalid_local_runtime')
       const keyPath = path.join(stateDir, 'control.key')
-      socketIdentity = inspectPath(keyPath, 'file')
+      socketIdentity = keyIdentity!
       const keyFd = fs.openSync(keyPath, fs.constants.O_RDONLY)
       try {
         if (!same(socketIdentity, identity(fs.fstatSync(keyFd))) || socketIdentity.size !== 64)
@@ -203,7 +218,10 @@ export class LocalDiscovery {
     }
   }
   discover(stateDir?: string): LocalNode | undefined {
-    if (!this.desktop) return undefined
+    return this.discoverResult(stateDir).node
+  }
+  discoverResult(stateDir?: string): { node?: LocalNode; reason?: string } {
+    if (!this.desktop) return { reason: 'desktop_runtime_unavailable' }
     try {
       const runtime = this.load()
       const snapshot = this.inspect(
@@ -213,9 +231,9 @@ export class LocalDiscovery {
           runtime.path.join(runtime.os.homedir(), '.local', 'state', 'abele-node')
       )
       this.handles.set(snapshot.node, snapshot)
-      return snapshot.node
-    } catch {
-      return undefined
+      return { node: snapshot.node }
+    } catch (error) {
+      return { reason: error instanceof Error ? error.message : String(error) }
     }
   }
   private recheck(runtime: DesktopRuntime, before: Snapshot) {

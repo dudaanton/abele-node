@@ -21,12 +21,16 @@ async function windowsInventory(): Promise<WindowsProcess[]> {
   const { stdout } = await execute(
     windowsSystem('WindowsPowerShell/v1.0/powershell.exe'),
     [
+      '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
+      '-OutputFormat',
+      'Text',
       '-Command',
-      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{n="Start";e={$_.CreationDate.ToUniversalTime().Ticks.ToString()}} | ConvertTo-Json -Compress',
+      "$ProgressPreference = 'SilentlyContinue'; " +
+        'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{n="Start";e={$_.CreationDate.ToUniversalTime().Ticks.ToString()}} | ConvertTo-Json -Compress',
     ],
-    { windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 }
+    { windowsHide: true, timeout: 20000, maxBuffer: 1024 * 1024 }
   )
   const rows = JSON.parse(stdout) as WindowsProcess | WindowsProcess[]
   return Array.isArray(rows) ? rows : [rows]

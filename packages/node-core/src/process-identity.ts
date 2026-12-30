@@ -12,12 +12,15 @@ export function processStart(pid: number): string | undefined {
       const result = spawnSync(
         windowsSystem('WindowsPowerShell\\v1.0\\powershell.exe'),
         [
+          '-NoLogo',
           '-NoProfile',
           '-NonInteractive',
+          '-OutputFormat',
+          'Text',
           '-Command',
-          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+          `$ProgressPreference = 'SilentlyContinue'; (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
         ],
-        { encoding: 'utf8', windowsHide: true, timeout: 5000 }
+        { encoding: 'utf8', windowsHide: true, timeout: 20000 }
       )
       const start = result.stdout?.trim()
       return result.status === 0 && start && /^\d+$/.test(start) ? `win32:${start}` : undefined

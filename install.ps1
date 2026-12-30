@@ -10,6 +10,7 @@ param(
     [switch]$StartAtLogon,
     [switch]$Uninstall
 )
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $Prefix = [IO.Path]::GetFullPath($Prefix)
 $StateDir = [IO.Path]::GetFullPath($StateDir)

@@ -21,8 +21,10 @@ export function commandShell(
         '-NoLogo',
         '-NoProfile',
         '-NonInteractive',
+        '-OutputFormat',
+        'Text',
         '-Command',
-        command,
+        "$ProgressPreference = 'SilentlyContinue'; " + command,
       ]
     : ['/bin/sh', '-c', command]
 }

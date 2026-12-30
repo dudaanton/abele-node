@@ -18,8 +18,10 @@ it('passes shell text as one PowerShell argument and keeps POSIX shell semantics
     '-NoLogo',
     '-NoProfile',
     '-NonInteractive',
+    '-OutputFormat',
+    'Text',
     '-Command',
-    'echo a & echo b',
+    "$ProgressPreference = 'SilentlyContinue'; echo a & echo b",
   ])
   expect(commandShell('echo a & echo b', 'linux')).toEqual(['/bin/sh', '-c', 'echo a & echo b'])
 })

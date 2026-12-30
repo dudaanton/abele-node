@@ -14,6 +14,7 @@ export function windowsService(state: string, action: string, entry: string, arg
     })
   ).toString('base64')
   const script = [
+    "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Stop'",
     "$config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
       input +
@@ -36,12 +37,15 @@ export function windowsService(state: string, action: string, entry: string, arg
   const result = spawnSync(
     windowsSystem('WindowsPowerShell\\v1.0\\powershell.exe'),
     [
+      '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
+      '-OutputFormat',
+      'Text',
       '-EncodedCommand',
       Buffer.from(script, 'utf16le').toString('base64'),
     ],
-    { encoding: 'utf8', windowsHide: true, timeout: 15000 }
+    { encoding: 'utf8', windowsHide: true, timeout: 20000 }
   )
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(result.stderr.trim() || 'scheduled_task_failed')

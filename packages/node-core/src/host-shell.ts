@@ -105,9 +105,14 @@ export class HostShell {
 export function hostShellArgs(command: string, platform: NodeJS.Platform) {
   if (platform !== 'win32') return ['-c', command]
   return [
+    '-NoLogo',
     '-NoProfile',
     '-NonInteractive',
+    '-OutputFormat',
+    'Text',
     '-EncodedCommand',
-    Buffer.from(command, 'utf16le').toString('base64'),
+    Buffer.from("$ProgressPreference = 'SilentlyContinue'; " + command, 'utf16le').toString(
+      'base64'
+    ),
   ]
 }
