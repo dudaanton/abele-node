@@ -60,8 +60,31 @@ async function step(name, work) {
     await work()
     console.log('PASS ' + name + ' (' + Math.round(performance.now() - started) + ' ms)')
   } catch (error) {
-    failures.push(name + ': ' + error.message)
+    const paths =
+      error.details?.paths ??
+      error.details?.fields ??
+      error.issues?.map((issue) => issue.path.join('.') || '<root>')
+    failures.push(
+      name + ': ' + error.message + (paths?.length ? ' (Zod paths: ' + paths.join(', ') + ')' : '')
+    )
     console.error('FAIL ' + name + ' (' + Math.round(performance.now() - started) + ' ms)', error)
+  }
+}
+async function rpc(method, call) {
+  try {
+    return await call()
+  } catch (error) {
+    const paths =
+      error.details?.paths ??
+      error.details?.fields ??
+      error.issues?.map((issue) => issue.path.join('.') || '<root>')
+    throw new Error(
+      method +
+        ': ' +
+        error.message +
+        (paths?.length ? ' (Zod paths: ' + paths.join(', ') + ')' : ''),
+      { cause: error }
+    )
   }
 }
 await step('local discovery, host files and commands', async () => {
@@ -150,108 +173,150 @@ await step('local discovery, host files and commands', async () => {
   }
 })
 await step('pairing, repository files and commands', async () => {
-  const invite = cli('pair', 'invite', 'windows-smoke')
-  const claim = await connector.claim(invite)
-  cli('pair', 'confirm', claim.installation_id, claim.device_fingerprint)
-  const target = await connector.target(status.node_id)
-  const client = new NodeClient(target, new MemoryClientStore(), connector)
-  let commands
-  try {
+  let client, target, commands
+  await step('pair', async () => {
+    const invite = cli('pair', 'invite', 'windows-smoke')
+    const claim = await connector.claim(invite)
+    cli('pair', 'confirm', claim.installation_id, claim.device_fingerprint)
+    target = await connector.target(status.node_id)
+    client = new NodeClient(target, new MemoryClientStore(), connector)
     await client.connect()
+  })
+  if (!client?.connected) return
+  try {
     const repo = join(root, 'example repository')
     mkdirSync(repo)
     const git = (...args) => execFileSync('git.exe', args, { cwd: repo, timeout: 10000 })
     git('init', '-b', 'main')
     git('config', 'user.name', 'Windows Smoke')
     git('config', 'user.email', 'smoke@example.invalid')
-    writeFileSync(join(repo, 'sample.txt'), 'original text\n')
+    writeFileSync(join(repo, 'sample.txt'), 'original text with needle\n')
     git('add', 'sample.txt')
     git('commit', '-m', 'Initial fixture')
-    const project = await client.registerProject(repo, 'trusted')
-    const [{ workspace_id }] = await client.listWorkspaces(project.project_id)
-    const file = await client.readFile(workspace_id, 'sample.txt')
-    const content = await client.readContent(workspace_id, file.content_id)
-    assert.equal(Buffer.from(content.base64, 'base64').toString(), 'original text\n')
-    const { operation_id } = await client.writeFile({
-      workspace_id,
-      path: file.path,
-      expected_content_id: file.content_id,
-      text: 'windows smoke needle\n',
+    let project, workspace_id, file
+    await step('register project (project.register, workspace.list)', async () => {
+      project = await rpc('project.register', () => client.registerProject(repo, 'trusted'))
+      ;[{ workspace_id }] = await client.listWorkspaces(project.project_id)
     })
-    assert.ok(await client.fileMutationResult(operation_id))
-    const edited = await client.readFile(workspace_id, file.path)
-    assert.notEqual(edited.content_id, file.content_id)
-    const search = await client.request('workspace.search', { workspace_id, query: 'smoke needle' })
-    assert.ok(search.entries.some((entry) => entry.path === file.path))
-    const gitStatus = await client.workspaceStatus(workspace_id)
-    assert.ok(gitStatus.entries.some((entry) => entry.path === file.path && entry.worktree === 'M'))
-
-    commands = new RequestChannel(await connector.connect(target))
-    commands.start()
-    const mutate = (method, params) =>
-      commands.request('command.context.v1.' + method, params, randomUUID())
-    const parent_chat_id = 'windows-smoke'
-    const { context_id } = await mutate('create', {
-      parent_chat_id,
-      project_id: project.project_id,
-    })
-    const binding = { context_id, parent_chat_id }
-    const start = async (input) => {
-      const run = await mutate('prepare', {
-        ...binding,
-        ...input,
-        permission_mode: 'ask',
-        timeout_ms: 30000,
+    if (workspace_id) {
+      await step('status (workspace.status)', async () => {
+        await client.workspaceStatus(workspace_id)
       })
-      assert.equal(run.state, 'pending_approval')
-      const ref = { ...binding, run_id: run.run_id }
-      await mutate('execute', {
-        ...ref,
-        action_digest: run.approval.action_digest,
-        choice: 'allow',
+      await step('read (workspace.read, workspace.content)', async () => {
+        file = await rpc('workspace.read', () => client.readFile(workspace_id, 'sample.txt'))
+        const content = await rpc('workspace.content', () =>
+          client.readContent(workspace_id, file.content_id)
+        )
+        assert.equal(
+          Buffer.from(content.base64, 'base64').toString(),
+          'original text with needle\n'
+        )
       })
-      return ref
+      if (file)
+        await step('write (workspace.write, workspace.status)', async () => {
+          const { operation_id } = await client.writeFile({
+            workspace_id,
+            path: file.path,
+            expected_content_id: file.content_id,
+            text: 'windows smoke needle\n',
+          })
+          assert.ok(await client.fileMutationResult(operation_id))
+          assert.ok(
+            (await client.workspaceStatus(workspace_id)).entries.some(
+              (entry) => entry.path === file.path && entry.worktree === 'M'
+            )
+          )
+        })
+      await step('search (repository.v1.worktrees, observe, search)', async () => {
+        const { entries } = await client.repository.worktrees({ project_id: project.project_id })
+        const worktree = entries.find((entry) => entry.kind === 'root')
+        assert.ok(worktree)
+        const { revision } = await client.repository.observe({ worktree_id: worktree.worktree_id })
+        const search = await client.repository.search({
+          worktree_id: worktree.worktree_id,
+          revision,
+          query: 'needle',
+        })
+        assert.ok(search.entries.some((entry) => entry.path === 'sample.txt'))
+      })
     }
-    const until = async (check) => {
-      const deadline = Date.now() + 45000
-      do {
-        const result = await check()
-        if (result) return result
-        await delay(100)
-      } while (Date.now() < deadline)
-      throw new Error('Timed out waiting for command smoke condition')
-    }
-    const read = (ref) => commands.request('command.context.v1.status', ref)
-    const normal = await start({ command: "Write-Output 'hello from PowerShell'" })
-    const result = await until(async () => {
-      const run = await read(normal)
-      return run.state === 'running' ? undefined : run
-    })
-    assert.equal(result.state, 'exited')
-    assert.equal(result.exit_code, 0)
-    assert.equal(result.stdout.trim(), 'hello from PowerShell')
-
-    writeFileSync(
-      join(repo, 'parent.cjs'),
-      [
-        "const { spawn } = require('node:child_process')",
-        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })",
-        'console.log(child.pid)',
-        'setTimeout(() => {}, 60000)',
-      ].join('\n')
-    )
-    const slow = await start({ argv: [process.execPath, 'parent.cjs'] })
-    const childPid = await until(async () => Number((await read(slow)).stdout.trim()) || undefined)
-    await mutate('cancel', slow)
-    assert.equal((await read(slow)).state, 'cancelled')
-    await until(() => {
-      try {
-        process.kill(childPid, 0)
-        return false
-      } catch (error) {
-        if (error.code !== 'ESRCH') throw error
-        return true
+    if (!project) return
+    await step('command context setup', async () => {
+      commands = new RequestChannel(await connector.connect(target))
+      commands.start()
+      await commands.request('command.context.v1.enable', {})
+      const mutate = (method, params) =>
+        rpc('command.context.v1.' + method, () =>
+          commands.request('command.context.v1.' + method, params, randomUUID())
+        )
+      const parent_chat_id = 'windows-smoke'
+      const { context_id } = await mutate('create', {
+        parent_chat_id,
+        project_id: project.project_id,
+      })
+      const binding = { context_id, parent_chat_id }
+      const start = async (input) => {
+        const run = await mutate('prepare', {
+          ...binding,
+          ...input,
+          permission_mode: 'ask',
+          timeout_ms: 30000,
+        })
+        assert.equal(run.state, 'pending_approval')
+        const ref = { ...binding, run_id: run.run_id }
+        await mutate('execute', {
+          ...ref,
+          action_digest: run.approval.action_digest,
+          choice: 'allow',
+        })
+        return ref
       }
+      const until = async (check) => {
+        const deadline = Date.now() + 45000
+        do {
+          const result = await check()
+          if (result) return result
+          await delay(100)
+        } while (Date.now() < deadline)
+        throw new Error('Timed out waiting for command smoke condition')
+      }
+      const read = (ref) => commands.request('command.context.v1.status', ref)
+      await step('command (command.context.v1.prepare, execute, status)', async () => {
+        const normal = await start({ command: "Write-Output 'hello from PowerShell'" })
+        const result = await until(async () => {
+          const run = await read(normal)
+          return run.state === 'running' ? undefined : run
+        })
+        assert.equal(result.state, 'exited')
+        assert.equal(result.exit_code, 0)
+        assert.equal(result.stdout.trim(), 'hello from PowerShell')
+      })
+      await step('stop midway (command.context.v1.cancel)', async () => {
+        writeFileSync(
+          join(repo, 'parent.cjs'),
+          [
+            "const { spawn } = require('node:child_process')",
+            "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })",
+            'console.log(child.pid)',
+            'setTimeout(() => {}, 60000)',
+          ].join('\n')
+        )
+        const slow = await start({ argv: [process.execPath, 'parent.cjs'] })
+        const childPid = await until(
+          async () => Number((await read(slow)).stdout.trim()) || undefined
+        )
+        await mutate('cancel', slow)
+        assert.equal((await read(slow)).state, 'cancelled')
+        await until(() => {
+          try {
+            process.kill(childPid, 0)
+            return false
+          } catch (error) {
+            if (error.code !== 'ESRCH') throw error
+            return true
+          }
+        })
+      })
     })
   } finally {
     await commands?.close()

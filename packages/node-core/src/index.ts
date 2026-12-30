@@ -589,8 +589,17 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         throw new ChannelError(
           'invalid_params',
           'Invalid command context parameters: ' + fields.join(', '),
-          { fields }
+          { method, fields }
         )
+      }
+      if (error instanceof Error && 'issues' in error && Array.isArray(error.issues)) {
+        const paths = error.issues.flatMap((issue) =>
+          issue.code === 'unrecognized_keys' ? issue.keys : [issue.path.join('.') || '<root>']
+        )
+        throw new ChannelError('invalid_params', 'Invalid parameters for ' + method, {
+          method,
+          paths,
+        })
       }
       throw new ChannelError(
         error instanceof Error && error.message === 'unsupported_method'

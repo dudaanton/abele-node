@@ -38,10 +38,16 @@ function Set-InstallPath([bool]$Add) {
 }
 if ($Uninstall) {
     if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Installation marker missing' }
+    $phase = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Abele stop --json
+    Write-Host "Installer stop: $($phase.ElapsedMilliseconds) ms"
+    $phase.Restart()
     Invoke-Abele service disable --json
+    Write-Host "Installer logon task removal: $($phase.ElapsedMilliseconds) ms"
+    $phase.Restart()
     Set-InstallPath $false
     Remove-Item -LiteralPath $Prefix -Recurse -Force
+    Write-Host "Installer deployment removal: $($phase.ElapsedMilliseconds) ms"
     return
 }
 if (Test-Path -LiteralPath $Prefix) { throw 'Choose a new prefix or uninstall the current deployment first' }
@@ -75,9 +81,12 @@ try {
     }
     $runtime = Join-Path $staging 'runtime'
     New-Item -ItemType Directory -Path $runtime | Out-Null
+    $phase = [Diagnostics.Stopwatch]::StartNew()
     & tar.exe -xzf $Archive -C $runtime
     if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
 
+    Write-Host "Installer extraction: $($phase.ElapsedMilliseconds) ms"
+    $phase.Restart()
     $newState = !(Test-Path -LiteralPath $StateDir)
     if ($newState) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
     if ((Get-Item -LiteralPath $StateDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -111,16 +120,25 @@ await import('./runtime/packages/node-daemon/dist/cli.js')
     [IO.Directory]::Move($staging, $Prefix)
     $deployed = $true
     $entry = Join-Path $Prefix 'launch.mjs'
-    if ((Invoke-Abele status --json | ConvertFrom-Json).running) { throw 'State already has a running daemon' }
-    $process = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput (Join-Path $Prefix 'stdout.log') -RedirectStandardError (Join-Path $Prefix 'stderr.log') -WindowStyle Hidden -PassThru
+    if ((Test-Path -LiteralPath (Join-Path $StateDir 'daemon.lock')) -and (Invoke-Abele status --json | ConvertFrom-Json).running) { throw 'State already has a running daemon' }
+    Write-Host "Installer state and deployment: $($phase.ElapsedMilliseconds) ms"
+    $phase.Restart()
+    $stdout = Join-Path $Prefix 'stdout.log'
+    $process = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput $stdout -RedirectStandardError (Join-Path $Prefix 'stderr.log') -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
         if ($process.HasExited) { throw (Get-Content -LiteralPath (Join-Path $Prefix 'stderr.log') -Raw) }
-        $status = Invoke-Abele status --json | ConvertFrom-Json
-        if ($status.running -and $status.pid -eq $process.Id -and $status.port) { break }
+        $line = Get-Content -LiteralPath $stdout -Tail 1 -ErrorAction SilentlyContinue
+        if ($line) {
+            $ready = $line | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($ready.type -eq 'listening' -and $ready.pid -eq $process.Id -and $ready.port) { break }
+        }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$status.port -or $status.pid -ne $process.Id) { throw 'Daemon did not become ready' }
+    if (!$ready.port -or $ready.pid -ne $process.Id) { throw 'Daemon did not become ready' }
+    $status = Invoke-Abele status --json | ConvertFrom-Json
+    if (!$status.running -or $status.pid -ne $process.Id) { throw 'Daemon exited after startup' }
+    Write-Host "Installer startup and status: $($phase.ElapsedMilliseconds) ms"
     if ($StartAtLogon) { Invoke-Abele service enable --json }
     Set-InstallPath $true
     $status

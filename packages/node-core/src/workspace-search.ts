@@ -25,7 +25,12 @@ export class WorkspaceSearchService {
     this.r.core.authority.check(actor, 'publish', id)
     const w = this.r.workspaces.get(id),
       p = this.r.projects.get(w.project_id)
-    if (w.kind !== 'root' || p.repository_path) throw new ChannelError('invalid_params')
+    if (p.repository_path)
+      throw new ChannelError('invalid_params', 'Use repository.v1.search for a Git worktree', {
+        method: 'workspace.search',
+        field: 'workspace_id',
+      })
+    if (w.kind !== 'root') throw new ChannelError('invalid_params')
     this.r.repository.checkWorkspaceIdentity(w.project_id)
     this.r.files.list(id, '', undefined, 1)
   }
