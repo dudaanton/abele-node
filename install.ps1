@@ -44,7 +44,7 @@ if ($Uninstall) {
     return
 }
 if (Test-Path -LiteralPath $Prefix) { throw 'Choose a new prefix or uninstall the current deployment first' }
-$node = (Get-Command node.exe -CommandType Application).Source
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 & $node -e "if(process.platform!=='win32'||process.arch!=='x64'||Number(process.versions.node.split('.')[0])<22)process.exit(1); require('node:sqlite')"
 if ($LASTEXITCODE -ne 0) { throw 'Install x64 Node.js 22 with node:sqlite support' }
 if ($PairedConfig) { $PairedConfig = (Resolve-Path -LiteralPath $PairedConfig).Path }

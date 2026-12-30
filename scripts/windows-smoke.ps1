@@ -29,7 +29,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'stop failed' }
     if ((& $command status --json | ConvertFrom-Json).running) { throw 'Node still running after stop' }
 
-    $node = (Get-Command node.exe -CommandType Application).Source
+    $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
     $entry = Join-Path $prefix 'launch.mjs'
     $restart = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput (Join-Path $root 'restart.stdout') -RedirectStandardError (Join-Path $root 'restart.stderr') -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
