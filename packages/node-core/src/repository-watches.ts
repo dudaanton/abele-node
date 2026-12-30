@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { debuglog } from 'node:util'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
-import type { ChangeBaseline, ChangeStreams } from './repository-changes.js'
+import type { ChangeBaseline, ChangeStreams, TrackedFileChange } from './repository-changes.js'
 import { checkedPath, type Target } from './repository-worktree.js'
 import type { ResourceServices } from './resources.js'
 import type { WatchHandle } from './watch-service.js'
@@ -22,6 +22,7 @@ interface Subscription {
   watchers: WatchHandle[]
   timer?: NodeJS.Timeout
   pending?: NodeJS.Timeout
+  burstStarted?: number
   checking: boolean
   dirty?: 'filesystem' | 'reconciliation' | 'overflow'
   /** A change-stream watcher: gets numbered batches instead of invalidations. */
@@ -39,10 +40,14 @@ export interface WatchHost {
   checkPublication(actor: AuthorityContext, p: Record<string, unknown>): void
   config(project_id: string): { external_read: number }
   monitor(target: Target): Promise<WorktreeMonitor>
-  watchFingerprint(target: Target): Promise<{ cheap: string; refs: string[] }>
+  watchFingerprint(target: Target, changes: boolean): Promise<{ cheap: string; refs: string[] }>
   watchVisible(target: Target, watched: { cheap: string; refs: string[] }): Promise<string>
   watchNeedsReconcile(target: Target): boolean
   changeBaseline(target: Target): Promise<ChangeBaseline>
+  trackedFileChanges(
+    target: Target,
+    baseline: ChangeBaseline
+  ): Promise<TrackedFileChange[] | undefined>
   /** The working files last read from a worktree, checked ahead of a whole scan. */
   recentlyRead(worktree_id: string): ReadonlySet<string>
   /** Takes one of the shared jobs for a check nobody waits for; false when none may be taken. */
@@ -116,22 +121,27 @@ export class RepositoryWatches {
     if ([...this.subscriptions.values()].filter((other) => !renewed(other)).length >= 16)
       throw new ChannelError('resource_busy')
     let stream: { stream_id: string; revision: number } | undefined, id: string, s: Subscription
+    let captured = false
     try {
-      const watched = await this.host.watchFingerprint(target)
+      const watched = await this.host.watchFingerprint(target, changes)
       id = randomUUID()
       s = {
         explicitRenewal: !legacy,
         owner: actor,
         target,
         fingerprint: watched.cheap,
-        visible: await this.host.watchVisible(target, watched),
+        visible: changes ? '' : await this.host.watchVisible(target, watched),
         expires: Date.now() + 60000,
         watchers: [],
         checking: false,
         changes,
       }
       stream = changes
-        ? await this.changes.open(target.worktree_id, () => this.host.changeBaseline(target))
+        ? await this.changes.open(target.worktree_id, async () => {
+            const baseline = await this.host.changeBaseline(target)
+            captured = true
+            return baseline
+          })
         : undefined
       // Initial fingerprinting yields to token revocation, opt-out and shutdown.
       // Recheck before allocating timers/handles, not just when publishing the first hint.
@@ -158,6 +168,7 @@ export class RepositoryWatches {
       )
       if (existing) s.watchers = existing.watchers
     }
+    const interrupted = prior && (prior.checking || prior.pending || prior.dirty)
     s.explicitRenewal = this.explicitRenewalInstallations.has(actor.installation_id)
     this.subscriptions.set(id, s)
     for (const [key, current] of this.subscriptions)
@@ -189,7 +200,10 @@ export class RepositoryWatches {
       const batch = await this.changes.advance(
         target.worktree_id,
         () => this.host.changeBaseline(target),
-        reason
+        reason,
+        reason === 'change'
+          ? (baseline) => this.host.trackedFileChanges(target, baseline)
+          : undefined
       )
       deliver(batch, reason)
     }
@@ -255,7 +269,7 @@ export class RepositoryWatches {
         if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
         return
       }
-      reason = s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
+      reason = reason === 'overflow' || s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
       s.dirty = undefined
       s.checking = true
       let lost = false
@@ -281,7 +295,7 @@ export class RepositoryWatches {
           })
           deliver(batch, 'open-file')
         }
-        const watched = await this.host.watchFingerprint(target)
+        const watched = await this.host.watchFingerprint(target, changes)
         if (this.host.stopped() || !this.subscriptions.has(id)) return
         if (s.expires < Date.now()) {
           this.unwatch(id)
@@ -341,6 +355,7 @@ export class RepositoryWatches {
           if (lost) {
             clearTimeout(s.pending)
             s.pending = undefined
+            s.burstStarted = undefined
           }
           s.pending ??= setTimeout(
             () => {
@@ -358,8 +373,8 @@ export class RepositoryWatches {
         this.unwatch(id)
         return
       }
-      // The next attempt is already scheduled; the interval must not run it early.
-      if (reason === 'reconciliation' && s.dirty && s.pending) return
+      // Only advance the polling cursor when no reconciliation owns this lease.
+      if (reason === 'reconciliation' && (s.pending || s.checking)) return
       if (changes) {
         // All leases receive the shared stream. Only its current first lease does the work;
         // renewal/unwatch transfers this role without resetting the polling cursor.
@@ -388,11 +403,24 @@ export class RepositoryWatches {
     }
     s.run = run
     const schedule = () => {
-      if (!s.pending)
-        s.pending = setTimeout(() => {
+      if (s.checking) {
+        if (s.dirty !== 'overflow') s.dirty = 'filesystem'
+        return
+      }
+      // Respect the retry pause after a lost scan. Cap the trailing debounce so a
+      // continuous stream of writes still publishes.
+      if (s.pending && s.burstStarted === undefined) return
+      const now = performance.now()
+      s.burstStarted ??= now
+      clearTimeout(s.pending)
+      s.pending = setTimeout(
+        () => {
           s.pending = undefined
+          s.burstStarted = undefined
           run('filesystem')
-        }, 100)
+        },
+        Math.min(100, Math.max(0, s.burstStarted + 200 - now))
+      )
     }
     s.schedule = schedule
     const project = this.r.projects.get(target.project_id)
@@ -407,7 +435,8 @@ export class RepositoryWatches {
             [...this.subscriptions.values()].find(
               (other) => other.changes && other.target.worktree_id === target.worktree_id
             )
-          const w = this.r.watchers.watch(path, false, () =>
+          const recursive = process.platform === 'win32' && path === target.path
+          const w = this.r.watchers.watch(path, recursive, () =>
             changes ? leader()?.schedule?.() : schedule()
           )
           w.on('error', () => {
@@ -426,7 +455,7 @@ export class RepositoryWatches {
       () => {
         run('reconciliation')
       },
-      changes ? 500 : 2000
+      changes ? 200 : 2000
     )
     if (!stream) {
       notify('reconnect')
@@ -438,7 +467,8 @@ export class RepositoryWatches {
     }
     // Hear nested edits at once, and describe anything that happened while nobody watched.
     await attach()
-    schedule()
+    // A continuous lease already has a baseline and keeps its metadata polling cursor.
+    if (!captured && (!prior || !follows || interrupted || prior.monitor !== s.monitor)) schedule()
     return {
       subscription_id: id,
       expires_at: new Date(s.expires).toISOString(),

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { protectWindowsState } from './windows-state.js'
 import {
   retainServiceArguments,
   validateServiceFlags,
@@ -61,6 +62,7 @@ import {
   protectedPairedConfig,
   recordedPairedConfig,
 } from './service.js'
+import { windowsService } from './windows-service.js'
 import { cliHelp, requestedHelp } from './cli-help.js'
 import { doctorCodex } from '@abele/provider-codex'
 import {
@@ -69,6 +71,7 @@ import {
   CodexProviderAdapter,
   AcpProviderAdapter,
   canonicalStateDir,
+  isWindows,
   installLsp,
   lspStatus,
   popularLsp,
@@ -76,6 +79,11 @@ import {
 } from '@abele/node-core'
 
 const json = process.argv.includes('--json')
+const providerReport = (provider: string) => ({
+  provider,
+  available: false,
+  diagnostic: 'Node provider execution is unavailable on Windows',
+})
 async function main() {
   const args = process.argv.slice(2).filter((arg) => arg !== '--json')
   const help = requestedHelp(args)
@@ -132,7 +140,14 @@ async function main() {
     for (let i = args.indexOf(name); i >= 0; i = args.indexOf(name)) args.splice(i, 1)
     return present
   }
-  const state = canonicalStateDir(option('--state-dir', join(homedir(), '.local/state/abele-node')))
+  const state = canonicalStateDir(
+    option(
+      '--state-dir',
+      isWindows && process.env.LOCALAPPDATA
+        ? join(process.env.LOCALAPPDATA, 'AbeleNode-state')
+        : join(homedir(), '.local/state/abele-node')
+    )
+  )
   const port = Number(option('--port', '7777'))
   // A release installer can use its already deployed, immutable runtime directly.
   const configuredRuntime = option('--runtime-dir', '')
@@ -173,13 +188,13 @@ async function main() {
    */
   const loadPairedConfig = (report = false): PairedListenerConfig | undefined => {
     if (!pairedLoaded) {
-      if (explicitPairedConfig)
-        pairedLoaded = {
-          value: PairedListenerSchema.parse(
-            JSON.parse(readFileSync(resolve(explicitPairedConfig), 'utf8'))
-          ),
-        }
-      else if (recordedPaired) {
+      if (explicitPairedConfig) {
+        if (isWindows && args[0] === 'start')
+          protectWindowsState(state, resolve(explicitPairedConfig))
+        const parsed = PairedListenerSchema.safeParse(readPairedJson(resolve(explicitPairedConfig)))
+        if (!parsed.success) throw new Error('Invalid paired configuration file')
+        pairedLoaded = { value: parsed.data }
+      } else if (recordedPaired) {
         try {
           pairedLoaded = { value: protectedPairedConfig(recordedPaired).config }
         } catch (error) {
@@ -255,7 +270,7 @@ async function main() {
   const codexHome = option('--codex-home', process.env.ABELE_CODEX_HOME ?? '')
   const codexOptions = {
     allowBypass,
-    enabled: !noCodex,
+    enabled: !isWindows && !noCodex,
     ...(codexPath ? { executable: codexPath } : {}),
     model: codexModel,
     ...(codexHome ? { home: resolve(codexHome) } : {}),
@@ -313,6 +328,7 @@ async function main() {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('invalid_port')
   // Consume shared options before dispatching any subcommand, including LSP.
   if (args[0] === 'lsp') {
+    if (isWindows) throw new Error('lsp_unavailable_on_windows')
     if (args[1] === 'status' && args.length === 2) {
       const rows = await lspStatus(state, process.cwd())
       console.log(
@@ -343,6 +359,7 @@ async function main() {
   const version = JSON.parse(
     readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')
   ).version as string
+  const doctorResources = args[0] === 'doctor' && flag('--resources')
   const commandOptions: Record<string, string[]> = {
     update: ['--check', '--force', '--version'],
     'approve-pair': ['--list', '--installation-id', '--fingerprint'],
@@ -376,7 +393,7 @@ async function main() {
           })
     )
   const label = 'dev.abele.node'
-  const launchDomain = `gui/${process.getuid!()}`
+  const launchDomain = `gui/${process.getuid?.()}`
   const launch = (...params: string[]) =>
     spawnSync('/bin/launchctl', params, { encoding: 'utf8', timeout: 1000 })
   const escape = (s: string) =>
@@ -415,6 +432,7 @@ async function main() {
     case 'debugger':
       if (args.length !== 3 || args[1] !== 'install' || args[2] !== 'js')
         throw new Error('Usage: abele-node debugger install js [--state-dir PATH]')
+      if (isWindows) throw new Error('debugger_unavailable_on_windows')
       output(await installJsAdapter(state))
       return
     case '--version':
@@ -422,6 +440,7 @@ async function main() {
       console.log(version)
       return
     case 'update': {
+      if (isWindows) throw new Error('Run install.ps1 with the existing -Prefix to update in place')
       const runtime = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
       let inline = false
       const report = await update(runtime, args.slice(1), (progress) => {
@@ -443,6 +462,24 @@ async function main() {
       return
     }
     case 'service': {
+      if (isWindows) {
+        const action = args[1]
+        if (args.length !== 2 || !action || !['enable', 'disable', 'status'].includes(action))
+          throw new Error('Usage: abele-node service enable|disable|status [--json]')
+        output(
+          windowsService(state, action, fileURLToPath(import.meta.url), [
+            'start',
+            '--state-dir',
+            state,
+            '--port',
+            String(port),
+            ...(worktreeRoot ? ['--worktree-root', worktreeRoot] : []),
+            ...(explicitPairedConfig ? ['--paired-config', resolve(explicitPairedConfig)] : []),
+            ...(allowBypass ? ['--allow-bypass'] : []),
+          ])
+        )
+        return
+      }
       if (args[1] === 'flags') {
         if (args.length !== 3 || !['show', 'set'].includes(args[2]!))
           throw new Error(
@@ -486,6 +523,7 @@ async function main() {
       return
     }
     case 'start': {
+      if (isWindows && debuggerEnabled) throw new Error('debugger_unavailable_on_windows')
       if (!json && !serviceRun)
         console.error(
           installationMode(runtimeRoot, state) === 'service'
@@ -529,6 +567,19 @@ async function main() {
       return
     }
     case 'stop': {
+      if (isWindows) {
+        const running = readRuntime(state)
+        if (running) {
+          await control(state, { action: 'shutdown' })
+          await waitForLaunch(
+            () => !readRuntime(state),
+            () => 'daemon_stop_unconfirmed',
+            STOP_WAIT_MS
+          )
+        }
+        output({ stopping: running?.pid ?? null, service_unloaded: null })
+        return
+      }
       // The installer's journaled stop runs inside the live transition; public
       // invocations recover an orphan first, before manager/process mutations.
       if (!process.env.ABELE_SERVICE_TRANSITION) recoverServiceTransition(runtimeRoot)
@@ -637,7 +688,11 @@ async function main() {
         service: serviceStatus(runtimeRoot, state),
         ...publicRuntime,
         state_dir: state,
-        claude: running?.claude ?? new ClaudeProviderAdapter(claudeOptions).capabilities(),
+        claude:
+          running?.claude ??
+          (isWindows
+            ? providerReport('claude')
+            : new ClaudeProviderAdapter(claudeOptions).capabilities()),
         tailscale: await tailscale.doctor(
           paired?.endpoint,
           paired?.backend_port,
@@ -680,7 +735,10 @@ async function main() {
           node_id: nodeId ?? (existsSync(database) ? 'unknown' : undefined),
           paired: paired ?? null,
           pi:
-            running?.pi ?? new PiProviderAdapter({ ...piOptions, stateDir: state }).capabilities(),
+            running?.pi ??
+            (isWindows
+              ? providerReport('pi')
+              : new PiProviderAdapter({ ...piOptions, stateDir: state }).capabilities()),
           codex:
             running?.codex ??
             new CodexProviderAdapter({ ...codexOptions, stateDir: state }).capabilities(),
@@ -690,7 +748,7 @@ async function main() {
       return
     }
     case 'doctor': {
-      if (flag('--resources')) {
+      if (doctorResources) {
         console.log(
           JSON.stringify(await control(state, { action: 'resources' }), null, json ? undefined : 2)
         )
@@ -714,8 +772,16 @@ async function main() {
           running?.port ?? port
         ),
         encrypted_at_rest: false,
-        claude: running?.claude ?? new ClaudeProviderAdapter(claudeOptions).capabilities(),
-        pi: running?.pi ?? new PiProviderAdapter({ ...piOptions, stateDir: state }).capabilities(),
+        claude:
+          running?.claude ??
+          (isWindows
+            ? providerReport('claude')
+            : new ClaudeProviderAdapter(claudeOptions).capabilities()),
+        pi:
+          running?.pi ??
+          (isWindows
+            ? providerReport('pi')
+            : new PiProviderAdapter({ ...piOptions, stateDir: state }).capabilities()),
         // A running daemon must recheck its own selection/environment so a login
         // followed by doctor also updates readiness, not just a standalone report.
         codex: codexOptions.enabled
@@ -728,7 +794,9 @@ async function main() {
                 ...(codexHome ? { home: resolve(codexHome) } : {}),
               })
           : new CodexProviderAdapter({ ...codexOptions, stateDir: state }).capabilities(),
-        acp: new AcpProviderAdapter({ stateDir: state }).capabilities(),
+        acp: isWindows
+          ? providerReport('acp')
+          : new AcpProviderAdapter({ stateDir: state }).capabilities(),
       })
       return
     }
@@ -1082,3 +1150,11 @@ void main().catch((error) => {
   console.error(json ? errorMessage(error) : humanError(error))
   process.exitCode = 1
 })
+
+function readPairedJson(file: string): unknown {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    throw new Error('Invalid paired configuration file')
+  }
+}

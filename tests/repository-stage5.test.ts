@@ -253,11 +253,13 @@ it('refuses historical saves and unsafe paths, and approval cannot follow a repl
     worktree_id: s.external,
     ref: 'HEAD',
   })
-  await expect(s.request('repository.v1.write', { ...p, revision })).rejects.toThrow(
-    'invalid_params'
-  )
+  await expect(s.request('repository.v1.write', { ...p, revision })).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
   for (const path of ['../file', '.git/config', '/file'])
-    await expect(s.request('repository.v1.write', { ...p, path })).rejects.toThrow('invalid_params')
+    await expect(s.request('repository.v1.write', { ...p, path })).rejects.toMatchObject({
+      code: 'invalid_params',
+    })
   symlinkSync(join(s.repo, 'file'), join(s.linked, 'alias'))
   await expect(s.request('repository.v1.write', { ...p, path: 'alias' })).rejects.toThrow(
     'unsafe_path'

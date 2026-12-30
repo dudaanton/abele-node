@@ -3,6 +3,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -18,8 +19,13 @@ import { pruneTypeScriptRuntime } from './typescript-runtime.mjs'
 const root = resolve('.')
 const version = JSON.parse(readFileSync('package.json', 'utf8')).version
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('invalid_release_version')
-if (!['darwin-arm64', 'linux-arm64', 'linux-x64'].includes(`${process.platform}-${process.arch}`))
+if (
+  !['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64'].includes(
+    `${process.platform}-${process.arch}`
+  )
+)
   throw new Error('unsupported_release_platform')
+const windows = process.platform === 'win32'
 const platform = `${process.platform}-${process.arch}`
 const output = resolve(process.argv[2] ?? '.scratch/release')
 mkdirSync(output, { recursive: true })
@@ -59,7 +65,21 @@ try {
     const destination = join(staging, 'packages', name)
     copyWorkspaceRuntime(join(root, 'packages', name), destination)
   }
-  run('npm', ['ci', '--omit=dev', '--ignore-scripts'])
+  const npmArgs = ['ci', '--omit=dev', '--ignore-scripts']
+  if (windows) {
+    if (!process.env.npm_execpath)
+      throw new Error('Run Windows packaging through npm run package:release')
+    run(process.execPath, [process.env.npm_execpath, ...npmArgs])
+    // npm uses absolute junctions on Windows. The archive must be relocatable.
+    for (const name of readdirSync('packages')) {
+      const manifest = JSON.parse(readFileSync(join('packages', name, 'package.json'), 'utf8'))
+      const link = join(staging, 'node_modules', manifest.name)
+      if (!existsSync(link) || !lstatSync(link).isSymbolicLink()) continue
+      rmSync(link)
+      cpSync(join(staging, 'packages', name), link, { recursive: true })
+    }
+    cpSync(join(root, 'install.ps1'), join(staging, 'install.ps1'))
+  } else run('npm', npmArgs)
   // Apply the same audited SDK dependency repair as the normal build.
   mkdirSync(join(staging, 'scripts'))
   cpSync(join(root, 'scripts/prepare-pi.mjs'), join(staging, 'scripts/prepare-pi.mjs'))

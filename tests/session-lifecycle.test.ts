@@ -146,7 +146,7 @@ it('requires operation IDs, validates title bounds, and rolls rename/delete back
     if (method === 'session.rename') {
       expect(() =>
         core.request(actor, method, { ...p, title: 'x'.repeat(257) }, 'invalid')
-      ).toThrow('invalid_params')
+      ).toThrow(expect.objectContaining({ code: 'invalid_params' }))
     }
     core.fault = (point) => {
       if (point === 'before_commit') throw new Error('SQLITE_FULL')

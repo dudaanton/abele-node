@@ -70,5 +70,5 @@ it('compares staged, unstaged and untracked files against an explicit empty base
   ).rejects.toThrow('invalid_revision')
   await expect(
     request('repository.v1.blob', { worktree_id, revision: { kind: 'empty' }, path: 'sample' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
 })

@@ -4,9 +4,11 @@ import type { NodeCore } from './index.js'
 /** What this node can do, as `node.describe` and the channel welcome announce it. */
 export function nodeCapabilities(core: NodeCore) {
   const claude = core.claude.capabilities()
+  const host_v1 = core.host.runs.shell.description
   return {
     ...core.provider.capabilities(),
     provider: 'node',
+    ...(host_v1 ? { host_v1 } : {}),
     provider_version: '5',
     providers: [
       core.provider.capabilities(),
@@ -188,6 +190,10 @@ export function nodeCapabilities(core: NodeCore) {
       repository_read_v1: {
         status: 'supported',
         evidence: 'repository.v1; opaque-worktrees; frozen-objects; bounded-worker-search',
+      },
+      repository_exact_file_v1: {
+        status: 'supported',
+        evidence: 'repository.v1.current; repository.v1.worktree.get; lazy catalogue dirty state',
       },
       repository_editing_v1: {
         status: 'supported',

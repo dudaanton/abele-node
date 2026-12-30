@@ -11,13 +11,16 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { GitRunner } from '../packages/node-core/src/git.js'
+import { OwnerGit } from '../packages/node-core/src/git-owner.js'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { remoteForge, sanitizeRemoteUrl } from '../packages/node-core/src/repository-git.js'
 
 const dirs: string[] = [],
   cores: NodeCore[] = []
+const executable = process.env.ABELE_TEST_GIT_EXECUTABLE ?? '/usr/bin/git'
 const git = (cwd: string, ...args: string[]) => {
-  const p = spawnSync('/usr/bin/git', args, {
+  const p = spawnSync(executable, args, {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
@@ -62,7 +65,9 @@ async function setup() {
   git(folder, 'remote', 'set-head', 'origin', 'trunk')
   git(dir, 'clone', '-q', '-b', 'trunk', remote, other)
   identity(other)
-  const core = new NodeCore(join(dir, 'state'))
+  const core = new NodeCore(join(dir, 'state'), {
+    git: new GitRunner(undefined, undefined, executable),
+  })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('fixture').token)
   let op = 0
@@ -135,7 +140,7 @@ it('stages and unstages paths and everything, with literal option-like names and
         expected_head: head,
         paths: [path],
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(
     s.request('repository.v1.git.stage', {
       worktree_id: s.root,
@@ -143,7 +148,7 @@ it('stages and unstages paths and everything, with literal option-like names and
       paths: ['sample'],
       all: true,
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(
     s.request('repository.v1.git.stage', { worktree_id: s.root, expected_head: head }, '')
   ).rejects.toThrow()
@@ -187,7 +192,7 @@ it('commits staged changes only, as the worktree identity, once per operation id
   )
   await expect(
     s.request('repository.v1.git.commit', { ...params, expected_head: s.head(), message: ' \n ' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
 })
 
 it('reports hook refusals and a missing identity in plain words, and never takes the environment as author', async () => {
@@ -250,7 +255,9 @@ it('discards only confirmed paths from an unchanged observation', async () => {
   await expect(
     s.request('repository.v1.git.discard', { ...params, confirmed: false })
   ).rejects.toThrow('confirmation_required')
-  await expect(s.request('repository.v1.git.discard', params)).rejects.toThrow('invalid_params')
+  await expect(s.request('repository.v1.git.discard', params)).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
   // An unrelated file may change; a confirmed one may not.
   writeFileSync(join(s.folder, 'kept'), 'other, edited later\n')
   const discarded = await s.request('repository.v1.git.discard', { ...params, confirmed: true })
@@ -680,3 +687,71 @@ it('settles an effect a previous run never finished as unknown and never repeats
   expect(runs).not.toHaveBeenCalled()
   expect(s.head()).toBe(head)
 })
+
+it('publishes live output from a commit hook under its operation ID', async () => {
+  const s = await setup()
+  const hook = join(s.folder, '.git', 'hooks', 'pre-commit')
+  writeFileSync(hook, '#!/bin/sh\nprintf running-hook >&2\nsleep 1\n')
+  chmodSync(hook, 0o755)
+  writeFileSync(join(s.folder, 'sample'), 'staged\n')
+  git(s.folder, 'add', 'sample')
+  const run_id = 'live-commit'
+  const chat_id = 'folder-chat'
+  const commit = s.request(
+    'repository.v1.git.commit',
+    {
+      worktree_id: s.root,
+      expected_head: s.head(),
+      message: 'commit with a hook',
+      live_chat_id: chat_id,
+    },
+    run_id
+  )
+  try {
+    let output = ''
+    for (let attempt = 0; attempt < 200 && !output; attempt++) {
+      try {
+        const run = await s.request('host.v1.status', { chat_id, run_id, wait_ms: 100 })
+        output = run.stderr
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'not_found') throw error
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+    expect(output).toContain('running-hook')
+  } finally {
+    await expect(commit).resolves.toMatchObject({ state: 'committed' })
+  }
+})
+
+it.skipIf(process.platform === 'win32')(
+  'returns when a detached Git helper holds the pipes open',
+  async () => {
+    const cwd = mkdtempSync(resolve('.scratch/git-pipes-'))
+    const executable = join(cwd, 'fake-git.cjs')
+    const pidFile = join(cwd, 'helper-pid')
+    writeFileSync(
+      executable,
+      '#!' +
+        process.execPath +
+        '\n' +
+        'const {spawn}=require("node:child_process");\n' +
+        'const child=spawn(process.execPath,["-e","setTimeout(()=>{},10000)"],{detached:true,stdio:"inherit"});\n' +
+        'require("node:fs").writeFileSync(' +
+        JSON.stringify(pidFile) +
+        ',String(child.pid)); child.unref();\n'
+    )
+    chmodSync(executable, 0o700)
+    try {
+      expect(await new OwnerGit(executable).run(cwd, [])).toMatchObject({ code: 0 })
+      expect(() => process.kill(Number(readFileSync(pidFile, 'utf8')), 0)).not.toThrow()
+    } finally {
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL')
+        } catch {}
+      }
+      rmSync(cwd, { force: true, recursive: true })
+    }
+  }
+)

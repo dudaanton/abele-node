@@ -105,7 +105,7 @@ export function checkedPath(target: Target, path: string) {
     const s = lstatSync(full)
     if (s.isSymbolicLink()) throw new ChannelError('unsafe_path')
   }
-  if (realpathSync(full) !== full) throw new ChannelError('unsafe_path')
+  if (realpathSync.native(full) !== full) throw new ChannelError('unsafe_path')
   return full
 }
 export function readWorktreeFile(target: Target, path: string, limit: number) {
@@ -162,12 +162,16 @@ export async function checkWorkingBoundary(git: GitRunner, target: Target, path:
   checkedWorkingPath(target, path)
   const parts = path.split('/').filter(Boolean)
   const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
-  if (!parents.length) return
+  await checkIndexedSubmodules(git, target, parents)
+}
+export async function checkIndexedSubmodules(git: GitRunner, target: Target, paths: string[]) {
+  if (!paths.length) return
   // An uninitialized gitlink can lack .git. Check its index identity too;
   // these pathspecs read index metadata, never enumerate untracked files.
-  await git.records(target.path, { kind: 'tracked', paths: parents }, (row) => {
+  const targets = new Set(paths)
+  await git.records(target.path, { kind: 'exact.index', paths }, (row) => {
     const match = row.match(/^160000 [a-f0-9]+ \d\t([\s\S]*)$/)
-    if (match && parents.includes(match[1]!)) throw new ChannelError('unsafe_path')
+    if (match && targets.has(match[1]!)) throw new ChannelError('unsafe_path')
   })
 }
 export async function headCommit(git: GitRunner, target: Target) {

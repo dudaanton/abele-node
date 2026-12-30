@@ -137,7 +137,7 @@ it.each(['local-token-v1', 'paired-wss-v1'] as const)(
           : core.authority.authenticate(token.token)
       expect(() =>
         core.request(actor, 'node.disconnect', { installation_id: other.installation_id })
-      ).toThrow('invalid_params')
+      ).toThrow(expect.objectContaining({ code: 'invalid_params' }))
       expect(core.request(actor, 'node.disconnect', {})).toEqual({ disconnected: true })
       expect(() =>
         core.checkPublication(actor, 'node.disconnect', {}, { disconnected: true })

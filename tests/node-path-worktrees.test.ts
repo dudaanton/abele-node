@@ -105,7 +105,7 @@ it('creates a named branch from base, attaches an existing branch at its own tip
   ).rejects.toThrow('resource_busy')
   await expect(
     s.request('workspace.create', { project_id: s.project.project_id, branch: 'bad.lock' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
 })
 it('reconciles an existing-branch create after a worktree effect without deleting the pre-existing branch', async () => {
   const s = await setup()

@@ -9,7 +9,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs'
-import { isAbsolute, join, resolve, dirname, basename } from 'node:path'
+import { isAbsolute, join, resolve, dirname, basename, sep } from 'node:path'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
   ProjectSchema,
@@ -973,7 +973,7 @@ export class ResourceServices {
     if (
       lstatSync(this.worktreeRoot).isSymbolicLink() ||
       realpathSync(this.worktreeRoot) !== this.worktreeRoot ||
-      statSync(this.worktreeRoot).uid !== process.getuid!()
+      (process.getuid && statSync(this.worktreeRoot).uid !== process.getuid())
     )
       throw new Error('unmanaged_worktree_root')
     chmodSync(this.worktreeRoot, 0o700)
@@ -1209,7 +1209,7 @@ export class ResourceServices {
         if (
           inspected.repository_path &&
           (this.worktreeRoot === inspected.repository_path ||
-            this.worktreeRoot.startsWith(inspected.repository_path + '/'))
+            this.worktreeRoot.startsWith(inspected.repository_path + sep))
         )
           throw new ChannelError('invalid_params')
         return this.core.commitOperation(actor, method, p, operation!, () => {

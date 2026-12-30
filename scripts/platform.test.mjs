@@ -94,11 +94,12 @@ test('packager rejects Darwin x64 before creating output', async () => {
   }
 })
 
-test('release matrix contains exactly the three supported platforms', async () => {
+test('release matrix contains exactly the four archive targets', async () => {
   const workflow = await readFile('.github/workflows/release.yml', 'utf8')
   assert.deepEqual([...workflow.matchAll(/platform: ([\w-]+)/g)].map((m) => m[1]).sort(), [
     'darwin-arm64',
     'linux-arm64',
     'linux-x64',
+    'win32-x64',
   ])
 })

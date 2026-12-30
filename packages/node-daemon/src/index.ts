@@ -1,3 +1,5 @@
+import { protectWindowsState } from './windows-state.js'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import './warnings.js'
 import Fastify from 'fastify'
 import websocket from '@fastify/websocket'
@@ -31,6 +33,7 @@ import {
   Shutdown,
   canonicalStateDir,
   processStart,
+  isWindows,
   processReplaced,
   type LiveOptions,
 } from '@abele/node-core'
@@ -120,6 +123,7 @@ function createLock(path: string, record: object) {
 }
 export function takeLock(dir: string): () => void {
   dir = canonicalStateDir(dir)
+  protectWindowsState(dir)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const path = join(dir, 'daemon.lock')
@@ -243,6 +247,7 @@ const WorktreeRecoveryControlSchema = z
   })
   .strict()
 const CodexPreflightSchema = z.object({ action: z.literal('codex.preflight') }).strict()
+const ShutdownControlSchema = z.object({ action: z.literal('shutdown') }).strict()
 const ResourcesControlSchema = z.object({ action: z.literal('resources') }).strict()
 const ServeControlSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('tailscale.enable'), policy_verified: z.literal(true) }).strict(),
@@ -307,8 +312,14 @@ export async function control(dir: string, command: OwnerCommand): Promise<unkno
       typeof runtime?.control_socket === 'string'
         ? runtime.control_socket
         : join(dir, 'control.sock')
+    if (isWindows && !/^\\\\\.\\pipe\\abele-node-[a-f0-9-]{36}$/.test(endpoint))
+      throw new Error('invalid_control_endpoint')
+    const request = isWindows
+      ? { key: readFileSync(join(dir, 'control.key'), 'utf8'), command }
+      : command
     const socket = createConnection(endpoint)
     let data = ''
+    if (isWindows) socket.setEncoding('utf8')
     socket.setTimeout(
       command.action.startsWith('tailscale.') ||
         command.action === 'codex.preflight' ||
@@ -317,13 +328,22 @@ export async function control(dir: string, command: OwnerCommand): Promise<unkno
         : 3000,
       () => socket.destroy(new Error('control_timeout'))
     )
-    socket.on('connect', () => socket.end(JSON.stringify(command) + '\n'))
+    socket.on('connect', () => {
+      const message = JSON.stringify(request) + '\n'
+      if (isWindows) socket.write(message)
+      else socket.end(message)
+    })
     socket.on('data', (chunk) => {
       data += chunk
       if (data.length > 65536) socket.destroy(new Error('control_too_large'))
+      else if (isWindows && data.endsWith('\n')) {
+        result()
+        socket.destroy()
+      }
     })
     socket.on('error', reject)
-    socket.on('end', () => {
+    socket.on('end', result)
+    function result() {
       try {
         const response = JSON.parse(data) as { result?: unknown; error?: string }
         if (response.error) reject(new Error(response.error))
@@ -331,7 +351,7 @@ export async function control(dir: string, command: OwnerCommand): Promise<unkno
       } catch (error) {
         reject(error)
       }
-    })
+    }
   })
 }
 export async function offlineToken(dir: string, command: OwnerCommand) {
@@ -391,6 +411,7 @@ export async function startDaemon(
     const shutdown = new Shutdown(limitMs)
     // From the start, so that no git write begins now; the resources phase waits for the rest.
     void core?.resources.repositoryGit.stop(shutdown)
+    const hostRuns = core?.host.runs.stop()
     // Nothing else ends a debugged program: the service manager may leave it holding its port.
     const programs = core?.debuggerLaunches.close()
     programs?.catch(() => {})
@@ -411,6 +432,7 @@ export async function startDaemon(
     )
     await phase('requests', 0.5, () => Promise.allSettled([...channels]))
     clearTimeout(late)
+    await phase('host runs', 0.6, () => hostRuns)
     await phase('debugged programs', 0.6, () => programs)
     await phase('trace recordings', 0.65, () => core?.trace.stop())
     // A restart or an update leaves long-lived sessions running; the next node adopts them.
@@ -430,16 +452,24 @@ export async function startDaemon(
     if (failed) throw failed.error
   }
   try {
-    const codex = new CodexProviderAdapter({ ...codexOptions, stateDir: dir })
+    const codex = new CodexProviderAdapter({
+      ...codexOptions,
+      ...(isWindows ? { enabled: false } : {}),
+      stateDir: dir,
+    })
     await codex.prepare()
     core = new NodeCore(dir, {
       allowBypass: claudeOptions.allowBypass === true,
-      debuggerEnabled: debuggerOptions.enabled,
+      debuggerEnabled: !isWindows && debuggerOptions.enabled,
       ...(worktreeRoot ? { worktreeRoot } : {}),
-      claude: new ClaudeProviderAdapter(claudeOptions),
-      pi: new PiProviderAdapter({ ...piOptions, stateDir: dir }),
-      codex,
-      acp: new AcpProviderAdapter({ stateDir: dir }),
+      ...(isWindows
+        ? {}
+        : {
+            claude: new ClaudeProviderAdapter(claudeOptions),
+            pi: new PiProviderAdapter({ ...piOptions, stateDir: dir }),
+            codex,
+            acp: new AcpProviderAdapter({ stateDir: dir }),
+          }),
       live: liveOptions,
     })
     await core.resources.ready
@@ -478,6 +508,7 @@ export async function startDaemon(
     await app.listen({ host: '127.0.0.1', port })
     const address = app.server.address()
     if (!address || typeof address === 'string') throw new Error('invalid_listener')
+    const localPort = address.port
     if (paired) {
       await pairedApp.register(websocket, {
         options: { maxPayload: LIMITS.record_bytes, perMessageDeflate: false },
@@ -519,28 +550,58 @@ export async function startDaemon(
     // and publish it only after listen/chmod succeed. Long custom TMPDIRs use /tmp.
     const base =
       Buffer.byteLength(join(tmpdir(), 'abele-c-XXXXXX/c.sock')) <= 100 ? tmpdir() : '/tmp'
-    controlDirectory = mkdtempSync(join(base, 'abele-c-'))
-    chmodSync(controlDirectory, 0o700)
-    const socketPath = join(realpathSync(controlDirectory), 'c.sock')
+    let socketPath: string
+    let controlKey: string | undefined
+    if (isWindows) {
+      socketPath = '\\\\.\\pipe\\abele-node-' + randomUUID()
+      controlKey = randomBytes(32).toString('hex')
+      writeFileSync(join(dir, 'control.key'), controlKey)
+    } else {
+      controlDirectory = mkdtempSync(join(base, 'abele-c-'))
+      chmodSync(controlDirectory, 0o700)
+      socketPath = join(realpathSync(controlDirectory), 'c.sock')
+    }
     ipc = createServer({ allowHalfOpen: true }, (socket) => {
       let data = ''
+      if (isWindows) socket.setEncoding('utf8')
+      const respond = (payload: object) =>
+        socket.end(JSON.stringify(payload) + (isWindows ? '\n' : ''))
       socket.setTimeout(3000, () => socket.destroy())
       socket.on('error', () => {})
+      let claimed = false
       socket.on('data', (chunk) => {
         data += chunk
         if (data.length > LIMITS.auth_bytes) socket.destroy()
+        else if (isWindows && data.includes('\n')) request()
       })
-      socket.on('end', () => {
+      if (!isWindows) socket.on('end', request)
+      function request() {
+        if (claimed) return
+        claimed = true
         void (async () => {
           try {
-            const raw: unknown = JSON.parse(data)
+            let raw: unknown = JSON.parse(data)
+            if (controlKey) {
+              const envelope = z
+                .object({ key: z.string().length(64), command: z.unknown() })
+                .parse(raw)
+              const key = Buffer.from(envelope.key, 'utf8')
+              if (key.length !== 64 || !timingSafeEqual(key, Buffer.from(controlKey)))
+                throw new Error('invalid_control_command')
+              raw = envelope.command
+              if (ShutdownControlSchema.safeParse(raw).success) {
+                respond({ result: { stopping: process.pid } })
+                setImmediate(() => void stop().catch(console.error))
+                return
+              }
+            }
             const preflight = CodexPreflightSchema.safeParse(raw)
             const serve = ServeControlSchema.safeParse(raw)
             // Serve runs several Tailscale commands; match the client's own deadline.
             if (WorktreeRecoveryControlSchema.safeParse(raw).success || serve.success)
               socket.setTimeout(60000, () => socket.destroy())
             if (ResourcesControlSchema.safeParse(raw).success) {
-              socket.end(JSON.stringify({ result: await resourceDiagnostics(core!) }))
+              respond({ result: await resourceDiagnostics(core!) })
             } else if (preflight.success) {
               socket.setTimeout(60000, () => socket.destroy())
               await codex.prepare()
@@ -548,13 +609,13 @@ export async function startDaemon(
               const lock = readRuntime(dir)
               if (!lock || lock.pid !== process.pid) throw new Error('daemon_lock_changed')
               replaceLock(dir, { ...lock, codex: report })
-              socket.end(JSON.stringify({ result: report }))
+              respond({ result: report })
             } else if (serve.success) {
               if (!paired || !pairedPort) throw new Error('paired_listener_required')
               if (serve.data.action === 'tailscale.enable')
-                await serveManager.enable(paired.endpoint, pairedPort, address.port)
+                await serveManager.enable(paired.endpoint, pairedPort, localPort)
               else await serveManager.disable(paired.endpoint, pairedPort)
-              socket.end(JSON.stringify({ result: { action: serve.data.action, completed: true } }))
+              respond({ result: { action: serve.data.action, completed: true } })
             } else {
               const cmd = PairingControlSchema.safeParse(raw)
               if (
@@ -563,19 +624,19 @@ export async function startDaemon(
                 (!paired || cmd.data.endpoint !== paired.endpoint)
               )
                 throw new Error('paired_endpoint_mismatch')
-              socket.end(JSON.stringify({ result: await tokenCommand(core!, raw) }))
+              respond({ result: await tokenCommand(core!, raw) })
             }
           } catch (error) {
-            socket.end(JSON.stringify({ error: controlError(error) }))
+            respond({ error: controlError(error) })
           }
         })()
-      })
+      }
     })
     await new Promise<void>((resolve, reject) => {
       ipc!.once('error', reject)
       ipc!.listen(socketPath, () => resolve())
     })
-    chmodSync(socketPath, 0o600)
+    if (!isWindows) chmodSync(socketPath, 0o600)
     const runtimeRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
     const runtime = {
       cli_path: realpathSync(join(runtimeRoot, 'packages/node-daemon/dist/cli.js')),
@@ -587,7 +648,7 @@ export async function startDaemon(
       pid: process.pid,
       start_identity: processStart(process.pid),
       runtime,
-      port: address.port,
+      port: localPort,
       node_id: core.node_id,
       node_name: hostname(),
       claude: core.execution.capabilities(),
@@ -624,7 +685,7 @@ export async function startDaemon(
         if (timer) clearInterval(timer)
       }
     }, 20)
-    return { port: address.port, paired_port: pairedPort, node_id: core.node_id, stop }
+    return { port: localPort, paired_port: pairedPort, node_id: core.node_id, stop }
   } catch (error) {
     await stop()
     throw error

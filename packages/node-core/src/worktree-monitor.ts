@@ -1,14 +1,16 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync, type Stats } from 'node:fs'
 import type { WatchFactory, WatchHandle } from './watch-service.js'
 import { join, basename, relative } from 'node:path'
 
 export function pathMetadata(path: string): string | null {
   try {
-    const s = lstatSync(path)
-    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`
+    return statMetadata(lstatSync(path))
   } catch {
     return null
   }
+}
+export function statMetadata(s: Stats) {
+  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`
 }
 
 export function sourceMetadata(path: string): string | null {
@@ -39,7 +41,11 @@ export class WorktreeMonitor {
   private configured: string | null = null
   private listeners = new Set<(overflow: boolean) => void>()
   generation = 0
+  private readonly fileHints = new Map<number, string>()
   private ignoredGeneration = 0
+  get visibleGeneration() {
+    return this.generation - this.ignoredGeneration
+  }
   private ignoredOutputRoots = new Map<string, string>()
   reliable = true
   closed = false
@@ -179,6 +185,7 @@ export class WorktreeMonitor {
     return this.baseline.has(local) && this.baseline.get(local) === pathMetadata(path)
   }
   private changed(path: string, name: string | Buffer | null) {
+    let fileHint: string | undefined
     if (name) {
       const relative = String(name)
       if (path === this.root) {
@@ -240,9 +247,32 @@ export class WorktreeMonitor {
           /* A concurrent removal is an invalidation. */
         }
       }
+      if (
+        path === this.root &&
+        gitRelative === null &&
+        full !== this.root &&
+        !relative.includes('\uFFFD')
+      )
+        fileHint = relative
     }
     this.generation++
+    if (fileHint) {
+      if (this.fileHints.size === 128) this.fileHints.delete(this.fileHints.keys().next().value!)
+      this.fileHints.set(this.visibleGeneration, fileHint)
+    }
     for (const listener of this.listeners) listener(false)
+  }
+  /** An undefined result leaves metadata, unknown events and overflow to a full scan. */
+  pathsSince(generation: number) {
+    const current = this.visibleGeneration
+    if (!this.reliable || current - generation > this.fileHints.size) return undefined
+    const paths = new Set<string>()
+    for (let next = generation + 1; next <= current; next++) {
+      const path = this.fileHints.get(next)
+      if (!path) return undefined
+      paths.add(path)
+    }
+    return [...paths]
   }
   /** Hears every change that moves the signature; `overflow` when a watcher failed. */
   listen(listener: (overflow: boolean) => void) {
@@ -294,7 +324,13 @@ export class WorktreeMonitor {
   }
   /** Also fences same-turn index/HEAD/ref changes before fs events are delivered. */
   signature(includeIgnored = false) {
-    const rows: unknown[] = [this.generation - (includeIgnored ? 0 : this.ignoredGeneration)]
+    return JSON.stringify([
+      includeIgnored ? this.generation : this.visibleGeneration,
+      ...this.dependencies(),
+    ])
+  }
+  dependencies() {
+    const rows: [string, string | null][] = []
     for (const path of [
       this.root,
       join(this.root, '.git'),
@@ -303,9 +339,9 @@ export class WorktreeMonitor {
       join(this.common, 'packed-refs'),
     ])
       rows.push([path, pathMetadata(path)])
-    rows.push(...this.excludeSources().map((path) => [path, sourceMetadata(path)]))
+    for (const path of this.excludeSources()) rows.push([path, sourceMetadata(path)])
     rows.push(...this.refStamps())
-    return JSON.stringify(rows)
+    return rows
   }
   private refStamps(): [string, string | null][] {
     const rows: [string, string | null][] = []

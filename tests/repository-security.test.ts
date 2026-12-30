@@ -82,16 +82,16 @@ it('rejects traversal, absolute and Git-metadata paths at every path-taking read
     'dir//file',
   ]) {
     for (const method of ['tree', 'blob', 'history', 'blame'])
-      await expect(s.request(`repository.v1.${method}`, { ...s.p, path })).rejects.toThrow(
-        'invalid_params'
-      )
+      await expect(s.request(`repository.v1.${method}`, { ...s.p, path })).rejects.toMatchObject({
+        code: 'invalid_params',
+      })
     await expect(
       s.request('repository.v1.patch', {
         worktree_id: s.worktree_id,
         comparison_id: comparison.comparison_id,
         path,
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
     await expect(
       s.request('repository.v1.write', {
         worktree_id: s.worktree_id,
@@ -99,7 +99,7 @@ it('rejects traversal, absolute and Git-metadata paths at every path-taking read
         expected_content_id: null,
         text: 'must not write',
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
     await expect(
       s.request('repository.v1.restore', {
         worktree_id: s.worktree_id,
@@ -107,7 +107,7 @@ it('rejects traversal, absolute and Git-metadata paths at every path-taking read
         expected_content_id: null,
         recovery_path: 'file-recovery/absent',
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
   }
   expect(readFileSync(join(s.repo, 'file'), 'utf8')).toBe('invented content\n')
 })
@@ -148,14 +148,14 @@ it('treats leading-dash filenames literally while refusing ref and revision opti
   for (const ref of ['--upload-pack=trap', '-HEAD', 'HEAD:../file', 'HEAD^{tree}', 'HEAD\0--help'])
     await expect(
       s.request('repository.v1.resolve', { worktree_id: s.worktree_id, ref })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
   for (const commit of ['--upload-pack=trap', '-HEAD', 'HEAD', 'a'.repeat(40) + ':file'])
     await expect(
       s.request('repository.v1.tree', {
         worktree_id: s.worktree_id,
         revision: { kind: 'commit', commit },
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
 })
 
 async function symlinkFixture() {
@@ -349,7 +349,7 @@ it('never exposes linked-worktree shared metadata through trees, blobs, search o
     ])
       await expect(
         s.request('repository.v1.blob', { worktree_id, revision, path })
-      ).rejects.toThrow('invalid_params')
+      ).rejects.toMatchObject({ code: 'invalid_params' })
     expect(
       (
         await s.request('repository.v1.search', {
@@ -367,7 +367,7 @@ it('never exposes linked-worktree shared metadata through trees, blobs, search o
       expected_content_id: null,
       text: 'escape',
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   expect(readFileSync(join(s.repo, '.git', 'private-sentinel'), 'utf8')).toBe(
     'shared metadata sentinel\n'
   )

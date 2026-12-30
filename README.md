@@ -16,7 +16,7 @@ see [pi configuration and limits](docs/pi.md). The experimental
 policy, the user's existing Codex login and model availability. Codex is discovered
 automatically and uses its own configured/built-in default model; override with `--codex-model`,
 or disable with `--no-codex`. Codex execution
-on Linux and Windows is unavailable. Windows deployment is untested. See
+on Linux and Windows is unavailable. Native Windows installation is pending validation in the Windows workflow. See
 [remote access, pairing and revocation](docs/remote-access.md).
 
 Language intelligence (definition, diagnostics, and private server installation) is available
@@ -81,6 +81,14 @@ require their audit/application gates. Over that infrastructure, [recorded runs]
 runs on disk. [Saved requests](docs/http.md) are files in the project, sent from the node and
 kept with their answers, keys blanked. A worktree is isolation for Git state,
 not an OS sandbox for agent tools.
+
+## Whole-computer access
+
+A compatible plugin can grant a chat access to files and commands on a macOS or
+Linux node. Actions run as the daemon account and can use folders outside the
+node’s project registry. In Docker, access is limited to the container’s
+filesystem, mounts, and account. The plugin handles approval before dispatch.
+See [Host access](docs/host-access.md) for permissions, recovery, and limits.
 
 ## Repository view
 

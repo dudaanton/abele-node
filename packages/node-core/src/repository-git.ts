@@ -20,9 +20,11 @@ import type { ResourceServices } from './resources.js'
 import type { RepositoryTarget } from './repository.js'
 import { canonical } from './canonical.js'
 import { pathMetadata } from './worktree-monitor.js'
-import { OwnerGit, stripCredentials } from './git-owner.js'
+import { OwnerGit, stripCredentials, type OwnerGitResult } from './git-owner.js'
 import { createBranch, fetchRemote } from './repository-git-refs.js'
 import { Shutdown } from './shutdown.js'
+
+import { hostGitOutput } from './host-git-output.js'
 
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
 type Params = Record<string, unknown>
@@ -97,7 +99,7 @@ export class RepositoryGitService {
   /** Test hook: runs after the durable intent and before the git effect. */
   fault?: (method: string) => void | Promise<void>
   constructor(private r: ResourceServices) {
-    this.owner = new OwnerGit(r.git.executable)
+    this.owner = new OwnerGit(r.git.executable, undefined, undefined, r.git.diagnostics)
     r.core.db.exec(
       `CREATE TABLE IF NOT EXISTS repository_git_effects(principal_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, PRIMARY KEY(principal_id,operation_id));`
     )
@@ -182,7 +184,7 @@ export class RepositoryGitService {
       }
       let result: unknown
       try {
-        result = await this.operate(actor, method, p, target, effect)
+        result = await this.operate(actor, method, p, target, effect, operation)
       } catch (e) {
         if (e instanceof Replayed) return e.result
         if (!started) throw e
@@ -223,7 +225,8 @@ export class RepositoryGitService {
     method: string,
     p: Params,
     target: RepositoryTarget,
-    effect: () => Promise<void>
+    effect: () => Promise<void>,
+    operation: string
   ): Promise<unknown> {
     switch (method) {
       case 'repository.v1.git.stage':
@@ -233,7 +236,7 @@ export class RepositoryGitService {
       case 'repository.v1.git.discard':
         return this.discard(actor, p, target, effect)
       case 'repository.v1.git.commit':
-        return this.commit(actor, p, target, effect)
+        return this.commit(actor, p, target, effect, operation)
       case 'repository.v1.git.update':
         return this.update(actor, p, target, effect)
       case 'repository.v1.git.continue':
@@ -638,7 +641,8 @@ export class RepositoryGitService {
     actor: AuthorityContext,
     p: Params,
     target: RepositoryTarget,
-    effect: () => Promise<void>
+    effect: () => Promise<void>,
+    operation: string
   ) {
     const parent = await this.expectHead(target, p.expected_head)
     if (await this.operation(target)) return fail('operation_in_progress')
@@ -654,10 +658,42 @@ export class RepositoryGitService {
     if (!author) return fail('identity_missing')
     await this.expectStaged(actor, p, target)
     await effect()
-    const r = await this.git(target, ['commit', '--file=-'], {
-      stdin: String(p.message),
-      timeoutMs: 120000,
-    })
+    let halt: (() => void) | undefined
+    let cancelled = false
+    const live = this.r.core.host.runs.external(
+      String(p.live_chat_id ?? p.worktree_id),
+      operation,
+      target.path,
+      () => {
+        cancelled = true
+        halt?.()
+      },
+      true
+    )
+    let r: OwnerGitResult
+    try {
+      r = await hostGitOutput.run(
+        {
+          write: live.write,
+          started: (stop) => {
+            halt = stop
+            if (cancelled) stop()
+          },
+          ended: () => {
+            halt = undefined
+          },
+        },
+        () =>
+          this.git(target, ['commit', '--file=-'], {
+            stdin: String(p.message),
+            timeoutMs: 120000,
+          })
+      )
+      live.finish('exited', r.code, null)
+    } catch (error) {
+      live.finish(cancelled ? 'outcome_unknown' : 'failed', null, null)
+      throw error
+    }
     const head = await this.r.repository.headOf(target)
     if (head && head !== parent) return { state: 'committed', commit: head, parent, author }
     if (await this.hasHook(target, ['pre-commit', 'prepare-commit-msg', 'commit-msg']))

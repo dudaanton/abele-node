@@ -22,6 +22,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, relative, delimiter } from 'node:path'
+import { trackLspShutdown } from './fixtures/lsp-shutdown.js'
 const fixture = resolve('tests/fixtures/fake-lsp.mjs')
 const cleanups: (() => unknown | Promise<unknown>)[] = []
 afterEach(async () => {
@@ -29,10 +30,7 @@ afterEach(async () => {
 })
 function temp() {
   const root = mkdtempSync(join(tmpdir(), 'node-lsp-'))
-  // A server released as idle may still write its log here while it ends.
-  cleanups.push(() =>
-    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
-  )
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   return root
 }
 it('releases servers and diagnostics for a removed worktree without stopping other roots', async () => {
@@ -226,7 +224,7 @@ it.each(['direct', 'symlinked'] as const)(
         return file
       },
     })
-    cleanups.push(() => service.stop())
+    cleanups.push(trackLspShutdown(service))
     expect((await service.open(root, 'a.ts')).servers).toEqual(['typescript', 'eslint'])
     await until(() => readFileSync(log, 'utf8').includes('textDocument/didOpen'))
     let merged: string[] = []

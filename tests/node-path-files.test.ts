@@ -110,7 +110,7 @@ for (const repository of [false, true])
     ).rejects.toThrow('unsafe_path')
     await expect(
       s.request(s.prefix + 'copy', { ...move, from: '.git/config', to: 'unsafe' })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
   })
 it('recovers an interrupted move as unknown after restart without repeating an effect', async () => {
   const s = await setup()

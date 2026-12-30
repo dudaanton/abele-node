@@ -1,3 +1,4 @@
+import { commandShell, isWindows } from './platform.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, realpathSync, statSync } from 'node:fs'
@@ -15,6 +16,17 @@ import type { NodeCore } from './index.js'
 import { canonical } from './canonical.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { wireFingerprint } from './filesystem-identity.js'
+
+import {
+  commandGroupAlive,
+  commandGroupEnded,
+  killCommandGroup,
+  trackCommandDescendants,
+  windowsTicks,
+} from './host-process.js'
+
+import { hostGitOutput } from './host-git-output.js'
+import type { HostRuns } from './host-runs.js'
 
 function wireManagerInput(input: NonNullable<Prompt['input']>) {
   const result = { ...input }
@@ -73,21 +85,13 @@ interface Run {
 const node = { kind: 'node' } as const
 const terminal = (run: Run) => !['pending_approval', 'running'].includes(run.state)
 // Deliberately do not inherit daemon credentials, provider tokens, NODE_OPTIONS or GIT_*.
+const WINDOWS_ENV =
+  /^(SystemRoot|WINDIR|COMSPEC|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA|USERNAME|PATH|TEMP|TMP)$/i
 const ENV =
   /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|TERM|COLORTERM|CI|NO_COLOR)$/
 
 /** How long output still in the pipes of a command that ended is waited for. */
 const OUTPUT_GRACE_MS = 1000
-/** Zombies count as alive here: only a process snapshot tells them apart. */
-function groupAlive(pid: number) {
-  try {
-    process.kill(-pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 /** Exact approval-backed effects, with durable receipts and no replay of interrupted effects. */
 export class ManagerService {
   private active = new Map<
@@ -743,22 +747,30 @@ export class ManagerService {
     if (!allowed) return
     let stopped: string | undefined
     let child: ChildProcess | undefined
+    let windowsCancellation: Promise<void> | undefined
+    let haltGit: (() => void) | undefined
+    let live: ReturnType<HostRuns['external']> | undefined
     const stop = (reason: string) => {
       if (!stopped) {
         if (reason === 'timed_out') this.timeouts++
         if (reason === 'cancelled') this.cancellations++
       }
       stopped = reason
-      if (child?.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-        } catch {
-          child.kill('SIGKILL')
-        }
+      if (child) {
+        if (isWindows) windowsCancellation ??= killCommandGroup(child)
+        else void killCommandGroup(child)
       }
+      haltGit?.()
     }
     const done = Promise.resolve().then(async () => {
       try {
+        const context =
+          run.context_id &&
+          this.core.db
+            .prepare('SELECT parent FROM command_contexts WHERE context_id=?')
+            .get(run.context_id)
+        const chat = context && typeof context.parent === 'string' ? context.parent : run.session_id
+        live = this.core.host.runs.external(chat, run.run_id, run.cwd, () => stop('cancelled'))
         if (stopped) {
           run.state = 'cancelled'
           run.reason = stopped
@@ -788,11 +800,24 @@ export class ManagerService {
           }
         })
         if (run.method === 'git.v1.integrate')
-          await this.integrate(run, () => {
-            if (stopped) throw new ChannelError('resource_busy', stopped)
-            this.core.authority.check(owner, 'approve', run.session_id)
-            this.check(run)
-          })
+          await hostGitOutput.run(
+            {
+              write: live.write,
+              started: (halt) => {
+                haltGit = halt
+                if (stopped) halt()
+              },
+              ended: () => {
+                haltGit = undefined
+              },
+            },
+            () =>
+              this.integrate(run, () => {
+                if (stopped) throw new ChannelError('resource_busy', stopped)
+                this.core.authority.check(owner, 'approve', run.session_id)
+                this.check(run)
+              })
+          )
         else
           await this.command(
             run,
@@ -803,7 +828,8 @@ export class ManagerService {
               if (stopped) stop(stopped)
             },
             () => stopped,
-            stop
+            stop,
+            live.write
           )
         if (stopped) {
           run.state =
@@ -824,6 +850,7 @@ export class ManagerService {
             : 'failed'
         run.reason = stopped ?? (error instanceof ChannelError ? error.code : 'execution_failed')
       } finally {
+        await windowsCancellation
         try {
           if (!this.closed) {
             this.core.resources.targets.settle(run.session_id, run.run_id)
@@ -831,8 +858,21 @@ export class ManagerService {
             this.event(run)
           }
         } finally {
-          this.completed++
-          this.active.delete(run.run_id)
+          try {
+            const state =
+              run.state === 'applied'
+                ? 'exited'
+                : run.state === 'exited' ||
+                    run.state === 'timed_out' ||
+                    run.state === 'outcome_unknown' ||
+                    run.state === 'cancelled'
+                  ? run.state
+                  : 'failed'
+            live?.finish(state, run.exit_code ?? null, run.signal ?? null)
+          } finally {
+            this.completed++
+            this.active.delete(run.run_id)
+          }
         }
       }
     })
@@ -844,24 +884,24 @@ export class ManagerService {
     run: Run,
     started: (child: ChildProcess) => void,
     stopped: () => string | undefined,
-    stop: (reason: string) => void
+    stop: (reason: string) => void,
+    outputLive: (stream: 'stdout' | 'stderr', text: string) => void
   ) {
     const p = run.params as CommandRunRequest
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => ENV.test(k)))
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => ENV.test(k) || (isWindows && WINDOWS_ENV.test(k)))
+    )
     Object.assign(env, p.env)
-    const child = p.argv
-      ? spawn(p.argv[0]!, p.argv.slice(1), {
-          cwd: run.cwd,
-          env,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      : spawn('/bin/sh', ['-c', p.command!], {
-          cwd: run.cwd,
-          env,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
+    const [executable, ...args] = p.argv ?? commandShell(p.command!)
+    const launchTicks = windowsTicks()
+    const child = spawn(executable!, args, {
+      cwd: run.cwd,
+      env,
+      detached: !isWindows,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    if (isWindows) trackCommandDescendants(child, launchTicks)
     started(child)
     const cap = p.output_bytes ?? 16384
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
@@ -874,6 +914,7 @@ export class ManagerService {
         run[stream] = bytes.subarray(-cap).toString('utf8').replace(/^�+/, '')
       } else run[stream] += text
       try {
+        outputLive(stream, text)
         this.core.transaction(() => {
           this.save(run)
           for (let i = 0; i < text.length; i += 4096)
@@ -913,10 +954,21 @@ export class ManagerService {
         }
         const settle = () => {
           // A stop has already killed what it may; what is left runs as another user.
-          if (ended === undefined && !stopped() && !zombies && groupAlive(child.pid!)) {
+          if (
+            ended === undefined &&
+            !stopped() &&
+            !zombies &&
+            (isWindows ? !zombies : commandGroupAlive(child.pid!))
+          ) {
             if (exited && !looking) {
               looking = true
-              void look(processSnapshots.next()).then(() => (looking = false))
+              if (isWindows) {
+                void commandGroupEnded(child.pid!, child).then((done) => {
+                  zombies = done
+                  looking = false
+                  if (done) settle()
+                })
+              } else void look(processSnapshots.next()).then(() => (looking = false))
             }
             return
           }
@@ -930,7 +982,7 @@ export class ManagerService {
         const expire = async () => {
           // The command may have ended since the last look at its group.
           settle()
-          if (closed && !over()) {
+          if (!isWindows && closed && !over()) {
             await look(processSnapshots.fresh())
             // Ended or stopped meanwhile: its group's number may already be another's.
             if (over() || stopped()) return
@@ -1042,7 +1094,7 @@ export class ManagerService {
               for (const marker of ['rebase-merge', 'rebase-apply']) {
                 const path = await text(source, ['rev-parse', '--git-path', marker])
                 if (existsSync(resolve(source, path)))
-                  await exec(source, ['rebase', '--abort'], false)
+                  await hostGitOutput.exit(() => exec(source, ['rebase', '--abort'], false))
               }
             }
             run.state = 'failed'

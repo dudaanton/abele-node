@@ -1,3 +1,4 @@
+import { isWindows, signalProcessTree } from './platform.js'
 import { spawn, fork } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { systemProcessProbe } from '@abele/provider-claude'
@@ -7,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 import { ChannelError } from '@abele/channel-protocol'
+import { GitReadDiagnostics } from './git-read-diagnostics.js'
 
 /** Internal typed commands, never a client-supplied argv or shell string. */
 export type GitCommand =
@@ -18,6 +20,8 @@ export type GitCommand =
   | { kind: 'common' }
   | { kind: 'identity' }
   | { kind: 'directory' }
+  | { kind: 'exact.identity'; index?: boolean }
+  | { kind: 'exact.index'; paths: string[]; visible?: boolean }
   | { kind: 'branch' }
   | { kind: 'resolve'; ref: string }
   | { kind: 'worktrees' }
@@ -25,7 +29,7 @@ export type GitCommand =
   | { kind: 'worktree.add'; branch: string; path: string }
   | { kind: 'worktree.remove'; path: string }
   | { kind: 'worktree.repair'; path: string }
-  | { kind: 'status' }
+  | { kind: 'status'; trackedPaths?: string[]; untracked?: 'normal' }
   | { kind: 'untracked' }
   | { kind: 'diff' }
   | { kind: 'filters' }
@@ -79,6 +83,11 @@ export interface GitEffectLifecycle {
   settled(): void
 }
 export class GitRunner {
+  readonly diagnostics = new GitReadDiagnostics()
+  slowReads() {
+    return this.diagnostics.reads()
+  }
+
   private locks = new Map<string, Promise<unknown>>()
   private deadlines = new AsyncLocalStorage<number>()
   /** A multi-command read consumes one execution budget, including filter inspection. */
@@ -98,7 +107,7 @@ export class GitRunner {
   constructor(
     readonly timeoutMs = 15000,
     readonly outputBytes = 512 * 1024,
-    readonly executable = '/usr/bin/git',
+    readonly executable = isWindows ? 'git.exe' : '/usr/bin/git',
     readonly metadataOutputBytes = 64 * 1024 * 1024,
     /** Writing or deleting a whole checkout takes as long as the repository is large. */
     readonly checkoutTimeoutMs = 10 * 60 * 1000,
@@ -174,6 +183,38 @@ export class GitRunner {
       case 'identity':
         args = ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']
         break
+      case 'exact.identity':
+        args = [
+          'rev-parse',
+          '--path-format=absolute',
+          '--show-toplevel',
+          '--git-common-dir',
+          '--absolute-git-dir',
+          ...(command.index ? ['--shared-index-path'] : []),
+        ]
+        break
+      case 'exact.index': {
+        const paths = command.paths
+        args = [
+          'ls-files',
+          '-z',
+          '--stage',
+          ...(command.visible ? ['-t', '--others', '--exclude-standard'] : []),
+          '--',
+          ...paths.map((path) => {
+            // A plain glob pathspec also matches descendants of a directory.
+            // End with a character class so Git matches only the entry itself.
+            const last = Array.from(path).at(-1)!
+            const prefix = path.slice(0, -last.length).replace(/[\\*?\[\]]/g, '\\$&')
+            const suffix =
+              Buffer.byteLength(last) === 1
+                ? '[\\' + last + ']'
+                : '?'.repeat(Buffer.byteLength(last))
+            return ':(top,glob)' + prefix + suffix
+          }),
+        ]
+        break
+      }
       case 'directory':
         args = ['rev-parse', '--absolute-git-dir']
         break
@@ -208,8 +249,9 @@ export class GitRunner {
           'status',
           '--porcelain=v1',
           '-z',
-          '--untracked-files=all',
+          '--untracked-files=' + (command.trackedPaths ? 'no' : (command.untracked ?? 'all')),
           '--ignore-submodules=all',
+          ...(command.trackedPaths ? ['--', ...command.trackedPaths] : []),
         ]
         break
       case 'untracked':
@@ -423,7 +465,7 @@ export class GitRunner {
     return new Promise<Buffer>((resolve, reject) => {
       const argv = [
         '--no-pager',
-        '--literal-pathspecs',
+        ...(command.kind === 'exact.index' ? [] : ['--literal-pathspecs']),
         '-c',
         'log.showSignature=false',
         '-c',
@@ -463,7 +505,7 @@ export class GitRunner {
         ...env,
         // Repository metadata is needed, but host-level executable customization is not.
         GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_GLOBAL: isWindows ? 'NUL' : '/dev/null',
         // Recognized by current Git; older versions may ignore this best-effort pin.
         GIT_NO_LAZY_FETCH: '1',
         // Fail closed on older Git too: repository protocol.*.allow cannot override this.
@@ -474,6 +516,7 @@ export class GitRunner {
         GIT_CEILING_DIRECTORIES: dirname(cwd),
         LC_ALL: 'C',
       }
+      const started = performance.now()
       const worker = new URL('./git-effect-worker.js', import.meta.url)
       const child = effect
         ? fork(
@@ -611,7 +654,7 @@ export class GitRunner {
         // The effect worker passes the request to its git, and disconnecting stops that as well.
         if (effect) return child.kill(name)
         try {
-          return process.kill(-child.pid!, name)
+          return signalProcessTree(child.pid!, name)
         } catch {
           return child.kill(name)
         }
@@ -648,6 +691,11 @@ export class GitRunner {
       })
       child.once('close', (code) => {
         settle()
+        if (
+          !checkout &&
+          !['init', 'branch.create', 'worktree.repair', 'empty.tree'].includes(command.kind)
+        )
+          this.diagnostics.record(command.kind, cwd, started)
         if (effect) {
           try {
             if (evidence && systemProcessProbe.groupMembers(evidence).length)

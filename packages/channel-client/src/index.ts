@@ -330,11 +330,21 @@ export class RequestChannel {
     if (this.stopped) return Promise.reject(new ChannelError('disconnected'))
     const request_id = crypto.randomUUID()
     return new Promise((resolve, reject) => {
+      const frame = FrameCodec.encode({
+        kind: 'request',
+        request_id,
+        ...(operation_id ? { operation_id } : {}),
+        method,
+        params,
+      })
       const longPoll = /^debugger\.v1\.(wait|sleep)$/.test(method)
         ? Number((params as { timeout_ms?: number } | null)?.timeout_ms ?? 60000)
         : 0
+      const hostDeadline =
+        method === 'host.v1.run' ? 125000 : method === 'host.v1.status' ? 30000 : undefined
       const ms =
-        longPoll > 0 && Number.isFinite(longPoll)
+        hostDeadline ??
+        (longPoll > 0 && Number.isFinite(longPoll)
           ? Math.max(5000, Math.min(60000, longPoll) + 5000)
           : /^repository\.v1\.git\.(?!info$)/.test(method)
             ? GIT_WRITE_MS
@@ -342,7 +352,7 @@ export class RequestChannel {
               ? WORKTREE_DELETE_MS
               : /^(project|workspace|review)\./.test(method)
                 ? 30000
-                : 5000
+                : 5000)
       let due = Date.now() + ms
       const expire = () => {
         const pending = this.pending.get(request_id)
@@ -365,21 +375,11 @@ export class RequestChannel {
       }
       const timer = setTimeout(expire, ms)
       this.pending.set(request_id, { resolve, reject, timer })
-      void this.channel.transport
-        .send(
-          FrameCodec.encode({
-            kind: 'request',
-            request_id,
-            ...(operation_id ? { operation_id } : {}),
-            method,
-            params,
-          })
-        )
-        .catch((error) => {
-          clearTimeout(this.pending.get(request_id)?.timer)
-          this.pending.delete(request_id)
-          reject(error)
-        })
+      void this.channel.transport.send(frame).catch((error) => {
+        clearTimeout(this.pending.get(request_id)?.timer)
+        this.pending.delete(request_id)
+        reject(error)
+      })
     })
   }
   private fail(reason: string) {

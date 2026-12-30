@@ -2,7 +2,7 @@ import { afterEach, expect, it } from 'vitest'
 import {
   existsSync,
   mkdtempSync,
-  readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -34,7 +34,7 @@ function setup(files: string[]) {
       language === 'typescript'
         ? {
             command: process.execPath,
-            args: [resolve('tests/fixtures/fake-lsp.mjs'), language, join(root, 'frames')],
+            args: [resolve('tests/fixtures/fake-lsp.mjs'), language],
           }
         : null,
   })
@@ -202,8 +202,9 @@ it('survives a disconnect after the folder is gone', async () => {
   const s = setup(['a.ts'])
   await s.open('a.ts', 'viewer')
   await s.open('a.ts', 'typist', 'typed', 1)
-  // The language server runs on and may still write its log into the folder being removed.
-  rmSync(s.root, { recursive: true, maxRetries: 20, retryDelay: 50 })
+  // The live server must not have a log writer inside the folder being removed.
+  expect(readdirSync(s.root)).toEqual(['a.ts'])
+  rmSync(s.root, { recursive: true })
   expect(existsSync(s.root)).toBe(false)
   s.service.releaseOwner('typist')
   expect(s.slot().docs.get('a.ts').owners.size).toBe(1)

@@ -1,3 +1,4 @@
+import { isWindows, syncDirectory } from './platform.js'
 import { randomUUID, createHash } from 'node:crypto'
 import {
   constants,
@@ -206,18 +207,18 @@ export class FileMutationCoordinator {
   }
   writeRepository(actor: AuthorityContext, params: RepositoryWrite, operation?: string) {
     return this.schedule(params, async () => {
-      await this.r.git.bounded(15000, () =>
+      const checkBoundary = await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
-      return this.apply(actor, 'repository.v1.write', params, operation)
+      return this.apply(actor, 'repository.v1.write', params, operation, checkBoundary)
     })
   }
   restoreRepository(actor: AuthorityContext, params: RepositoryRestore, operation?: string) {
     return this.schedule(params, async () => {
-      await this.r.git.bounded(15000, () =>
+      const checkBoundary = await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
-      return this.apply(actor, 'repository.v1.restore', params, operation)
+      return this.apply(actor, 'repository.v1.restore', params, operation, checkBoundary)
     })
   }
   fileOperation(
@@ -320,6 +321,7 @@ export class FileMutationCoordinator {
       id = String(params.worktree_id ?? params.workspace_id)
     const previous = core.operationReceipt(actor, method, params, operation)
     if (previous) return previous.result
+    if (isWindows) throw new ChannelError('filesystem_operation_unavailable_on_windows')
     const kind = method.split('.').at(-1)!,
       sourcePath = String(params.from ?? params.path),
       destPath = String(params.to ?? params.path)
@@ -653,12 +655,7 @@ export class FileMutationCoordinator {
     }
   }
   private syncDirectory(path: string) {
-    const fd = openSync(dirname(path), constants.O_RDONLY)
-    try {
-      fsyncSync(fd)
-    } finally {
-      closeSync(fd)
-    }
+    syncDirectory(dirname(path))
   }
   private copyRow(workspace: string, ref: string, repository = false): Copy {
     const row = this.r.core.db
@@ -919,7 +916,13 @@ export class FileMutationCoordinator {
       throw e
     }
   }
-  private apply(actor: AuthorityContext, method: Method, params: Params, operation?: string) {
+  private apply(
+    actor: AuthorityContext,
+    method: Method,
+    params: Params,
+    operation?: string,
+    checkBoundary?: () => void
+  ) {
     const workspace = resourceId(params),
       repository = 'worktree_id' in params
     const current = () => this.current(workspace, params.path, repository)
@@ -1055,8 +1058,10 @@ export class FileMutationCoordinator {
           !sameInode(fstatSync(fd!), lstatSync(target))
         )
           return this.finish(row, intent, 'conflict', final?.content_id ?? null, null)
+        checkBoundary?.()
       } else {
         try {
+          checkBoundary?.()
           fd = openSync(
             target,
             constants.O_WRONLY |

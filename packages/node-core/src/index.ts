@@ -63,9 +63,11 @@ import { FakeProvider, runFakeInput } from './fake-provider.js'
 export { FakeProvider } from './fake-provider.js'
 import { canonical, digest } from './canonical.js'
 export { canonical } from './canonical.js'
+import { HostService } from './host-service.js'
 import { AuthorityService } from './authority.js'
 export { AuthorityService } from './authority.js'
 export { canonicalStateDir } from './state.js'
+export * from './platform.js'
 export { CleanupUnconfirmed } from './cleanup-retry.js'
 export { SHUTDOWN_MS, CHECKOUT_GRACE_MS, Shutdown } from './shutdown.js'
 export { LiveSessions, DEFAULT_CONTINUATION, type LiveOptions } from './live-sessions.js'
@@ -138,6 +140,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
   }
   readonly db: DatabaseSync
   readonly stateDir: string
+  readonly host: HostService
   readonly authority: AuthorityService
   readonly pairing: PairingService
   readonly debugger: DebuggerService
@@ -199,10 +202,14 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       this.trace = new TraceService(this)
       this.http = new HttpService(this)
       this.authority.subscribeInvalidation(() => {
-        if (!this.closed) this.debuggerControl.notifyPermissions()
+        if (!this.closed) {
+          this.debuggerControl.notifyPermissions()
+          this.host.runs.revokeInvalidRuns()
+        }
         this.permissionsChanged()
       })
       this.resources = resources = new ResourceServices(this, options.worktreeRoot, options.git)
+      this.host = new HostService(this)
       this.manager = new ManagerService(this, options.allowBypass === true)
       this.obsidianTools = new ObsidianTools(this)
       this.resources.mutations.recover()
@@ -305,6 +312,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       void this.resources?.watchers.stop()
       this.trace.close()
       this.http.close()
+      this.host.runs.close()
       this.manager.close()
       void this.debuggerLaunches
         ?.close()
@@ -522,11 +530,15 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     signal?: AbortSignal
   ): unknown {
     this.authority.check(actor, 'request')
+    if (method.startsWith('host.v1.')) return this.host.request(actor, method, raw, signal)
     if (method.startsWith('obsidian.tools.v1.'))
       return this.obsidianTools.request(actor, method, raw, signal)
     if (method.startsWith('chat.'))
       return this.chatCheckpoints.request(actor, method, raw, operation)
-    if (method.startsWith('lsp.v1.')) return this.resources.lsp.request(actor, method, raw, signal)
+    if (method.startsWith('lsp.v1.')) {
+      if (process.platform === 'win32') throw new ChannelError('lsp_unavailable_on_windows')
+      return this.resources.lsp.request(actor, method, raw, signal)
+    }
     if (method.startsWith('debugger.v1.'))
       return this.debuggerControl.request(actor, method, raw, operation, signal)
     if (method.startsWith('trace.v1.')) return this.trace.request(actor, method, raw)
@@ -577,8 +589,17 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
         throw new ChannelError(
           'invalid_params',
           'Invalid command context parameters: ' + fields.join(', '),
-          { fields }
+          { method, fields }
         )
+      }
+      if (error instanceof Error && 'issues' in error && Array.isArray(error.issues)) {
+        const paths = error.issues.flatMap((issue) =>
+          issue.code === 'unrecognized_keys' ? issue.keys : [issue.path.join('.') || '<root>']
+        )
+        throw new ChannelError('invalid_params', 'Invalid parameters for ' + method, {
+          method,
+          paths,
+        })
       }
       throw new ChannelError(
         error instanceof Error && error.message === 'unsupported_method'
@@ -629,6 +650,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     )
       return
     this.authority.check(actor, 'publish')
+    if (method.startsWith('host.v1.')) return this.host.checkOwner(actor)
     if (method === 'node.log.v1.tail') return checkLogOwner(this, actor)
     if (method.startsWith('debugger.v1.'))
       return this.debuggerControl.checkRpcPublication(actor, method, raw, result)

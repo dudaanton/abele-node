@@ -12,6 +12,8 @@ import {
 } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { NodeCore } from '../packages/node-core/src/index.js'
+import { GitRunner } from '../packages/node-core/src/git.js'
+import { hostGitOutput } from '../packages/node-core/src/host-git-output.js'
 import { OwnerGit } from '../packages/node-core/src/git-owner.js'
 import { ChannelError } from '@abele/channel-protocol'
 import { processSnapshots } from '@abele/provider-claude'
@@ -917,8 +919,9 @@ it('explains a workspace ID supplied in a worktree field before asking for appro
     })
   ).rejects.toThrow('workspace_id')
 })
+const executable = process.env.ABELE_TEST_GIT_EXECUTABLE ?? '/usr/bin/git'
 const git = (cwd: string, ...args: string[]) => {
-  const result = spawnSync('/usr/bin/git', args, {
+  const result = spawnSync(executable, args, {
     cwd,
     encoding: 'utf8',
     env: {
@@ -944,7 +947,10 @@ async function fixture(trust = 'trusted', allowBypass = false) {
   git(folder, 'commit', '-m', 'initial')
   const developer = join(dir, 'developer')
   git(folder, 'worktree', 'add', '-b', 'developer', developer)
-  const core = new NodeCore(join(dir, 'state'), { allowBypass })
+  const core = new NodeCore(join(dir, 'state'), {
+    allowBypass,
+    git: new GitRunner(undefined, undefined, executable),
+  })
   cores.push(core)
   const actor = core.authority.authenticate(core.createToken('controller').token)
   const owner = core.authority.authenticate(core.createToken('other-owner-device').token)
@@ -1517,3 +1523,52 @@ it.each([
     }
   }
 )
+
+it('lets rebase rollback finish after host cancellation', async () => {
+  const f = await integrationFixture(true)
+  writeFileSync(join(f.folder, 'sample'), 'owner change\n')
+  git(f.folder, 'commit', '-am', 'owner change')
+  const targetHead = git(f.folder, 'rev-parse', 'HEAD')
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let conflicted = false
+  let abortObserved = false
+  const actual = OwnerGit.prototype.run
+  vi.spyOn(OwnerGit.prototype, 'run').mockImplementation(async function (
+    this: OwnerGit,
+    cwd,
+    args,
+    options
+  ) {
+    if (args[0] === 'rebase' && args[1] === '--abort') abortObserved = !!hostGitOutput.getStore()
+    const result = await actual.call(this, cwd, args, options)
+    if (args[0] === 'rebase' && args[1] !== '--abort' && result.code) {
+      conflicted = true
+      await gate
+    }
+    return result
+  })
+  const run = await f.request('integration.context.v1.prepare', {
+    ...f.params,
+    expected_target_head: targetHead,
+    permission_mode: 'bypass',
+    rebase: true,
+  })
+  try {
+    await waitForProcessCondition(() => conflicted, 'rebase conflict')
+    const cancelled = f.request('host.v1.cancel', {
+      chat_id: f.binding.parent_chat_id,
+      run_id: run.run_id,
+    })
+    release()
+    expect(await cancelled).toMatchObject({ state: 'outcome_unknown' })
+    expect(abortObserved).toBe(false)
+    expect(git(f.developer, 'rev-parse', 'HEAD')).toBe(f.params.expected_source_head)
+    expect(git(f.developer, 'status', '--porcelain')).toBe('')
+  } finally {
+    release()
+    await f.core.manager.settled()
+  }
+})

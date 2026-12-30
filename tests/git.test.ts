@@ -15,6 +15,20 @@ function program(body: string) {
   writeFileSync(executable, `#!${process.execPath}\n${body}\n`, { mode: 0o700 })
   return { dir, executable }
 }
+it('records slow reads with their kind, target and execution time', async () => {
+  const fixture = program(`setTimeout(() => process.stdout.write('ok'), 1030)`)
+  const runner = new GitRunner(5000, 1024, fixture.executable)
+  await runner.run(fixture.dir, { kind: 'root' })
+  expect(runner.slowReads()).toEqual([
+    {
+      kind: 'root',
+      target: fixture.dir,
+      duration_ms: expect.any(Number),
+      time: expect.any(String),
+    },
+  ])
+  expect(runner.slowReads()[0]!.duration_ms).toBeGreaterThan(1000)
+})
 it('bounds oversized UTF-8 log subjects and preserves following records', async () => {
   const fixture = program(String.raw`
     process.stdout.write('a'.repeat(40) + '\0' + '界'.repeat(300000) + '\0\n');

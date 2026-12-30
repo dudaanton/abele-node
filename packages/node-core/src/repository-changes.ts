@@ -19,6 +19,7 @@ export interface ChangeStatus {
 export interface ChangeBaseline {
   entries: Map<string, { entry: ChangeEntry; identity: string | null; signature: string }>
   status: Map<string, ChangeStatus>
+  duplicateStatus?: Map<string, ChangeStatus[]>
   head: string | null
   branch: string | null
   detached: boolean
@@ -31,6 +32,41 @@ export interface ChangeDiff {
     detached: boolean
     status: { path: string; entry: ChangeStatus | null }[]
   } | null
+}
+export interface TrackedFileChange {
+  path: string
+  stamp: string
+  size: number
+  status: ChangeStatus | null
+}
+
+function patchTrackedFiles(baseline: ChangeBaseline, files: TrackedFileChange[]): ChangeDiff {
+  const entries: RepositoryTreeChange[] = []
+  const status: NonNullable<ChangeDiff['git']>['status'] = []
+  for (const file of files) {
+    const old = baseline.entries.get(file.path)!
+    const entry = { ...old.entry, size: file.size }
+    const signature = JSON.stringify([entry, file.stamp])
+    if (signature !== old.signature) {
+      entries.push({ change: 'modified', entry })
+      baseline.entries.set(file.path, {
+        entry,
+        signature,
+        identity: file.stamp.split(':').slice(0, 2).join(':'),
+      })
+    }
+    if (JSON.stringify(file.status) !== JSON.stringify(baseline.status.get(file.path) ?? null)) {
+      status.push({ path: file.path, entry: file.status })
+      if (file.status) baseline.status.set(file.path, file.status)
+      else baseline.status.delete(file.path)
+    }
+  }
+  return {
+    entries,
+    git: status.length
+      ? { head: baseline.head, branch: baseline.branch, detached: baseline.detached, status }
+      : null,
+  }
 }
 
 /** Reduces a working snapshot; HEAD's branch is read from the worktree's own git directory. */
@@ -54,13 +90,21 @@ export function baselineOf(
     })
   }
   const status = new Map<string, ChangeStatus>()
-  for (const row of snapshot.status)
-    status.set(row.path, {
+  const duplicateStatus = new Map<string, ChangeStatus[]>()
+  for (const row of snapshot.status) {
+    const entry = {
       index: row.index,
       worktree: row.worktree,
       path: row.path,
       ...(row.original_path === undefined ? {} : { original_path: row.original_path }),
-    })
+    }
+    const previous = status.get(row.path)
+    if (previous) {
+      const rows = duplicateStatus.get(row.path) ?? [previous]
+      rows.push(entry)
+      duplicateStatus.set(row.path, rows)
+    } else status.set(row.path, entry)
+  }
   let branch: string | null = null,
     detached = false
   try {
@@ -70,7 +114,7 @@ export function baselineOf(
   } catch {
     /* An unreadable HEAD reads as no branch; the next observation corrects it. */
   }
-  return { entries, status, head: snapshot.head, branch, detached }
+  return { entries, status, duplicateStatus, head: snapshot.head, branch, detached }
 }
 
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')
@@ -145,6 +189,14 @@ export function diffBaselines(
   for (const path of [...new Set([...before.status.keys(), ...after.status.keys()])].sort(byPath)) {
     const old = before.status.get(path),
       next = after.status.get(path)
+    const oldRows = before.duplicateStatus?.get(path)
+    const nextRows = after.duplicateStatus?.get(path)
+    // The existing delta protocol has one slot per path. Require a reread
+    // when a change cannot be represented without dropping a Git status row.
+    if (oldRows || nextRows) {
+      if (JSON.stringify(oldRows ?? [old]) !== JSON.stringify(nextRows ?? [next])) return null
+      continue
+    }
     if (JSON.stringify(old ?? null) !== JSON.stringify(next ?? null))
       status.push({ path, entry: next ?? null })
   }
@@ -311,7 +363,8 @@ export class ChangeStreams {
   advance(
     worktree: string,
     compute: () => Promise<ChangeBaseline>,
-    reason: 'change' | 'overflow' | 'unavailable'
+    reason: 'change' | 'overflow' | 'unavailable',
+    trackedFiles?: (baseline: ChangeBaseline) => Promise<TrackedFileChange[] | undefined>
   ): Promise<{ stream_id: string; revision: number; body: ChangeBody } | null> {
     const stream = this.streams.get(worktree)
     if (!stream) return Promise.resolve(null)
@@ -325,6 +378,15 @@ export class ChangeStreams {
         // Capture before announcing, so the client's reread is never older than the baseline.
         stream.baseline = await compute().catch(() => null)
         return batch({ complete: false, reason })
+      }
+      if (stream.baseline && trackedFiles) {
+        const files = await trackedFiles(stream.baseline)
+        if (files) {
+          const diff = patchTrackedFiles(stream.baseline, files)
+          if (Buffer.byteLength(JSON.stringify(diff)) > 192 * 1024)
+            return batch({ complete: false, reason: 'limit' })
+          return diff.entries.length || diff.git ? batch({ complete: true, ...diff }) : null
+        }
       }
       const next = await compute()
       const previous = stream.baseline

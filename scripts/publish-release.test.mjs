@@ -12,7 +12,9 @@ async function publish(mode) {
       bin = join(home, 'bin')
     await mkdir(assets)
     await mkdir(bin)
-    for (const platform of ['darwin-arm64', 'linux-arm64', 'linux-x64']) {
+    // The sandbox may put its temporary directory inside the ESM checkout.
+    await writeFile(join(bin, 'package.json'), '{"type":"commonjs"}')
+    for (const platform of ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64']) {
       await writeFile(
         join(assets, `abele-node-0.2.0-${platform}.tar.gz`),
         `test release ${platform}`
@@ -66,7 +68,7 @@ switch(args[1]){
     if(mode==='corrupt-installer')fs.writeFileSync(path.join(flag('--dir'),'install.sh'),'corrupt');
     break;
   case 'edit':
-    state.isDraft=false; if(state.assets.length!==5)state.exposed_incomplete=true; save(); break;
+    state.isDraft=false; if(state.assets.length!==7)state.exposed_incomplete=true; save(); break;
   default: throw new Error('unexpected gh operation '+args);
 }
 `,
@@ -107,25 +109,33 @@ switch(args[1]){
       child.on('error', reject)
       child.on('close', (code) => done({ code, stderr }))
     })
+    const remote = await readFile(join(home, 'remote.json'), 'utf8').catch(() => {
+      throw new Error('Release command did not reach the fake GitHub CLI: ' + result.stderr)
+    })
     return {
       ...result,
-      remote: JSON.parse(await readFile(join(home, 'remote.json'), 'utf8')),
+      remote: JSON.parse(remote),
       log: await readFile(join(home, 'gh.log'), 'utf8'),
       manifest: await readFile(join(assets, 'SHA256SUMS'), 'utf8'),
+      windowsInstaller: await readFile(join(home, 'remote-assets/install.ps1'), 'utf8').catch(
+        () => null
+      ),
       installer: await readFile(join(home, 'remote-assets/install.sh'), 'utf8').catch(() => null),
     }
   } finally {
     await rm(home, { recursive: true, force: true })
   }
 }
-test('release remains draft until all five assets have been downloaded and verified', async () => {
+test('release remains draft until all seven assets have been downloaded and verified', async () => {
   const result = await publish('success')
   assert.equal(result.code, 0, result.stderr)
   assert.equal(result.remote.exposed_incomplete, false)
   assert.equal(result.remote.isDraft, false)
-  assert.equal(result.remote.assets.length, 5)
+  assert.equal(result.remote.assets.length, 7)
   assert.ok(result.remote.assets.includes('install.sh'))
+  assert.ok(result.remote.assets.includes('install.ps1'))
   assert.equal(result.installer, await readFile('install.sh', 'utf8'))
+  assert.equal(result.windowsInstaller, await readFile('install.ps1', 'utf8'))
   assert.match(result.manifest, /^[a-f0-9]{64}  install\.sh$/m)
   const download = result.log
     .split('\n')
@@ -133,6 +143,7 @@ test('release remains draft until all five assets have been downloaded and verif
     .map(JSON.parse)
     .find((args) => args[1] === 'download')
   assert.ok(download.includes('install.sh'))
+  assert.ok(download.includes('install.ps1'))
   const operations = result.log
     .trim()
     .split('\n')

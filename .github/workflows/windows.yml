@@ -1,0 +1,39 @@
+name: Validate native Windows installation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['work/windows']
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.23.2
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      # Keep provider/debugger/LSP fixtures, POSIX installers, Unix socket discovery,
+      # signal/process-group tests and shell-script fixtures on the existing POSIX jobs.
+      # The installed smoke below covers Windows control, Git, files and command execution.
+      - run: npx --no-install vitest run tests/host-v1-contract.test.ts tests/host-v1-shell.test.ts tests/windows-platform.test.ts tests/git-native-path.test.ts tests/windows-discovery.test.ts tests/pairing.test.ts tests/paired-security.test.ts --maxWorkers=2
+      - run: npm run package:release
+      - run: ./scripts/windows-smoke.ps1
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-win32-x64
+          path: |
+            .scratch/release/*.tar.gz
+            .scratch/release/SHA256SUMS
+          if-no-files-found: error
+          include-hidden-files: true

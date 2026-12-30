@@ -82,6 +82,13 @@ async function scenario(
           .workspace_id,
       }
     else {
+      const [{ workspace_id }] = await request('workspace.list', { project_id: project.project_id })
+      await expect(
+        request('workspace.search', { workspace_id, query: 'needle' })
+      ).rejects.toMatchObject({
+        code: 'invalid_params',
+        details: { method: 'workspace.search', field: 'workspace_id' },
+      })
       const worktree_id = (
         await request('repository.v1.worktrees', { project_id: project.project_id })
       ).entries[0].worktree_id

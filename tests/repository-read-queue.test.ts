@@ -226,6 +226,8 @@ it('waits for owner editing and file effects under read saturation, including bo
     .run('fixture', 'project', linked, 'external', null, 'fingerprint', 1)
   vi.spyOn(repository, 'get').mockReturnValue(target)
   vi.spyOn(repository, 'validate').mockImplementation(async () => target)
+  vi.spyOn(repository, 'exactTarget').mockResolvedValue({ gitdir: linked, sharedIndex: null })
+  vi.spyOn(core.resources.git, 'records').mockResolvedValue(undefined)
   vi.spyOn(repository, 'fileRoot').mockReturnValue(linked)
   vi.spyOn(repository, 'readRoot').mockReturnValue(linked)
   vi.spyOn(repository, 'workingState').mockResolvedValue({ files: [] })
@@ -286,10 +288,11 @@ it('waits for owner editing and file effects under read saturation, including bo
   const prepare = service.prepareEdit.bind(service)
   let gates = 0
   const spy = vi.spyOn(service, 'prepareEdit').mockImplementation(async (...args: any[]) => {
-    await prepare(...args)
+    const boundary = await prepare(...args)
     if (++gates === 1) {
       await Promise.all(Array.from({ length: 4 }, () => service.acquireRead()))
     }
+    return boundary
   })
   const move = {
     worktree_id: s.external,
