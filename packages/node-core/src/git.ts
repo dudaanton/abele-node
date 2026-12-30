@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 import { ChannelError } from '@abele/channel-protocol'
+import { GitReadDiagnostics } from './git-read-diagnostics.js'
 
 /** Internal typed commands, never a client-supplied argv or shell string. */
 export type GitCommand =
@@ -26,7 +27,7 @@ export type GitCommand =
   | { kind: 'worktree.add'; branch: string; path: string }
   | { kind: 'worktree.remove'; path: string }
   | { kind: 'worktree.repair'; path: string }
-  | { kind: 'status' }
+  | { kind: 'status'; trackedPaths?: string[]; untracked?: 'normal' }
   | { kind: 'untracked' }
   | { kind: 'diff' }
   | { kind: 'filters' }
@@ -80,6 +81,11 @@ export interface GitEffectLifecycle {
   settled(): void
 }
 export class GitRunner {
+  readonly diagnostics = new GitReadDiagnostics()
+  slowReads() {
+    return this.diagnostics.reads()
+  }
+
   private locks = new Map<string, Promise<unknown>>()
   private deadlines = new AsyncLocalStorage<number>()
   /** A multi-command read consumes one execution budget, including filter inspection. */
@@ -209,8 +215,9 @@ export class GitRunner {
           'status',
           '--porcelain=v1',
           '-z',
-          '--untracked-files=all',
+          '--untracked-files=' + (command.trackedPaths ? 'no' : (command.untracked ?? 'all')),
           '--ignore-submodules=all',
+          ...(command.trackedPaths ? ['--', ...command.trackedPaths] : []),
         ]
         break
       case 'untracked':
@@ -475,6 +482,7 @@ export class GitRunner {
         GIT_CEILING_DIRECTORIES: dirname(cwd),
         LC_ALL: 'C',
       }
+      const started = performance.now()
       const worker = new URL('./git-effect-worker.js', import.meta.url)
       const child = effect
         ? fork(
@@ -649,6 +657,11 @@ export class GitRunner {
       })
       child.once('close', (code) => {
         settle()
+        if (
+          !checkout &&
+          !['init', 'branch.create', 'worktree.repair', 'empty.tree'].includes(command.kind)
+        )
+          this.diagnostics.record(command.kind, cwd, started)
         if (effect) {
           try {
             if (evidence && systemProcessProbe.groupMembers(evidence).length)

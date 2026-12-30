@@ -108,7 +108,8 @@ it('bounds idle polling with 50k visible files, 50k ignored files and three leas
   console.info('50k watch idle ms', { baseline: costs, probe: probeCosts })
   expect(baseline).not.toHaveBeenCalled()
   expect(probeCosts.length).toBeGreaterThanOrEqual(2)
-  expect(probeCosts.length).toBeLessThanOrEqual(4)
+  // Each 200 ms tick checks up to 51 rotating paths, keeping the previous idle scan budget.
+  expect(probeCosts.length * 51).toBeLessThanOrEqual(4 * 128)
   const before = core.head('catalog'),
     started = performance.now()
   writeFileSync(join(repo, 'src/d499/f49999.txt'), 'edit!\n')

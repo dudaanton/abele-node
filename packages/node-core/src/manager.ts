@@ -1,4 +1,4 @@
-import { commandShell, isWindows, signalProcessTree } from './platform.js'
+import { commandShell, isWindows } from './platform.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, realpathSync, statSync } from 'node:fs'
@@ -16,6 +16,11 @@ import type { NodeCore } from './index.js'
 import { canonical } from './canonical.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { wireFingerprint } from './filesystem-identity.js'
+
+import { commandGroupAlive, killCommandGroup } from './host-process.js'
+
+import { hostGitOutput } from './host-git-output.js'
+import type { HostRuns } from './host-runs.js'
 
 function wireManagerInput(input: NonNullable<Prompt['input']>) {
   const result = { ...input }
@@ -81,16 +86,6 @@ const ENV =
 
 /** How long output still in the pipes of a command that ended is waited for. */
 const OUTPUT_GRACE_MS = 1000
-/** Zombies count as alive here: only a process snapshot tells them apart. */
-function groupAlive(pid: number) {
-  try {
-    process.kill(-pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 /** Exact approval-backed effects, with durable receipts and no replay of interrupted effects. */
 export class ManagerService {
   private active = new Map<
@@ -746,26 +741,26 @@ export class ManagerService {
     if (!allowed) return
     let stopped: string | undefined
     let child: ChildProcess | undefined
+    let haltGit: (() => void) | undefined
+    let live: ReturnType<HostRuns['external']> | undefined
     const stop = (reason: string) => {
       if (!stopped) {
         if (reason === 'timed_out') this.timeouts++
         if (reason === 'cancelled') this.cancellations++
       }
       stopped = reason
-      if (child?.pid) {
-        try {
-          if (
-            (!isWindows || (child.exitCode === null && child.signalCode === null)) &&
-            !signalProcessTree(child.pid, 'SIGKILL')
-          )
-            child.kill('SIGKILL')
-        } catch {
-          child.kill('SIGKILL')
-        }
-      }
+      if (child) void killCommandGroup(child)
+      haltGit?.()
     }
     const done = Promise.resolve().then(async () => {
       try {
+        const context =
+          run.context_id &&
+          this.core.db
+            .prepare('SELECT parent FROM command_contexts WHERE context_id=?')
+            .get(run.context_id)
+        const chat = context && typeof context.parent === 'string' ? context.parent : run.session_id
+        live = this.core.host.runs.external(chat, run.run_id, run.cwd, () => stop('cancelled'))
         if (stopped) {
           run.state = 'cancelled'
           run.reason = stopped
@@ -795,11 +790,24 @@ export class ManagerService {
           }
         })
         if (run.method === 'git.v1.integrate')
-          await this.integrate(run, () => {
-            if (stopped) throw new ChannelError('resource_busy', stopped)
-            this.core.authority.check(owner, 'approve', run.session_id)
-            this.check(run)
-          })
+          await hostGitOutput.run(
+            {
+              write: live.write,
+              started: (halt) => {
+                haltGit = halt
+                if (stopped) halt()
+              },
+              ended: () => {
+                haltGit = undefined
+              },
+            },
+            () =>
+              this.integrate(run, () => {
+                if (stopped) throw new ChannelError('resource_busy', stopped)
+                this.core.authority.check(owner, 'approve', run.session_id)
+                this.check(run)
+              })
+          )
         else
           await this.command(
             run,
@@ -810,7 +818,8 @@ export class ManagerService {
               if (stopped) stop(stopped)
             },
             () => stopped,
-            stop
+            stop,
+            live.write
           )
         if (stopped) {
           run.state =
@@ -838,8 +847,21 @@ export class ManagerService {
             this.event(run)
           }
         } finally {
-          this.completed++
-          this.active.delete(run.run_id)
+          try {
+            const state =
+              run.state === 'applied'
+                ? 'exited'
+                : run.state === 'exited' ||
+                    run.state === 'timed_out' ||
+                    run.state === 'outcome_unknown' ||
+                    run.state === 'cancelled'
+                  ? run.state
+                  : 'failed'
+            live?.finish(state, run.exit_code ?? null, run.signal ?? null)
+          } finally {
+            this.completed++
+            this.active.delete(run.run_id)
+          }
         }
       }
     })
@@ -851,7 +873,8 @@ export class ManagerService {
     run: Run,
     started: (child: ChildProcess) => void,
     stopped: () => string | undefined,
-    stop: (reason: string) => void
+    stop: (reason: string) => void,
+    outputLive: (stream: 'stdout' | 'stderr', text: string) => void
   ) {
     const p = run.params as CommandRunRequest
     const env = Object.fromEntries(
@@ -878,6 +901,7 @@ export class ManagerService {
         run[stream] = bytes.subarray(-cap).toString('utf8').replace(/^�+/, '')
       } else run[stream] += text
       try {
+        outputLive(stream, text)
         this.core.transaction(() => {
           this.save(run)
           for (let i = 0; i < text.length; i += 4096)
@@ -921,7 +945,7 @@ export class ManagerService {
             ended === undefined &&
             !stopped() &&
             !zombies &&
-            (isWindows ? !exited : groupAlive(child.pid!))
+            (isWindows ? !exited : commandGroupAlive(child.pid!))
           ) {
             if (exited && !looking) {
               looking = true
@@ -1051,7 +1075,7 @@ export class ManagerService {
               for (const marker of ['rebase-merge', 'rebase-apply']) {
                 const path = await text(source, ['rev-parse', '--git-path', marker])
                 if (existsSync(resolve(source, path)))
-                  await exec(source, ['rebase', '--abort'], false)
+                  await hostGitOutput.exit(() => exec(source, ['rebase', '--abort'], false))
               }
             }
             run.state = 'failed'

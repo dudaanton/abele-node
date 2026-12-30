@@ -82,6 +82,14 @@ runs on disk. [Saved requests](docs/http.md) are files in the project, sent from
 kept with their answers, keys blanked. A worktree is isolation for Git state,
 not an OS sandbox for agent tools.
 
+## Whole-computer access
+
+A compatible plugin can grant a chat access to files and commands on a macOS or
+Linux node. Actions run as the daemon account and can use folders outside the
+node’s project registry. In Docker, access is limited to the container’s
+filesystem, mounts, and account. The plugin handles approval before dispatch.
+See [Host access](docs/host-access.md) for permissions, recovery, and limits.
+
 ## Repository view
 
 A compatible plugin can browse registered Git projects through the node: select a

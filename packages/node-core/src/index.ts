@@ -63,6 +63,7 @@ import { FakeProvider, runFakeInput } from './fake-provider.js'
 export { FakeProvider } from './fake-provider.js'
 import { canonical, digest } from './canonical.js'
 export { canonical } from './canonical.js'
+import { HostService } from './host-service.js'
 import { AuthorityService } from './authority.js'
 export { AuthorityService } from './authority.js'
 export { canonicalStateDir } from './state.js'
@@ -139,6 +140,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
   }
   readonly db: DatabaseSync
   readonly stateDir: string
+  readonly host: HostService
   readonly authority: AuthorityService
   readonly pairing: PairingService
   readonly debugger: DebuggerService
@@ -200,10 +202,14 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       this.trace = new TraceService(this)
       this.http = new HttpService(this)
       this.authority.subscribeInvalidation(() => {
-        if (!this.closed) this.debuggerControl.notifyPermissions()
+        if (!this.closed) {
+          this.debuggerControl.notifyPermissions()
+          this.host.runs.revokeInvalidRuns()
+        }
         this.permissionsChanged()
       })
       this.resources = resources = new ResourceServices(this, options.worktreeRoot, options.git)
+      this.host = new HostService(this)
       this.manager = new ManagerService(this, options.allowBypass === true)
       this.obsidianTools = new ObsidianTools(this)
       this.resources.mutations.recover()
@@ -306,6 +312,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
       void this.resources?.watchers.stop()
       this.trace.close()
       this.http.close()
+      this.host.runs.close()
       this.manager.close()
       void this.debuggerLaunches
         ?.close()
@@ -523,6 +530,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     signal?: AbortSignal
   ): unknown {
     this.authority.check(actor, 'request')
+    if (method.startsWith('host.v1.')) return this.host.request(actor, method, raw, signal)
     if (method.startsWith('obsidian.tools.v1.'))
       return this.obsidianTools.request(actor, method, raw, signal)
     if (method.startsWith('chat.'))
@@ -633,6 +641,7 @@ export class NodeCore implements JournalStore, OperationStore, SessionQueue, Pro
     )
       return
     this.authority.check(actor, 'publish')
+    if (method.startsWith('host.v1.')) return this.host.checkOwner(actor)
     if (method === 'node.log.v1.tail') return checkLogOwner(this, actor)
     if (method.startsWith('debugger.v1.'))
       return this.debuggerControl.checkRpcPublication(actor, method, raw, result)

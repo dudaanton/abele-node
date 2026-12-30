@@ -3,6 +3,7 @@ import { systemProcessProbe } from '@abele/provider-claude'
 import type { ProcessProbe } from '@abele/provider-contract'
 import { lstatSync, realpathSync, readdirSync } from 'node:fs'
 import { join, basename } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { ChannelError, type AuthorityContext } from '@abele/channel-protocol'
 import {
   WorkspaceSchema,
@@ -16,12 +17,18 @@ import {
 } from '@abele/node-protocol'
 import type { ResourceServices } from './resources.js'
 import { RepositoryObjects } from './repository-objects.js'
-import { WorktreeMonitor, pathMetadata, sourceMetadata } from './worktree-monitor.js'
-import { ChangeStreams, baselineOf } from './repository-changes.js'
+import { WorktreeMonitor, pathMetadata, sourceMetadata, statMetadata } from './worktree-monitor.js'
+import {
+  ChangeStreams,
+  baselineOf,
+  type ChangeBaseline,
+  type TrackedFileChange,
+} from './repository-changes.js'
 import { decodeGit } from './git.js'
 import {
   checkedPath,
   checkedWorkingPath,
+  checkIndexedSubmodules,
   checkWorkingBoundary,
   existingEntry,
   hash,
@@ -64,6 +71,14 @@ interface Waiting {
   slot: boolean
   grant: () => void
   cancel: () => void
+}
+interface WatchedStatus {
+  snapshot: WorkingSnapshot
+  generation: number
+  dependencies: string
+  stamps: Map<string, string>
+  reconciledAt: number
+  probedPath?: string
 }
 /** Repository targets deliberately do not enter the managed-workspace/provider tables. */
 export class RepositoryService {
@@ -128,6 +143,7 @@ export class RepositoryService {
       recent: Set<string>
       stamps?: Map<string, string | null>
       scan?: Iterator<[string, string | null]>
+      status?: WatchedStatus
     }
   >()
   readonly changes = new ChangeStreams(() => randomUUID())
@@ -177,10 +193,11 @@ export class RepositoryService {
       checkPublication: (actor, p) => this.checkPublication(actor, p),
       config: (project_id) => this.config(project_id),
       monitor: (target) => this.monitor(target),
-      watchFingerprint: (target) => this.watchFingerprint(target),
+      watchFingerprint: (target, changes) => this.watchFingerprint(target, changes),
       watchVisible: (target, watched) => this.watchVisible(target, watched),
       watchNeedsReconcile: (target) => this.watchNeedsReconcile(target),
       changeBaseline: (target) => this.changeBaseline(target),
+      trackedFileChanges: (target, baseline) => this.trackedFileChanges(target, baseline),
       recentlyRead: (worktree_id) => this.watchProbe(worktree_id).recent,
       startBackground: () => this.startBackground(),
       endBackground: () => this.endBackground(),
@@ -451,12 +468,15 @@ export class RepositoryService {
         throw new Error()
       if (targetFingerprint(target.path) !== target.fingerprint) throw identityRefusal(project)
       const [identity, worktrees] = await Promise.all([
-        this.r.git.identity(target.path),
+        target.path === project.root_path && target.path === project.repository_path
+          ? available.then(() => undefined)
+          : this.r.git.identity(target.path),
         this.r.git.run(project.root_path, { kind: 'worktrees' }),
       ])
       if (
-        realpathSync(identity.root) !== target.path ||
-        realpathSync(identity.common) !== project.git_common_dir
+        identity &&
+        (realpathSync(identity.root) !== target.path ||
+          realpathSync(identity.common) !== project.git_common_dir)
       )
         throw new Error()
       const records = parseWorktrees(worktrees)
@@ -704,18 +724,16 @@ export class RepositoryService {
     if (edit !== undefined) this.edits.delete(edit)
     this.drainJobs()
   }
-  // Watchers share the four-job ceiling, but may occupy only one slot. Foreground
-  // reads and edits take every free slot in arrival order ahead of background checks.
+  // One background lane. Start it only when foreground work has spare capacity.
+  // Foreground jobs can use all four slots even during a watcher reconciliation.
   private backgroundActive = 0
   private startBackground() {
     if (this.active >= 4 || this.backgroundActive >= 1) return false
-    this.active++
     this.backgroundActive++
     return true
   }
   private endBackground() {
     this.backgroundActive--
-    this.releaseJob()
   }
   /**
    * Start whatever can run, in arrival order. An edit waiting for its own repository holds back
@@ -761,13 +779,20 @@ export class RepositoryService {
       this.r.core.authority.check(actor, 'mutate', id)
       const target = await this.validate(this.get(id))
       this.fileRoot(id)
-      const state = await this.workingState(target)
-      if (
-        state.files.some(
-          (f) => f.kind === 'submodule' && (path === f.path || path.startsWith(f.path + '/'))
-        )
-      )
+      if (!path || !safePath(path) || (process.platform === 'win32' && path.includes('\\')))
         throw new ChannelError('unsafe_path')
+      const parts = path.split('/')
+      const parent = parts.slice(0, -1).join('/')
+      if (parent) {
+        const directory = existingEntry(parent, () => checkedWorkingPath(target, parent))
+        if (directory && pathMetadata(join(directory, '.git')) !== null)
+          throw new ChannelError('unsafe_path')
+      }
+      await checkIndexedSubmodules(
+        this.r.git,
+        target,
+        parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+      )
       this.r.core.authority.check(actor, 'mutate', id)
       this.fileRoot(id)
     })
@@ -931,11 +956,13 @@ export class RepositoryService {
     else monitor.releaseBaseline()
   }
   private evictSnapshot(snapshot: WorkingSnapshot) {
-    for (const probe of this.watchProbes.values())
+    for (const probe of this.watchProbes.values()) {
+      if (probe.status?.snapshot === snapshot) probe.status = undefined
       if (probe.stamps === snapshot.stamps) {
         probe.stamps = undefined
         probe.scan = undefined
       }
+    }
     for (const [key, state] of this.snapshots) if (state === snapshot) this.snapshots.delete(key)
     for (const [id, observation] of this.observations)
       if (observation.snapshot === snapshot) this.observations.delete(id)
@@ -1170,11 +1197,24 @@ export class RepositoryService {
           .run(target.workspace_id, target.kind, target.worktree_id)
       }
       if (kind === 'external' && !config.external_read) continue
+      const listed =
+        kind === 'root' ||
+        Boolean(
+          (
+            this.r.core.db
+              .prepare(
+                'SELECT listed FROM repository_selections WHERE installation_id=? AND project_id=? AND worktree_id=?'
+              )
+              .get(actor.installation_id, project.project_id, target.worktree_id) as
+              { listed: number } | undefined
+          )?.listed ?? (kind === 'managed' ? 1 : 0)
+        )
       let dirty: boolean | null = null
-      if (availability === 'available' && dirtyChecks++ < 64) {
+      if (listed && availability === 'available' && dirtyChecks++ < 64) {
         try {
           await this.validate(target)
-          dirty = (await this.r.git.run(target.path, { kind: 'status' })).length > 0
+          dirty =
+            (await this.r.git.run(target.path, { kind: 'status', untracked: 'normal' })).length > 0
         } catch (error) {
           if (error instanceof ChannelError && ['git_timeout', 'output_limit'].includes(error.code))
             dirtyChecks = 64
@@ -1202,22 +1242,7 @@ export class RepositoryService {
         locked: record.locked,
         prunable: record.prunable,
         dirty,
-        ...(p.include_selection
-          ? {
-              listed:
-                kind === 'root' ||
-                Boolean(
-                  (
-                    this.r.core.db
-                      .prepare(
-                        'SELECT listed FROM repository_selections WHERE installation_id=? AND project_id=? AND worktree_id=?'
-                      )
-                      .get(actor.installation_id, project.project_id, target.worktree_id) as
-                      { listed: number } | undefined
-                  )?.listed ?? (kind === 'managed' ? 1 : 0)
-                ),
-            }
-          : {}),
+        ...(p.include_selection ? { listed } : {}),
       })
     }
     // Removed records cannot retain read authority even if a directory remains at the old path.
@@ -1346,15 +1371,23 @@ export class RepositoryService {
       // metadata, including same-turn tracked edits before filesystem delivery.
       // Item/page reads never enter this route or enumerate the shared index.
       let membershipUnchanged = true
-      for (const [path, stamp] of cached.stamps)
+      let checked = 0
+      for (const [path, stamp] of cached.stamps) {
+        if (++checked % 512 === 0) await setImmediate()
         if (pathMetadata(join(target.path, path)) !== stamp) {
           membershipUnchanged = false
           break
         }
+      }
       const ignoresUnchanged = [...cached.ignoreStamps].every(
         ([path, stamp]) => sourceMetadata(path) === stamp
       )
-      if (membershipUnchanged && ignoresUnchanged) return cached
+      if (
+        membershipUnchanged &&
+        ignoresUnchanged &&
+        monitor.signature(includeIgnored) === signature
+      )
+        return cached
       monitor.generation++
       return this.workingState(target, includeIgnored, retries, scope)
     }
@@ -1575,8 +1608,102 @@ export class RepositoryService {
     }
   }
   private async changeBaseline(target: Target) {
+    const previous = this.watchProbes.get(target.worktree_id)?.status
+    // Periodically reconcile even when a missed hint also escaped the metadata probes.
+    if (previous && Date.now() - previous.reconciledAt >= 60_000)
+      previous.snapshot.monitor.generation++
     const snapshot = await this.workingState(target)
+    const [generation, ...dependencies] = JSON.parse(snapshot.signature) as [
+      number,
+      ...[string, string | null][],
+    ]
+    this.watchProbe(target.worktree_id).status = {
+      snapshot,
+      generation,
+      dependencies: JSON.stringify(dependencies),
+      stamps: new Map(),
+      reconciledAt: Date.now(),
+    }
     return baselineOf(snapshot, snapshot.monitor.gitdir)
+  }
+  private watchedStatus(target: Target, snapshot: WorkingSnapshot) {
+    const status = this.watchProbe(target.worktree_id).status
+    if (
+      status?.snapshot === snapshot &&
+      snapshot.monitor.ownsBaseline(snapshot.stamps) &&
+      Date.now() - status.reconciledAt < 60_000 &&
+      status.dependencies === JSON.stringify(snapshot.monitor.dependencies())
+    )
+      return status
+    return undefined
+  }
+  private async trackedFileChanges(
+    target: Target,
+    baseline: ChangeBaseline
+  ): Promise<TrackedFileChange[] | undefined> {
+    const snapshot = this.snapshots.get(target.worktree_id + ':false')
+    if (!snapshot) return
+    const status = this.watchedStatus(target, snapshot)
+    if (!status) return
+    const monitor = snapshot.monitor
+    const generation = monitor.visibleGeneration
+    const paths =
+      generation === status.generation && status.probedPath
+        ? [status.probedPath]
+        : snapshot.reliableAtCapture
+          ? monitor.pathsSince(status.generation)
+          : undefined
+    if (
+      !paths?.length ||
+      status.stamps.size + paths.length > 1024 ||
+      Buffer.byteLength(paths.join('\0')) > 8192
+    )
+      return
+    // A standalone content edit cannot rewrite another row in this subset. Staged
+    // changes, missing paths and rename/copy detection need the complete Git comparison.
+    if (
+      [...baseline.status.values()].some(
+        (row) => row.index !== '?' && (row.index !== ' ' || row.worktree !== 'M')
+      )
+    )
+      return
+    const files = new Map<string, TrackedFileChange>()
+    for (const path of paths) {
+      const tracked = snapshot.tracked.get(path)
+      if (
+        !safePath(path) ||
+        (process.platform === 'win32' && path.includes('\\')) ||
+        ['.gitignore', '.gitattributes', '.gitmodules'].includes(basename(path)) ||
+        baseline.entries.get(path)?.entry.kind !== 'file' ||
+        tracked?.length !== 1 ||
+        !/^100(?:644|755) [a-f0-9]+ 0\t/.test(tracked[0]!)
+      )
+        return
+      try {
+        const full = checkedWorkingPath(target, path)
+        const info = lstatSync(full)
+        if (!info.isFile()) return
+        files.set(path, { path, stamp: statMetadata(info), size: info.size, status: null })
+      } catch {
+        return
+      }
+    }
+    const rows = parseStatus(
+      await this.r.git.run(target.path, { kind: 'status', trackedPaths: paths })
+    )
+    if (generation !== monitor.visibleGeneration || this.watchedStatus(target, snapshot) !== status)
+      return
+    for (const row of rows) {
+      const file = files.get(row.path)
+      if (!file || row.index !== ' ' || row.worktree !== 'M') return
+      file.status = row
+    }
+    for (const file of files.values())
+      if (pathMetadata(join(target.path, file.path)) !== file.stamp) return
+    for (const file of files.values()) status.stamps.set(file.path, file.stamp)
+    status.probedPath = undefined
+    status.generation = generation
+    return [...files.values()]
   }
   private watchProbe(worktree: string) {
     let probe = this.watchProbes.get(worktree)
@@ -1597,30 +1724,47 @@ export class RepositoryService {
   private watchNeedsReconcile(target: Target) {
     const snapshot = this.snapshots.get(target.worktree_id + ':false')
     if (!snapshot || snapshot.monitor.closed) return true
-    if (snapshot.signature !== snapshot.monitor.signature()) return true
     const probe = this.watchProbe(target.worktree_id)
+    const status = this.watchedStatus(target, snapshot)
+    if (
+      status
+        ? status.generation !== snapshot.monitor.visibleGeneration
+        : snapshot.signature !== snapshot.monitor.signature() ||
+          (probe.status?.snapshot === snapshot && Date.now() - probe.status.reconciledAt >= 60_000)
+    )
+      return true
+    if (status?.probedPath) return true
+    const changed = (path: string, stamp: string | null) => {
+      if (pathMetadata(join(target.path, path)) === (status?.stamps.get(path) ?? stamp))
+        return false
+      // Remember the exact path so a lost notification can still use a scoped read.
+      if (status) status.probedPath = path
+      return true
+    }
     for (const path of probe.recent)
-      if (pathMetadata(join(target.path, path)) !== (snapshot.stamps.get(path) ?? null)) return true
+      if (changed(path, snapshot.stamps.get(path) ?? null)) return true
     if (probe.stamps !== snapshot.stamps) {
       probe.stamps = snapshot.stamps
       probe.scan = snapshot.stamps.entries()
     }
     // Bound idle work independently of repository size. A full traversal progresses over
     // many ticks; recently read working files are checked on every tick above.
-    for (let i = 0; i < 128; i++) {
+    // At 200 ms per tick, 51 paths preserve the previous 256-path-per-second budget.
+    for (let i = 0; i < 51; i++) {
       const next = probe.scan!.next()
       if (next.done) {
         probe.scan = snapshot.stamps.entries()
         break
       }
       const [path, stamp] = next.value
-      if (pathMetadata(join(target.path, path)) !== stamp) return true
+      if (changed(path, stamp)) return true
     }
     return false
   }
-  private async watchFingerprint(target: Target) {
+  private async watchFingerprint(target: Target, changes = false) {
     const monitor = await this.monitor(target)
     await this.configureMonitor(target, monitor)
+    if (changes) return { cheap: monitor.signature(), refs: [] }
     const refs = [
       (await this.r.git.run(target.path, { kind: 'refs' })).toString('base64'),
       (await this.r.git.run(target.path, { kind: 'worktrees' })).toString('base64'),

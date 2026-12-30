@@ -1,7 +1,11 @@
-import { isWindows, signalProcessTree } from './platform.js'
+import { StringDecoder } from 'node:string_decoder'
+import { hostGitOutput } from './host-git-output.js'
+import { killCommandGroup, commandGroupAlive } from './host-process.js'
+import { isWindows } from './platform.js'
 import { spawn } from 'node:child_process'
 import { dirname } from 'node:path'
 import { ChannelError } from '@abele/channel-protocol'
+import type { GitReadDiagnostics } from './git-read-diagnostics.js'
 
 export interface OwnerGitResult {
   code: number
@@ -47,7 +51,8 @@ export class OwnerGit {
     readonly executable = isWindows ? 'git.exe' : '/usr/bin/git',
     readonly timeoutMs = 120000,
     /** How long a stopped git may take to remove its locks before it is killed. */
-    readonly graceMs = 5000
+    readonly graceMs = 5000,
+    private readonly diagnostics?: GitReadDiagnostics
   ) {}
   private running = new Set<(graceMs: number) => void>()
   private interrupted = false
@@ -125,6 +130,7 @@ export class OwnerGit {
     ]
     const limit = options.outputBytes ?? 8 * 1024 * 1024
     return new Promise((resolve, reject) => {
+      const started = performance.now()
       // A session of its own: no controlling terminal to prompt on, one group to stop.
       const child = spawn(this.executable, argv, {
         cwd,
@@ -139,6 +145,7 @@ export class OwnerGit {
         failure: string | undefined,
         forced: NodeJS.Timeout | undefined,
         killed = false
+      let windowsCancellation: Promise<void> | undefined
       /** Signal what is left of the group (0 only looks); false when nothing of ours is. */
       const signal = (name: 'SIGTERM' | 'SIGKILL' | 0) => {
         if (child.exitCode !== null || child.signalCode !== null)
@@ -151,7 +158,10 @@ export class OwnerGit {
             if ((e as NodeJS.ErrnoException).code !== 'ESRCH') return false
           }
         try {
-          return signalProcessTree(child.pid!, name)
+          if (!isWindows) return process.kill(-child.pid!, name)
+          if (name === 0) return commandGroupAlive(child.pid!)
+          windowsCancellation ??= killCommandGroup(child)
+          return true
         } catch {
           return child.kill(name)
         }
@@ -170,6 +180,10 @@ export class OwnerGit {
         stop(graceMs)
       }
       this.running.add(interrupt)
+      const observer = options.probe ? undefined : hostGitOutput.getStore()
+      observer?.started(() => interrupt(this.graceMs))
+      const outDecoder = new StringDecoder('utf8')
+      const errDecoder = new StringDecoder('utf8')
       const collect = (into: Buffer[]) => (chunk: Buffer) => {
         bytes += chunk.byteLength
         if (bytes > limit) {
@@ -177,8 +191,14 @@ export class OwnerGit {
           stop()
         } else into.push(chunk)
       }
-      child.stdout!.on('data', collect(out))
-      child.stderr!.on('data', collect(err))
+      child.stdout!.on('data', (chunk: Buffer) => {
+        collect(out)(chunk)
+        observer?.write('stdout', outDecoder.write(chunk))
+      })
+      child.stderr!.on('data', (chunk: Buffer) => {
+        collect(err)(chunk)
+        observer?.write('stderr', errDecoder.write(chunk))
+      })
       if (options.stdin !== undefined) {
         child.stdin!.on('error', () => {})
         child.stdin!.end(options.stdin)
@@ -191,13 +211,25 @@ export class OwnerGit {
         clearTimeout(timer)
         clearTimeout(forced)
         this.running.delete(interrupt)
+        observer?.ended()
         reject(new ChannelError('repository_unavailable'))
       })
       const settle = (code: number | null) => {
+        if (windowsCancellation) {
+          const cancellation = windowsCancellation
+          void cancellation.finally(() => {
+            windowsCancellation = undefined
+            settle(code)
+          })
+          return
+        }
         // A hook's helper may outlive a stopped git without holding its pipes.
         if (forced && !killed && signal(0)) return void setTimeout(() => settle(code), 50)
         clearTimeout(forced)
         this.running.delete(interrupt)
+        observer?.write('stdout', outDecoder.end())
+        observer?.write('stderr', errDecoder.end())
+        observer?.ended()
         if (failure) return reject(new ChannelError(failure))
         const stdout = Buffer.concat(out)
         resolve({
@@ -206,8 +238,18 @@ export class OwnerGit {
           output: tail(Buffer.concat(err).toString('utf8') + '\n' + stdout.toString('utf8')),
         })
       }
-      child.once('close', (code) => {
+      let pipeGrace: NodeJS.Timeout | undefined
+      child.once('exit', () => {
         clearTimeout(timer)
+        pipeGrace = setTimeout(() => {
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+        }, 1000)
+      })
+      child.once('close', (code) => {
+        clearTimeout(pipeGrace)
+        clearTimeout(timer)
+        if (options.probe) this.diagnostics?.record(args[0]!, cwd, started)
         settle(code)
       })
     })

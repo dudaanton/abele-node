@@ -14,7 +14,7 @@ import {
   type RecordFrame,
   type JournalEvent,
 } from '@abele/channel-protocol'
-import { MethodSchemas, PairingMethodSchemas } from '@abele/node-protocol'
+import { HOST_METHODS, MethodSchemas, PairingMethodSchemas } from '@abele/node-protocol'
 import { NodeCore } from '@abele/node-core'
 import { legacyExecutionPolicy } from './execution-policy-wire.js'
 import { legacyOwnerStop } from './owner-stop-wire.js'
@@ -379,6 +379,7 @@ export async function serveChannel(
           instance_id: randomUUID(),
           methods: [
             ...Object.keys(MethodSchemas),
+            ...(core.host.runs.shell.description ? HOST_METHODS : []),
             POLICY_ENABLE,
             OWNER_STOP_ENABLE,
             COMMAND_CONTEXT_ENABLE,

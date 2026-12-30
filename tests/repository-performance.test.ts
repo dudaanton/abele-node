@@ -1,7 +1,15 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, renameSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+  renameSync,
+  realpathSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import { GitRunner, NodeCore } from '../packages/node-core/src/index.js'
 import { readyWatchService } from './helpers/ready-watch-service.js'
@@ -89,6 +97,12 @@ afterEach(async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 }, cleanupTimeout)
+it('uses native canonicalization for working-tree directory checks', async () => {
+  const s = await setup()
+  const native = vi.spyOn(realpathSync, 'native')
+  await s.observe()
+  expect(native).toHaveBeenCalledWith(join(s.repo, 'deep'))
+})
 it('honors an injected capacity Git budget without changing product defaults', async () => {
   const normal = await setup(8, null)
   expect(normal.core.resources.git.timeoutMs).toBe(15_000)

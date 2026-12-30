@@ -1,4 +1,5 @@
 /** Stable stage 0 fixture types, with stage 1 runtime schemas below. */
+export * from './host.js'
 import { z } from 'zod'
 export * from './lsp.js'
 export * from './pairing.js'

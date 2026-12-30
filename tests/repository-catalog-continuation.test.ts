@@ -59,6 +59,20 @@ it('continues a catalogue when dirty metadata changes between pages', async () =
   expect(next.entries[0].worktree_id).not.toBe(first.entries[0].worktree_id)
   expect(next.cursor).toBeNull()
 })
+
+it('leaves dirty state unknown for an unlisted linked checkout', async () => {
+  const s = await setup()
+  writeFileSync(join(s.linked, 'sample.txt'), 'edited\n')
+  const catalog = await s.request('repository.v1.worktrees', {
+    ...s.params,
+    limit: 10,
+    include_selection: true,
+  })
+  expect(catalog.entries.find((entry: any) => entry.kind === 'external')).toMatchObject({
+    listed: false,
+    dirty: null,
+  })
+})
 it('continues a catalogue when availability metadata changes between pages', async () => {
   const s = await setup()
   const first = await s.request('repository.v1.worktrees', s.params)

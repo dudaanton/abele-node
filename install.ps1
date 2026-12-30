@@ -2,6 +2,7 @@
 param(
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'AbeleNode'),
     [string]$StateDir = (Join-Path $env:LOCALAPPDATA 'AbeleNode-state'),
+    [ValidateRange(0, 65535)][int]$Port = 0,
     [string]$Version,
     [string]$Archive,
     [string]$ChecksumFile,
@@ -94,7 +95,7 @@ try {
     $acl.AddAccessRule($rule)
     Set-Acl -LiteralPath $StateDir -AclObject $acl
 
-    $defaults = @('--state-dir', $StateDir)
+    $defaults = @('--state-dir', $StateDir, '--port', [string]$Port)
     if ($PairedConfig) { $defaults += @('--paired-config', $PairedConfig) }
     $settings = @{ arguments = $defaults } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $staging 'installation.json'), $settings)

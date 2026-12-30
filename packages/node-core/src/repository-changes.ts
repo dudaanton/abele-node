@@ -32,6 +32,41 @@ export interface ChangeDiff {
     status: { path: string; entry: ChangeStatus | null }[]
   } | null
 }
+export interface TrackedFileChange {
+  path: string
+  stamp: string
+  size: number
+  status: ChangeStatus | null
+}
+
+function patchTrackedFiles(baseline: ChangeBaseline, files: TrackedFileChange[]): ChangeDiff {
+  const entries: RepositoryTreeChange[] = []
+  const status: NonNullable<ChangeDiff['git']>['status'] = []
+  for (const file of files) {
+    const old = baseline.entries.get(file.path)!
+    const entry = { ...old.entry, size: file.size }
+    const signature = JSON.stringify([entry, file.stamp])
+    if (signature !== old.signature) {
+      entries.push({ change: 'modified', entry })
+      baseline.entries.set(file.path, {
+        entry,
+        signature,
+        identity: file.stamp.split(':').slice(0, 2).join(':'),
+      })
+    }
+    if (JSON.stringify(file.status) !== JSON.stringify(baseline.status.get(file.path) ?? null)) {
+      status.push({ path: file.path, entry: file.status })
+      if (file.status) baseline.status.set(file.path, file.status)
+      else baseline.status.delete(file.path)
+    }
+  }
+  return {
+    entries,
+    git: status.length
+      ? { head: baseline.head, branch: baseline.branch, detached: baseline.detached, status }
+      : null,
+  }
+}
 
 /** Reduces a working snapshot; HEAD's branch is read from the worktree's own git directory. */
 export function baselineOf(
@@ -311,7 +346,8 @@ export class ChangeStreams {
   advance(
     worktree: string,
     compute: () => Promise<ChangeBaseline>,
-    reason: 'change' | 'overflow' | 'unavailable'
+    reason: 'change' | 'overflow' | 'unavailable',
+    trackedFiles?: (baseline: ChangeBaseline) => Promise<TrackedFileChange[] | undefined>
   ): Promise<{ stream_id: string; revision: number; body: ChangeBody } | null> {
     const stream = this.streams.get(worktree)
     if (!stream) return Promise.resolve(null)
@@ -325,6 +361,15 @@ export class ChangeStreams {
         // Capture before announcing, so the client's reread is never older than the baseline.
         stream.baseline = await compute().catch(() => null)
         return batch({ complete: false, reason })
+      }
+      if (stream.baseline && trackedFiles) {
+        const files = await trackedFiles(stream.baseline)
+        if (files) {
+          const diff = patchTrackedFiles(stream.baseline, files)
+          if (Buffer.byteLength(JSON.stringify(diff)) > 192 * 1024)
+            return batch({ complete: false, reason: 'limit' })
+          return diff.entries.length || diff.git ? batch({ complete: true, ...diff }) : null
+        }
       }
       const next = await compute()
       const previous = stream.baseline

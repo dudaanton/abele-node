@@ -1,3 +1,4 @@
+import type { JournalEvent } from '@abele/channel-protocol'
 import { WireTimestampSchema } from '@abele/channel-protocol'
 import { z } from 'zod'
 import { NodeLogMethodSchemas } from './node-log.js'
@@ -258,12 +259,14 @@ const EventPayloads = {
     .refine((p) => Object.hasOwn(p, 'text') !== Object.hasOwn(p, 'artifact_id')),
 } as const
 /** Unknown optional events are retained; known permission/content semantics are validated. */
-export const NodeEventSchema = EventSchema.superRefine((event, ctx) => {
-  if (!Object.hasOwn(EventPayloads, event.type)) return
-  const result = EventPayloads[event.type as keyof typeof EventPayloads].safeParse(event.data)
-  if (!result.success)
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid known event payload' })
-})
+export const NodeEventSchema = EventSchema.superRefine(
+  (event: JournalEvent, ctx: z.RefinementCtx) => {
+    if (!Object.hasOwn(EventPayloads, event.type)) return
+    const result = EventPayloads[event.type as keyof typeof EventPayloads].safeParse(event.data)
+    if (!result.success)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid known event payload' })
+  }
+)
 const session = { session_id: id }
 export const MethodSchemas = {
   ...NodeLogMethodSchemas,

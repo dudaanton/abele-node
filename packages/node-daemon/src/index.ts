@@ -409,6 +409,7 @@ export async function startDaemon(
     const shutdown = new Shutdown(limitMs)
     // From the start, so that no git write begins now; the resources phase waits for the rest.
     void core?.resources.repositoryGit.stop(shutdown)
+    const hostRuns = core?.host.runs.stop()
     // Nothing else ends a debugged program: the service manager may leave it holding its port.
     const programs = core?.debuggerLaunches.close()
     programs?.catch(() => {})
@@ -429,6 +430,7 @@ export async function startDaemon(
     )
     await phase('requests', 0.5, () => Promise.allSettled([...channels]))
     clearTimeout(late)
+    await phase('host runs', 0.6, () => hostRuns)
     await phase('debugged programs', 0.6, () => programs)
     await phase('trace recordings', 0.65, () => core?.trace.stop())
     // A restart or an update leaves long-lived sessions running; the next node adopts them.
@@ -504,6 +506,7 @@ export async function startDaemon(
     await app.listen({ host: '127.0.0.1', port })
     const address = app.server.address()
     if (!address || typeof address === 'string') throw new Error('invalid_listener')
+    const localPort = address.port
     if (paired) {
       await pairedApp.register(websocket, {
         options: { maxPayload: LIMITS.record_bytes, perMessageDeflate: false },
@@ -608,7 +611,7 @@ export async function startDaemon(
             } else if (serve.success) {
               if (!paired || !pairedPort) throw new Error('paired_listener_required')
               if (serve.data.action === 'tailscale.enable')
-                await serveManager.enable(paired.endpoint, pairedPort, address.port)
+                await serveManager.enable(paired.endpoint, pairedPort, localPort)
               else await serveManager.disable(paired.endpoint, pairedPort)
               respond({ result: { action: serve.data.action, completed: true } })
             } else {
@@ -643,7 +646,7 @@ export async function startDaemon(
       pid: process.pid,
       start_identity: processStart(process.pid),
       runtime,
-      port: address.port,
+      port: localPort,
       node_id: core.node_id,
       node_name: hostname(),
       claude: core.execution.capabilities(),
@@ -680,7 +683,7 @@ export async function startDaemon(
         if (timer) clearInterval(timer)
       }
     }, 20)
-    return { port: address.port, paired_port: pairedPort, node_id: core.node_id, stop }
+    return { port: localPort, paired_port: pairedPort, node_id: core.node_id, stop }
   } catch (error) {
     await stop()
     throw error

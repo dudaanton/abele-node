@@ -5,11 +5,12 @@ import { EventEmitter } from 'node:events'
 import { closeRepositoryFixtures } from './helpers/close-repository-fixtures.js'
 import { readyWatchService } from './helpers/ready-watch-service.js'
 import { watch } from 'node:fs'
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, renameSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, renameSync, utimesSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { ChannelError } from '@abele/channel-protocol'
 import { NodeCore } from '../packages/node-core/src/index.js'
 import { WatchService } from '../packages/node-core/src/watch-service.js'
+import { parseStatus, type Status } from '../packages/node-core/src/repository-worktree.js'
 import { existsSync } from 'node:fs'
 import { RepositoryClient } from '../packages/node-client/src/repository.js'
 import { diffBaselines, type ChangeBaseline } from '../packages/node-core/src/repository-changes.js'
@@ -105,6 +106,215 @@ const entry = (path: string, kind: 'file' | 'directory', size: number | null = 1
   oid: null,
   size: kind === 'directory' ? null : size,
 })
+
+it('skips ref enumeration and duplicate membership reads for a change stream edit', async () => {
+  const s = await setup('ready')
+  await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const run = vi.spyOn(s.core.resources.git, 'run')
+  const before = s.core.head('catalog')
+  writeFileSync(join(s.repo, 'src', 'sample.ts'), 'export const modified = true\n')
+  await wait(() =>
+    s
+      .batches(before)
+      .some((batch) =>
+        batch.git?.status.some(
+          (row: any) => row.path === 'src/sample.ts' && row.entry?.worktree === 'M'
+        )
+      )
+  )
+  const commands = run.mock.calls.map(([, command]) => command.kind)
+  expect(commands).not.toContain('refs')
+  // The root target and its project share one Git identity check.
+  expect(commands.filter((kind) => kind === 'worktrees')).toHaveLength(
+    commands.filter((kind) => kind === 'identity').length
+  )
+})
+
+it('polls open change streams within the refresh latency budget', async () => {
+  const s = await setup('ready')
+  const intervals = vi.spyOn(globalThis, 'setInterval')
+  await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  expect(intervals.mock.calls.map(([, delay]) => delay)).toContain(200)
+})
+
+it('leaves the polling cursor alone while reconciliation is running', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const subscription = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !subscription.checking && !subscription.pending)
+  const probe = vi.spyOn(repository, 'watchNeedsReconcile')
+  subscription.checking = true
+  try {
+    subscription.run('reconciliation')
+    expect(probe).not.toHaveBeenCalled()
+  } finally {
+    subscription.checking = false
+  }
+})
+
+it.each(['filesystem', 'reconciliation'])(
+  'reconciles a named tracked edit without a tree scan via %s',
+  async (reason) => {
+    const s = await setup('ready')
+    const path = 'src/sample.ts'
+    const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+    const repository = s.core.resources.repository as any
+    const subscription = repository.subscriptions.get(lease.subscription_id)
+    await wait(() => !subscription.checking && !subscription.pending)
+    const run = vi.spyOn(s.core.resources.git, 'run')
+    const before = s.core.head('catalog')
+    writeFileSync(join(s.repo, path), 'export const modified = true\n')
+    subscription.detach()
+    subscription.monitor.changed(s.repo, path)
+    subscription.run(reason)
+    await wait(() =>
+      s
+        .batches(before)
+        .some((batch) =>
+          batch.git?.status.some((row: any) => row.path === path && row.entry?.worktree === 'M')
+        )
+    )
+    expect(run.mock.calls.map(([, command]) => command.kind)).not.toContain('tracked')
+  }
+)
+
+it.each([true, false])(
+  'uses the path found by the metadata probe with reliable=%s',
+  async (reliable) => {
+    const s = await setup('ready')
+    const path = 'src/sample.ts'
+    const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+    const repository = s.core.resources.repository as any
+    const subscription = repository.subscriptions.get(lease.subscription_id)
+    await wait(() => !subscription.checking && !subscription.pending)
+    subscription.detach()
+    subscription.monitor.reliable = reliable
+    const run = vi.spyOn(s.core.resources.git, 'run')
+    const before = s.core.head('catalog')
+    writeFileSync(join(s.repo, path), 'export const probeEdit = true\n')
+    subscription.run('reconciliation')
+    await wait(() =>
+      s
+        .batches(before)
+        .some((batch) =>
+          batch.git?.status.some((row: any) => row.path === path && row.entry?.worktree === 'M')
+        )
+    )
+    expect(run.mock.calls.map(([, command]) => command.kind)).not.toContain('tracked')
+  }
+)
+
+it('retains a quiet change stream on renewal without scheduling a full refresh', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const subscription = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !subscription.checking && !subscription.pending)
+  const renewed = await s.request('repository.v1.watch', {
+    worktree_id: s.root,
+    subscription_id: lease.subscription_id,
+    changes: lease.changes,
+  })
+  expect(renewed.refresh_required).toBe(false)
+  expect(repository.subscriptions.get(renewed.subscription_id).pending).toBeUndefined()
+})
+
+it('prepares an edit without a status scan and fences uninitialized gitlinks', async () => {
+  const s = await setup('ready')
+  const head = git(s.repo, 'rev-parse', 'HEAD')
+  git(s.repo, 'update-index', '--add', '--cacheinfo', `160000,${head},module`)
+  mkdirSync(join(s.repo, 'module'))
+  const run = vi.spyOn(s.core.resources.git, 'run')
+  const repository = s.core.resources.repository
+  await repository.prepareEdit(s.actor, s.root, 'src/new.ts')
+  await expect(repository.prepareEdit(s.actor, s.root, 'module/new.ts')).rejects.toThrow(
+    'unsafe_path'
+  )
+  expect(run.mock.calls.map(([, command]) => command.kind)).not.toContain('status')
+})
+
+it('matches full Git status after seeded edits and changes that require reconciliation', async () => {
+  const s = await setup('ready')
+  const run = (args: string[], input?: string) => {
+    const result = spawnSync(gitExecutable, args, {
+      cwd: s.repo,
+      input,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    })
+    if (result.status !== 0) throw new Error(result.stderr.toString())
+    return result.stdout
+  }
+  const expectedStatus = () =>
+    parseStatus(
+      run(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all'])
+    )
+  const path = 'src/sample.ts'
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const subscription = (s.core.resources.repository as any).subscriptions.get(lease.subscription_id)
+  let after = s.core.head('catalog')
+  const clientStatus = new Map<string, Status>()
+  const normalized = (rows: Iterable<Status>) =>
+    [...rows].sort((a, b) => a.path.localeCompare(b.path))
+  async function check(hints: string[]) {
+    for (const hint of hints) subscription.monitor.changed(s.repo, hint)
+    const expected = normalized(expectedStatus())
+    await wait(() => {
+      for (const batch of s.batches(after)) {
+        expect(batch.complete).toBe(true)
+        for (const row of batch.git?.status ?? []) {
+          if (row.entry) clientStatus.set(row.path, row.entry)
+          else clientStatus.delete(row.path)
+        }
+      }
+      after = s.core.head('catalog')
+      return JSON.stringify(normalized(clientStatus.values())) === JSON.stringify(expected)
+    })
+    expect(normalized(clientStatus.values())).toEqual(expected)
+  }
+  let seed = 0x71245f99
+  for (let i = 0; i < 10; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    const file = seed & 4 ? path : 'file'
+    const clean = file === path ? 'export {}\n' : 'before\n'
+    const sameMtime = new Date('2025-01-01T00:00:00Z')
+    writeFileSync(join(s.repo, file), 'first\n')
+    utimesSync(join(s.repo, file), sameMtime, sameMtime)
+    writeFileSync(join(s.repo, file), seed & 8 ? clean : `edit ${i}\n`)
+    utimesSync(join(s.repo, file), sameMtime, sameMtime)
+    await check(i === 5 ? [] : [file])
+  }
+  run(['switch', '-c', 'fixture-switch'])
+  subscription.monitor.changed(s.repo, '.git/HEAD')
+  await wait(() =>
+    s.batches(after).some((batch) => batch.git?.branch === 'refs/heads/fixture-switch')
+  )
+  await check([])
+
+  writeFileSync(join(s.repo, path), 'staged\n')
+  run(['add', '--', path])
+  writeFileSync(join(s.repo, path), 'both\n')
+  await check([path])
+  run(['restore', '--staged', '--worktree', '--', path])
+  run(['mv', path, 'src/intermediate.ts'])
+  run(['mv', 'src/intermediate.ts', 'src/Sample.ts'])
+  await check([path, 'src/Sample.ts'])
+  run(['restore', '--staged', '--worktree', '--', path, 'src/Sample.ts'])
+  writeFileSync(join(s.repo, 'ignored.txt'), 'hidden soon\n')
+  await check(['ignored.txt'])
+  writeFileSync(join(s.repo, '.gitignore'), 'ignored.txt\n')
+  await check(['.gitignore'])
+
+  const oid = run(['rev-parse', 'HEAD:file']).toString().trim()
+  run(
+    ['update-index', '--index-info'],
+    `0 ${'0'.repeat(oid.length)}\tfile\n100644 ${oid} 1\tfile\n100644 ${oid} 2\tfile\n`
+  )
+  await check(['file'])
+  const head = run(['rev-parse', 'HEAD']).toString().trim()
+  run(['update-index', '--add', '--cacheinfo', `160000,${head},module`])
+  await check(['module'])
+}, 120_000)
 
 function fakeNativeWatch() {
   vi.mocked(watch).mockImplementation((...args) => {

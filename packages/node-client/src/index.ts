@@ -65,6 +65,8 @@ import {
   SessionCommandsSchema,
   commandText,
 } from '@abele/node-protocol'
+import { HostClient, negotiatedHost, type HostDescription } from './host.js'
+export * from './host.js'
 import { NodePathClient } from './node-path.js'
 export * from './node-path.js'
 import { RepositoryClient } from './repository.js'
@@ -192,6 +194,17 @@ export class NodeClient {
   readonly chat = new ChatClient((method, params, operation) => {
     if (!this.channel) return Promise.reject(new ChannelError('disconnected'))
     return this.channel.request(method, params, operation)
+  })
+  private negotiatedHostDescription?: HostDescription
+  /** Last negotiated description, including while temporarily disconnected. */
+  get hostDescription() {
+    return this.negotiatedHostDescription
+  }
+  readonly host = new HostClient((method, params) => {
+    if (!this.channel) return Promise.reject(new ChannelError('disconnected'))
+    if (!this.hostDescription)
+      return Promise.reject(new ChannelError('unsupported_method', 'Update the node'))
+    return this.request(method, params)
   })
   readonly nodePath = new NodePathClient(
     (method, params) => this.request(method, params),
@@ -353,6 +366,7 @@ export class NodeClient {
       throw new ChannelError('node_identity_mismatch')
     this.target.expected_node_id = channel.welcome.node_id
     const requests = new RequestChannel(channel)
+    this.negotiatedHostDescription = negotiatedHost(channel.welcome)
     this.channel = requests
     this.streams.reset()
     this.subscriptions.clear()
@@ -1143,3 +1157,5 @@ export class NodeClient {
     })
   }
 }
+
+export { windowsDiscovery } from './windows-discovery.js'

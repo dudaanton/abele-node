@@ -2,11 +2,16 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import * as fs from 'node:fs'
+import * as net from 'node:net'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BrowserRecordTransport, RequestChannel } from '@abele/channel-client'
 import { MemoryClientStore, NodeClient, PairedWssConnector } from '@abele/node-client'
+import { LocalDiscovery, windowsDiscovery } from '@abele/node-client'
 import WebSocket from 'ws'
 
 const root = process.argv[2]
@@ -55,6 +60,83 @@ const client = new NodeClient(target, new MemoryClientStore(), connector)
 let commands
 try {
   await client.connect()
+  const discovery = new LocalDiscovery(true, () => ({
+    fs,
+    net,
+    os,
+    path,
+    process,
+    windows: windowsDiscovery(
+      join(root, 'state'),
+      join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      execFileSync
+    ),
+  }))
+  const found = discovery.discover()
+  assert.equal(found?.nodeId, status.node_id)
+  const registration = await discovery.connect(found, 'Windows local smoke', {
+    async add(_name, endpoint, token, expectedNodeId) {
+      return { endpoint, token, expectedNodeId }
+    },
+  })
+  const local = new NodeClient(
+    {
+      profile: 'local-token-v1',
+      url: registration.endpoint,
+      token: registration.token,
+      expected_node_id: registration.expectedNodeId,
+    },
+    new MemoryClientStore()
+  )
+  try {
+    await local.connect()
+    assert.equal(local.hostDescription?.os, 'win32')
+    const cwd = join(root, 'unregistered folder')
+    mkdirSync(cwd)
+    writeFileSync(join(cwd, 'host.txt'), 'before')
+    const common = { cwd, chat_id: 'host-smoke' }
+    assert.equal((await local.host.read({ ...common, path: 'host.txt' })).text, 'before')
+    await local.host.edit({
+      ...common,
+      path: 'host.txt',
+      op_id: randomUUID(),
+      old_text: 'before',
+      new_text: 'host needle',
+    })
+    assert.ok((await local.host.search({ ...common, query: 'host needle' })).hits.length)
+    const result = await local.host.run({
+      ...common,
+      op_id: randomUUID(),
+      command: "Write-Output 'host smoke'",
+    })
+    assert.equal(result.exit_code, 0)
+    const running = await local.host.run({
+      ...common,
+      op_id: randomUUID(),
+      background: true,
+      command:
+        "$child = Start-Process powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru; Write-Output $child.Id; $child.WaitForExit()",
+    })
+    const ref = { chat_id: common.chat_id, run_id: running.run_id }
+    let childPid
+    const deadline = Date.now() + 15000
+    while (!childPid && Date.now() < deadline) {
+      const current = await local.host.status({ ...ref, wait_ms: 500 })
+      assert.equal(current.state, 'running')
+      childPid = Number(current.stdout.trim())
+    }
+    assert.ok(childPid > 0, 'Host child PID arrived through live output')
+    await local.host.cancel(ref)
+    while (Date.now() < deadline) {
+      const current = await local.host.status({ ...ref, wait_ms: 500 })
+      if (current.state === 'cancelled') break
+    }
+    assert.equal((await local.host.status(ref)).state, 'cancelled')
+    assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' })
+  } finally {
+    await local.disconnect()
+  }
+
   const repo = join(root, 'example repository')
   mkdirSync(repo)
   const git = (...args) => execFileSync('git.exe', args, { cwd: repo, timeout: 10000 })

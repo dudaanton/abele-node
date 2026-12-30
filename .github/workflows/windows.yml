@@ -25,7 +25,7 @@ jobs:
       # Keep provider/debugger/LSP fixtures, POSIX installers, Unix socket discovery,
       # signal/process-group tests and shell-script fixtures on the existing POSIX jobs.
       # The installed smoke below covers Windows control, Git, files and command execution.
-      - run: npx --no-install vitest run tests/windows-platform.test.ts tests/pairing.test.ts tests/paired-security.test.ts --maxWorkers=2
+      - run: npx --no-install vitest run tests/host-v1-contract.test.ts tests/host-v1-shell.test.ts tests/windows-platform.test.ts tests/windows-discovery.test.ts tests/pairing.test.ts tests/paired-security.test.ts --maxWorkers=2
       - run: npm run package:release
       - run: ./scripts/windows-smoke.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

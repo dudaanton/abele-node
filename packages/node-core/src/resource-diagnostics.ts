@@ -3,7 +3,7 @@ import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { NodeCore } from './index.js'
 
-/** Local owner control only. No command lines, environment, paths or source text. */
+/** Local owner control only. Git timings include the repository path. */
 export async function resourceDiagnostics(core: NodeCore) {
   const lsp = core.resources.lsp.resourceStats()
   const watchers = core.resources.watchers.resourceStats()
@@ -106,6 +106,7 @@ export async function resourceDiagnostics(core: NodeCore) {
     watchers,
     commands,
     repository: core.resources.repository.resourceStats(),
+    slow_git_reads: core.resources.git.slowReads(),
     sqlite: { bytes: fileSize('node.sqlite'), wal_bytes: fileSize('node.sqlite-wal') },
   }
 }

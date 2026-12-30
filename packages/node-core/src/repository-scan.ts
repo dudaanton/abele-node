@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { ChannelError } from '@abele/channel-protocol'
 import { decodeGit, type GitRunner } from './git.js'
 import {
@@ -9,14 +10,18 @@ import {
   existingEntry,
   headCommit,
   indexEntries,
-  metadata,
   parseStatus,
   safePath,
   type Status,
   type Target,
   type TreeEntry,
 } from './repository-worktree.js'
-import { pathMetadata, sourceMetadata, type WorktreeMonitor } from './worktree-monitor.js'
+import {
+  pathMetadata,
+  sourceMetadata,
+  statMetadata,
+  type WorktreeMonitor,
+} from './worktree-monitor.js'
 
 export interface WorkingSnapshot {
   scope?: string
@@ -257,14 +262,17 @@ export async function scanWorktree(
   }
   stamps.set('', pathMetadata(target.path))
   const submodules = [...paths].filter(([, d]) => d.kind === 'submodule').map(([path]) => path)
+  let scanned = 0
   for (const [path, data] of paths) {
+    // Let queued edits, commands and channel heartbeats run during a cold capture.
+    if (++scanned % 512 === 0) await setImmediate()
     if (submodules.some((parent) => path.startsWith(parent + '/'))) continue
     try {
       const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
       checkedPath(target, parent)
       const full = join(target.path, path),
         s = lstatSync(full)
-      stamps.set(path, metadata(full))
+      stamps.set(path, statMetadata(s))
       let directory = ''
       for (const part of parent.split('/').filter(Boolean)) {
         directory = directory ? directory + '/' + part : part
