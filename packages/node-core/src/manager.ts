@@ -17,7 +17,13 @@ import { canonical } from './canonical.js'
 import type { ResolvedExecutionTarget } from './execution-targets.js'
 import { wireFingerprint } from './filesystem-identity.js'
 
-import { commandGroupAlive, killCommandGroup } from './host-process.js'
+import {
+  commandGroupAlive,
+  commandGroupEnded,
+  killCommandGroup,
+  trackCommandDescendants,
+  windowsTicks,
+} from './host-process.js'
 
 import { hostGitOutput } from './host-git-output.js'
 import type { HostRuns } from './host-runs.js'
@@ -741,6 +747,7 @@ export class ManagerService {
     if (!allowed) return
     let stopped: string | undefined
     let child: ChildProcess | undefined
+    let windowsCancellation: Promise<void> | undefined
     let haltGit: (() => void) | undefined
     let live: ReturnType<HostRuns['external']> | undefined
     const stop = (reason: string) => {
@@ -749,7 +756,10 @@ export class ManagerService {
         if (reason === 'cancelled') this.cancellations++
       }
       stopped = reason
-      if (child) void killCommandGroup(child)
+      if (child) {
+        if (isWindows) windowsCancellation ??= killCommandGroup(child)
+        else void killCommandGroup(child)
+      }
       haltGit?.()
     }
     const done = Promise.resolve().then(async () => {
@@ -840,6 +850,7 @@ export class ManagerService {
             : 'failed'
         run.reason = stopped ?? (error instanceof ChannelError ? error.code : 'execution_failed')
       } finally {
+        await windowsCancellation
         try {
           if (!this.closed) {
             this.core.resources.targets.settle(run.session_id, run.run_id)
@@ -882,6 +893,7 @@ export class ManagerService {
     )
     Object.assign(env, p.env)
     const [executable, ...args] = p.argv ?? commandShell(p.command!)
+    const launchTicks = windowsTicks()
     const child = spawn(executable!, args, {
       cwd: run.cwd,
       env,
@@ -889,6 +901,7 @@ export class ManagerService {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    if (isWindows) trackCommandDescendants(child, launchTicks)
     started(child)
     const cap = p.output_bytes ?? 16384
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
@@ -945,11 +958,17 @@ export class ManagerService {
             ended === undefined &&
             !stopped() &&
             !zombies &&
-            (isWindows ? !exited : commandGroupAlive(child.pid!))
+            (isWindows ? !zombies : commandGroupAlive(child.pid!))
           ) {
             if (exited && !looking) {
               looking = true
-              void look(processSnapshots.next()).then(() => (looking = false))
+              if (isWindows) {
+                void commandGroupEnded(child.pid!, child).then((done) => {
+                  zombies = done
+                  looking = false
+                  if (done) settle()
+                })
+              } else void look(processSnapshots.next()).then(() => (looking = false))
             }
             return
           }

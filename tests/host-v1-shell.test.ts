@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { hostShellArgs } from '../packages/node-core/src/host-shell.js'
+import { hostShellArgs, windowsHostEnvironment } from '../packages/node-core/src/host-shell.js'
 
 it('passes Windows shell text as a single UTF-16LE PowerShell argument', () => {
   const command =
@@ -17,4 +17,18 @@ it('passes Windows shell text as a single UTF-16LE PowerShell argument', () => {
     "$ProgressPreference = 'SilentlyContinue'; " + command
   )
   expect(hostShellArgs(command, 'linux')).toEqual(['-c', command])
+})
+
+it('passes the user PATH and Windows runtime variables without daemon secrets', () => {
+  expect(
+    windowsHostEnvironment({
+      Path: 'user-path',
+      SystemRoot: 'windows',
+      TEMP: 'temp',
+      LANG: 'en',
+      ABELE_TOKEN: 'secret',
+      OPENAI_API_KEY: 'secret',
+      NODE_OPTIONS: 'injection',
+    })
+  ).toEqual({ PATH: 'user-path', SYSTEMROOT: 'windows', TEMP: 'temp', LANG: 'en' })
 })

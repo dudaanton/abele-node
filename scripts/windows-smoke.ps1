@@ -108,6 +108,42 @@ try {
         $failures.Add("$step ($($elapsed.ElapsedMilliseconds) ms): $_")
         Write-Host "FAIL $($failures[$failures.Count - 1])"
     }
+    $step = 'in-place update and rollback'
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    Write-Host "START $step"
+    try {
+        $beforeUpdate = & $command status --json | ConvertFrom-Json
+        $afterUpdate = & $installer -Prefix $prefix -Archive $archive[0].FullName
+        if (!$afterUpdate.running -or $beforeUpdate.node_id -ne $afterUpdate.node_id) {
+            throw 'Update lost node identity'
+        }
+        if (!(& $command service status --json | ConvertFrom-Json).enabled) { throw 'Update lost logon task' }
+
+        $broken = Join-Path $root 'broken'
+        $brokenCli = Join-Path $broken 'packages/node-daemon/dist'
+        New-Item -ItemType Directory -Path $brokenCli -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $brokenCli 'cli.js'), 'process.exit(process.argv.includes("--help") ? 0 : 1)')
+        $brokenArchive = Join-Path $root 'abele-node-0.0.0-win32-x64.tar.gz'
+        & tar.exe -czf $brokenArchive -C $broken .
+        if ($LASTEXITCODE -ne 0) { throw 'Broken archive fixture failed' }
+        $checksum = Join-Path $root 'broken-checksum.txt'
+        [IO.File]::WriteAllText($checksum, (Get-FileHash -LiteralPath $brokenArchive -Algorithm SHA256).Hash +
+            '  ' + (Split-Path -Leaf $brokenArchive))
+        $rejected = $false
+        try {
+            & $installer -Prefix $prefix -Archive $brokenArchive -ChecksumFile $checksum | Out-Null
+        } catch {
+            $rejected = $true
+        }
+        if (!$rejected) { throw 'Broken deployment was accepted' }
+        $rolledBack = & $command status --json | ConvertFrom-Json
+        if (!$rolledBack.running -or $rolledBack.node_id -ne $beforeUpdate.node_id -or
+            $rolledBack.pid -eq $afterUpdate.pid) { throw 'Previous runtime was not restarted' }
+        Write-Host "PASS $step ($($elapsed.ElapsedMilliseconds) ms)"
+    } catch {
+        $failures.Add("$step ($($elapsed.ElapsedMilliseconds) ms): $_")
+        Write-Host "FAIL $($failures[$failures.Count - 1])"
+    }
     $step = 'uninstall'
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "START $step"

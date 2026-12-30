@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { protectWindowsState } from './windows-state.js'
 import {
   retainServiceArguments,
   validateServiceFlags,
@@ -187,13 +188,13 @@ async function main() {
    */
   const loadPairedConfig = (report = false): PairedListenerConfig | undefined => {
     if (!pairedLoaded) {
-      if (explicitPairedConfig)
-        pairedLoaded = {
-          value: PairedListenerSchema.parse(
-            JSON.parse(readFileSync(resolve(explicitPairedConfig), 'utf8'))
-          ),
-        }
-      else if (recordedPaired) {
+      if (explicitPairedConfig) {
+        if (isWindows && args[0] === 'start')
+          protectWindowsState(state, resolve(explicitPairedConfig))
+        const parsed = PairedListenerSchema.safeParse(readPairedJson(resolve(explicitPairedConfig)))
+        if (!parsed.success) throw new Error('Invalid paired configuration file')
+        pairedLoaded = { value: parsed.data }
+      } else if (recordedPaired) {
         try {
           pairedLoaded = { value: protectedPairedConfig(recordedPaired).config }
         } catch (error) {
@@ -438,7 +439,7 @@ async function main() {
       console.log(version)
       return
     case 'update': {
-      if (isWindows) throw new Error('use_install_ps1_to_update_on_windows')
+      if (isWindows) throw new Error('Run install.ps1 with the existing -Prefix to update in place')
       const runtime = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
       let inline = false
       const report = await update(runtime, args.slice(1), (progress) => {
@@ -1148,3 +1149,11 @@ void main().catch((error) => {
   console.error(json ? errorMessage(error) : humanError(error))
   process.exitCode = 1
 })
+
+function readPairedJson(file: string): unknown {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    throw new Error('Invalid paired configuration file')
+  }
+}

@@ -149,17 +149,29 @@ await step('local discovery, host files and commands', async () => {
         op_id: randomUUID(),
         background: true,
         command:
-          "$child = Start-Process powershell.exe -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-OutputFormat','Text','-Command','[Threading.Thread]::Sleep(60000)' -PassThru; Write-Output $child.Id; $child.WaitForExit()",
+          "$child = Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-OutputFormat','Text','-Command','[Threading.Thread]::Sleep(60000)' -PassThru; Write-Output $child.Id; Write-Output $PID; exit 0",
       })
       const ref = { chat_id: common.chat_id, run_id: running.run_id }
-      let childPid
+      let childPid, leaderPid
       const deadline = Date.now() + 45000
-      while (!childPid && Date.now() < deadline) {
+      while ((!childPid || !leaderPid) && Date.now() < deadline) {
         const current = await local.host.status({ ...ref, wait_ms: 500 })
         assert.equal(current.state, 'running')
-        childPid = Number(current.stdout.trim())
+        ;[childPid, leaderPid] = current.stdout.trim().split(/\s+/).map(Number)
       }
       assert.ok(childPid > 0, 'Host child PID arrived through live output')
+      assert.ok(leaderPid > 0, 'Host leader PID arrived')
+      for (;;) {
+        try {
+          process.kill(leaderPid, 0)
+          if (Date.now() >= deadline) throw new Error('Host leader did not exit')
+          await delay(100)
+        } catch (error) {
+          if (error.code === 'ESRCH') break
+          throw error
+        }
+      }
+      assert.equal((await local.host.status(ref)).state, 'running')
       await local.host.cancel(ref)
       while (Date.now() < deadline) {
         const current = await local.host.status({ ...ref, wait_ms: 500 })

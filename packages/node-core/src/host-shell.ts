@@ -14,6 +14,18 @@ function configuredShell() {
   return shell && /^\/(?:[^/]+\/)*(?:bash|zsh)$/.test(shell) ? shell : '/bin/sh'
 }
 
+const MINIMAL_ENV = /^(HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_[A-Z_]+|SSH_AUTH_SOCK)$/i
+const WINDOWS_ENV =
+  /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|SYSTEMDRIVE|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|TEMP|TMP)$/i
+
+export function windowsHostEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(environment)
+      .filter(([name]) => MINIMAL_ENV.test(name) || WINDOWS_ENV.test(name))
+      .map(([name, value]) => [name.toUpperCase(), value])
+  )
+}
+
 export class HostShell {
   readonly executable = configuredShell()
   private cached?: { at: number; environment: NodeJS.ProcessEnv }
@@ -36,9 +48,7 @@ export class HostShell {
 
   private minimalEnvironment(): NodeJS.ProcessEnv {
     const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) =>
-        /^(HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_[A-Z_]+|SSH_AUTH_SOCK)$/i.test(key)
-      )
+      Object.entries(process.env).filter(([key]) => MINIMAL_ENV.test(key))
     )
     env.PATH =
       process.platform === 'win32'
@@ -80,7 +90,7 @@ export class HostShell {
   }
 
   environment() {
-    if (process.platform === 'win32') return Promise.resolve({ ...process.env })
+    if (process.platform === 'win32') return Promise.resolve(windowsHostEnvironment(process.env))
     if (this.cached && Date.now() - this.cached.at < ENV_AGE_MS)
       return Promise.resolve(this.cached.environment)
     return (this.loading ??= this.capture()

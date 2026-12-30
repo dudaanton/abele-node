@@ -1,3 +1,4 @@
+import { protectWindowsState } from './windows-state.js'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import './warnings.js'
 import Fastify from 'fastify'
@@ -122,6 +123,7 @@ function createLock(path: string, record: object) {
 }
 export function takeLock(dir: string): () => void {
   dir = canonicalStateDir(dir)
+  protectWindowsState(dir)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const path = join(dir, 'daemon.lock')

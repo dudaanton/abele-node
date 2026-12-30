@@ -5,7 +5,12 @@ import type { HostParams, HostRun } from '@abele/node-protocol'
 import type { NodeCore } from './index.js'
 import { hostPaths } from './host-files.js'
 import { HostShell } from './host-shell.js'
-import { commandGroupEnded, killCommandGroup, trackCommandDescendants } from './host-process.js'
+import {
+  commandGroupEnded,
+  killCommandGroup,
+  trackCommandDescendants,
+  windowsTicks,
+} from './host-process.js'
 
 type Params = HostParams<'host.v1.run'>
 type RunRow = Pick<HostRun, 'cwd' | 'run_id' | 'state' | 'exit_code' | 'signal' | 'reason'>
@@ -243,6 +248,7 @@ export class HostRuns {
         check()
         const warning = this.shell.takeWarning()
         if (warning) publish('stderr', warning)
+        const launchTicks = windowsTicks()
         const running = spawn(this.shell.executable, this.shell.args(p.command), {
           cwd: row.cwd,
           env,
@@ -251,7 +257,7 @@ export class HostRuns {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         child = running
-        descendants = trackCommandDescendants(running)
+        descendants = trackCommandDescendants(running, launchTicks)
         for (const stream of ['stdout', 'stderr'] as const)
           running[stream].on('data', (data: Buffer) =>
             publish(stream, decoders[stream].write(data))
@@ -272,7 +278,7 @@ export class HostRuns {
             resolve()
           }
           const inspect = async () => {
-            if (reason || !running.pid || (await commandGroupEnded(running.pid))) {
+            if (reason || !running.pid || (await commandGroupEnded(running.pid, running))) {
               groupEnded = true
               if (!pipesClosed)
                 drain = setTimeout(() => {
@@ -280,7 +286,7 @@ export class HostRuns {
                   running.stderr.destroy()
                 }, 1000)
               complete()
-            } else poll = setTimeout(() => void inspect(), 50)
+            } else poll = setTimeout(() => void inspect(), process.platform === 'win32' ? 500 : 50)
           }
           running.once('spawn', () => started())
           running.once('error', (error) => {

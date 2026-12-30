@@ -36,32 +36,59 @@ async function windowsInventory(): Promise<WindowsProcess[]> {
   return Array.isArray(rows) ? rows : [rows]
 }
 
-async function killWindowsGroup(child: ChildProcess, pid: number) {
-  if (child.exitCode !== null || child.signalCode !== null) return
-  const rows = await windowsInventory().catch(() => [])
-  if (child.exitCode !== null || child.signalCode !== null) return
-  const tree = rows.filter((row) => row.ProcessId === pid)
+const windowsStarted = new WeakMap<ChildProcess, bigint>()
+const windowsExited = new WeakMap<ChildProcess, bigint>()
+const windowsRemembered = new WeakMap<ChildProcess, Map<number, WindowsProcess>>()
+export function windowsTicks() {
+  return BigInt(Date.now()) * 10000n + 621355968000000000n
+}
+
+function windowsTree(rows: WindowsProcess[], pid: number, lower: bigint, upper?: bigint) {
+  const members: WindowsProcess[] = []
+  const parents = [{ pid, since: lower, before: upper }]
   const seen = new Set([pid])
-  for (const parent of tree) {
+  for (const parent of parents) {
     for (const row of rows) {
-      if (
-        row.ParentProcessId !== parent.ProcessId ||
-        seen.has(row.ProcessId) ||
-        !row.Start ||
-        !parent.Start ||
-        row.Start < parent.Start
-      )
+      if (row.ParentProcessId !== parent.pid || seen.has(row.ProcessId) || !/^\d+$/.test(row.Start))
         continue
+      const start = BigInt(row.Start)
+      if (start < parent.since || (parent.before !== undefined && start >= parent.before)) continue
       seen.add(row.ProcessId)
-      tree.push(row)
+      members.push(row)
+      parents.push({ pid: row.ProcessId, since: start, before: undefined })
     }
   }
+  return members
+}
+
+async function windowsMembers(child: ChildProcess) {
+  const pid = child.pid
+  if (!pid) return []
+  const lower = windowsStarted.get(child)
+  if (lower === undefined) return []
+  const rows = await windowsInventory()
+  const leader = rows.find((row) => row.ProcessId === pid && /^\d+$/.test(row.Start))
+  const remembered = windowsRemembered.get(child)!
+  const exited = windowsExited.get(child)
+  const upper = exited && leader && BigInt(leader.Start) < exited ? BigInt(leader.Start) : exited
+  for (const row of windowsTree(rows, pid, lower, upper)) remembered.set(row.ProcessId, row)
+  const current = new Map(rows.map((row) => [row.ProcessId, row.Start]))
+  for (const member of [...remembered.values()]) {
+    if (current.get(member.ProcessId) !== member.Start) continue
+    for (const row of windowsTree(rows, member.ProcessId, BigInt(member.Start)))
+      remembered.set(row.ProcessId, row)
+  }
+  return [...remembered.values()].filter((row) => current.get(row.ProcessId) === row.Start)
+}
+
+async function killWindowsGroup(child: ChildProcess) {
+  const tree = await windowsMembers(child).catch(() => [])
   signalCommandGroup(child)
-  if (tree.length <= 1) return
+  if (!tree.length) return
   const current = new Map(
     (await windowsInventory().catch(() => [])).map((row) => [row.ProcessId, row.Start])
   )
-  for (const row of tree.slice(1))
+  for (const row of tree)
     if (current.get(row.ProcessId) === row.Start) signalProcessTree(row.ProcessId, 'SIGKILL')
 }
 
@@ -69,10 +96,14 @@ type CommandDescendant = ReturnType<
   Awaited<ReturnType<typeof processSnapshots.fresh>>['descendants']
 >[number]
 
-export function trackCommandDescendants(child: ChildProcess) {
+export function trackCommandDescendants(child: ChildProcess, launchTicks = windowsTicks()) {
   const members = new Map<number, CommandDescendant>()
   const alive = () => child.exitCode === null && child.signalCode === null
-  if (process.platform !== 'win32')
+  if (isWindows) {
+    windowsStarted.set(child, launchTicks)
+    windowsRemembered.set(child, new Map())
+    child.once('exit', () => windowsExited.set(child, windowsTicks()))
+  } else
     void (async () => {
       while (alive()) {
         try {
@@ -94,7 +125,7 @@ export async function killCommandGroup(
 ) {
   if (!child.pid) return
   const pid = child.pid
-  if (isWindows) return killWindowsGroup(child, pid)
+  if (isWindows) return killWindowsGroup(child)
   const escaped = new Map(remembered)
   if (process.platform !== 'win32' && child.exitCode === null && child.signalCode === null) {
     try {
@@ -146,8 +177,9 @@ function signalCommandGroup(child: ChildProcess) {
 }
 
 /** A child may exit while its descendants still hold pipes or do work. */
-export async function commandGroupEnded(pid: number) {
-  if (process.platform === 'win32' || !commandGroupAlive(pid)) return true
+export async function commandGroupEnded(pid: number, child?: ChildProcess) {
+  if (isWindows) return !child || (await windowsMembers(child).catch(() => null))?.length === 0
+  if (!commandGroupAlive(pid)) return true
   try {
     return (await processSnapshots.next()).onlyZombies(pid)
   } catch {
