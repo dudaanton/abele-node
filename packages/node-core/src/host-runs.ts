@@ -106,6 +106,13 @@ export class HostRuns {
     if (saved.finished !== null && Date.now() - saved.finished >= RETENTION)
       throw new ChannelError('expired', 'Run output has expired')
     const row = JSON.parse(saved.body) as RunRow
+    // The leader can exit while the group is still running. Its exit metadata
+    // is live until final settlement writes the durable row.
+    const active = this.active.get(this.key(chat, id))
+    if (active && saved.finished === null) {
+      row.exit_code = active.row.exit_code
+      row.signal = active.row.signal
+    }
     const output = { stdout: '', stderr: '' }
     const chunks: HostRun['chunks'] = []
     let encoded = 0
@@ -297,6 +304,7 @@ export class HostRuns {
           running.once('exit', (code, signal) => {
             row.exit_code = code
             row.signal = signal
+            for (const wake of live.wake) wake()
             void inspect()
           })
           running.once('close', () => {

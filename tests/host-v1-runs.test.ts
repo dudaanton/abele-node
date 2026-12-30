@@ -56,6 +56,28 @@ it.skipIf(process.platform === 'win32')(
 )
 
 it.skipIf(process.platform === 'win32')(
+  'reports the leader exit while its process group is still running',
+  async () => {
+    vi.stubEnv('SHELL', '/bin/bash')
+    const { call, cwd } = fixture()
+    const run_id = 'leader-exit'
+    await call('run', {
+      cwd,
+      op_id: run_id,
+      command: 'sleep 40 </dev/null >/dev/null 2>&1 & exit 7',
+      background: true,
+    })
+    try {
+      await expect
+        .poll(() => call('status', { run_id }), { timeout: 5000 })
+        .toMatchObject({ state: 'running', exit_code: 7 })
+    } finally {
+      expect(await call('cancel', { run_id })).toMatchObject({ state: 'cancelled', exit_code: 7 })
+    }
+  }
+)
+
+it.skipIf(process.platform === 'win32')(
   'times out a foreground command and preserves stderr',
   async () => {
     const { call, cwd } = fixture()
