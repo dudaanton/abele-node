@@ -134,7 +134,7 @@ it('fetches a remote, reports what moved and the new ahead/behind, and prunes on
   // Choosing a remote.
   await expect(
     s.request('repository.v1.git.fetch', { ...params, remote: '--upload-pack=x' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   expect(await s.request('repository.v1.git.fetch', { ...params, remote: 'nope' })).toMatchObject({
     state: 'failed',
     code: 'no_remote',
@@ -176,7 +176,7 @@ it('force-pushes a rebased branch only over the remote commit the client saw', a
       expected_head: rewritten,
       force_with_lease: 'origin/topic',
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   const forced = await s.request('repository.v1.git.push', {
     worktree_id: s.root,
     expected_head: rewritten,
@@ -225,7 +225,7 @@ it('creates a branch at a commit with a name git accepts, and switches a clean w
   for (const name of ['a..b', 'x.lock', 'with space', 'end/', 'HEAD', '@', 'a@{1}', 'q?'])
     expect(await create({ name })).toMatchObject({ state: 'failed', code: 'invalid_branch_name' })
   for (const name of ['-f', '', 'a\0b'])
-    await expect(create({ name })).rejects.toThrow('invalid_params')
+    await expect(create({ name })).rejects.toMatchObject({ code: 'invalid_params' })
   expect(await create({ name: 'trunk' })).toMatchObject({ state: 'failed', code: 'branch_exists' })
   expect(await create({ name: 'n', start_point: 'f'.repeat(40) })).toMatchObject({
     state: 'failed',
@@ -246,7 +246,9 @@ it('creates a branch at a commit with a name git accepts, and switches a clean w
   // Inside an existing branch's name: git refuses the ref, the node says it exists.
   expect(await create({ name: 'feature/one/sub' })).toMatchObject({ code: 'branch_exists' })
   // Switching needs the head the user saw and a worktree without tracked changes.
-  await expect(create({ name: 'two', switch: true })).rejects.toThrow('invalid_params')
+  await expect(create({ name: 'two', switch: true })).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
   await expect(create({ name: 'two', switch: true, expected_head: initial })).rejects.toThrow(
     'stale_revision'
   )

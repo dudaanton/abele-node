@@ -667,7 +667,8 @@ export class RepositoryGitService {
       () => {
         cancelled = true
         halt?.()
-      }
+      },
+      true
     )
     let r: OwnerGitResult
     try {

@@ -144,7 +144,7 @@ for (const repository of [false, true]) {
         },
         'malformed'
       )
-    ).toThrow('invalid_params')
+    ).toThrow(expect.objectContaining({ code: 'invalid_params' }))
     s.core.tick()
     await s.send()
     s.core.tick()

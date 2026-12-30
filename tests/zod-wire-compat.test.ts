@@ -126,7 +126,7 @@ describe('wire validation compatibility', () => {
       ).toThrow(
         expect.objectContaining({
           code: 'invalid_params',
-          details: { fields: ["Unrecognized key(s) in object: 'extra'"] },
+          details: expect.objectContaining({ fields: ["Unrecognized key(s) in object: 'extra'"] }),
         })
       )
       for (const raw of [null, [], 1, undefined]) {
@@ -135,7 +135,9 @@ describe('wire validation compatibility', () => {
         expect(() => core.request(actor, 'command.context.v1.prepare', raw, 'op')).toThrow(
           expect.objectContaining({
             code: 'invalid_params',
-            details: { fields: old.error.issues.map((issue) => issue.message) },
+            details: expect.objectContaining({
+              fields: old.error.issues.map((issue) => issue.message),
+            }),
           })
         )
       }

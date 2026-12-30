@@ -62,7 +62,7 @@ it('advertises a read-only bounded tail with a 200 line default', async () => {
     { since: 'invalid' },
     { level: 'debug' },
   ])
-    await expect(f.tail(params)).rejects.toThrow('invalid_params')
+    await expect(f.tail(params)).rejects.toMatchObject({ code: 'invalid_params' })
 })
 it('parses JSON and plain timestamps/levels, merges streams and filters before tailing', async () => {
   const f = fixture()

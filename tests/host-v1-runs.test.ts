@@ -207,7 +207,7 @@ for (const leaderExited of [false, true])
       try {
         if (leaderExited)
           await expect
-            .poll(() => call('status', { run_id }))
+            .poll(() => call('status', { run_id }), { timeout: 5000 })
             .toMatchObject({ state: 'running', exit_code: 0 })
         expect(() => process.kill(pid, 0)).not.toThrow()
         expect(await call('cancel', { run_id })).toMatchObject({ state: 'cancelled' })

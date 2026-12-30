@@ -156,7 +156,7 @@ it('bounds directory manifests and refuses Git metadata and occupied destination
       directory: true,
       expected_content_id: seen.content_id,
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
 })
 it('never replays an interrupted directory deletion and retains its complete recovery manifest', async () => {
   const s = await setup()
@@ -800,10 +800,12 @@ it('rejects symlinks, metadata, traversal, binary and excessive writes before mu
   symlinkSync(join(s.repo, 'sample.txt'), join(s.repo, 'link'))
   for (const path of ['link', '../sample.txt', '.git/config'])
     await expect(s.save(path, { ...s.params, path })).rejects.toThrow()
-  await expect(s.save('binary', { ...s.params, text: '\0' })).rejects.toThrow('invalid_params')
-  await expect(s.save('huge', { ...s.params, text: 'x'.repeat(32769) })).rejects.toThrow(
-    'invalid_params'
-  )
+  await expect(s.save('binary', { ...s.params, text: '\0' })).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
+  await expect(s.save('huge', { ...s.params, text: 'x'.repeat(32769) })).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
   s.core.revokeToken(s.actor.installation_id)
   await expect(s.save()).rejects.toThrow('unauthorized')
   expect(readFileSync(join(s.repo, 'sample.txt'), 'utf8')).toBe('before')

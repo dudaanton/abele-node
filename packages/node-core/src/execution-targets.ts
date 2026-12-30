@@ -261,8 +261,11 @@ export class ExecutionTargetService {
   }
   checkSession(session: string) {
     const current = this.r.core.session(session)
-    if (current.workspace_id && this.r.workspaces.get(current.workspace_id).state !== 'ready')
-      throw new ChannelError('resource_busy')
+    if (current.workspace_id) {
+      const workspace = this.r.workspaces.get(current.workspace_id)
+      if (workspace.state !== 'ready')
+        throw new ChannelError('resource_busy', 'workspace record is not ready: ' + workspace.state)
+    }
     const binding = this.bound(session)
     if (binding) {
       this.check(binding)

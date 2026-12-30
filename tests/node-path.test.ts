@@ -93,9 +93,9 @@ it('lists directories with bounded owner handles, creates one child idempotently
   const created = await s.request('filesystem.v1.mkdir', params, 'mkdir-one')
   expect(created.path).toBe(join(s.folder, 'new'))
   expect(await s.request('filesystem.v1.mkdir', params, 'mkdir-one')).toEqual(created)
-  await expect(s.request('filesystem.v1.mkdir', { ...params, name: '../escape' })).rejects.toThrow(
-    'invalid_params'
-  )
+  await expect(
+    s.request('filesystem.v1.mkdir', { ...params, name: '../escape' })
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   const other = s.core.authority.authenticate(s.core.createToken('other').token)
   await expect(
     Promise.resolve().then(() =>
@@ -323,7 +323,7 @@ it('persists installation-specific selection without granting external read acce
       worktree_id: entries[0].worktree_id,
       listed: false,
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   await s.request('project.worktree_selection', {
     project_id: project.project_id,
     worktree_id: external.worktree_id,
@@ -422,7 +422,8 @@ it('streams numbered plain folder batches to a watcher that asks for them', asyn
 }, 30000)
 
 it('keeps sending plain folder batches while a lease is renewed', async () => {
-  const s = setup()
+  // Inject the filesystem hint so this lease race is independent of native watcher availability.
+  const s = setup(true)
   const project = await s.request('project.register', { path: s.folder, trust: 'untrusted' })
   const workspace = (await s.request('workspace.list', { project_id: project.project_id }))[0]
   const lease = await s.request('workspace.watch', {
@@ -452,6 +453,7 @@ it('keeps sending plain folder batches while a lease is renewed', async () => {
   })
   await expect.poll(() => reached, { timeout: 20000 }).toBe(true)
   writeFileSync(join(s.folder, 'during'), 'x')
+  for (const handle of s.handles) handle.emit('change', 'rename', 'during')
   await expect.poll(() => batches(before).length, { timeout: 20000 }).toBeGreaterThan(0)
   held()
   const renewed = await renewing

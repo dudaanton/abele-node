@@ -140,7 +140,7 @@ it('stages and unstages paths and everything, with literal option-like names and
         expected_head: head,
         paths: [path],
       })
-    ).rejects.toThrow('invalid_params')
+    ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(
     s.request('repository.v1.git.stage', {
       worktree_id: s.root,
@@ -148,7 +148,7 @@ it('stages and unstages paths and everything, with literal option-like names and
       paths: ['sample'],
       all: true,
     })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(
     s.request('repository.v1.git.stage', { worktree_id: s.root, expected_head: head }, '')
   ).rejects.toThrow()
@@ -192,7 +192,7 @@ it('commits staged changes only, as the worktree identity, once per operation id
   )
   await expect(
     s.request('repository.v1.git.commit', { ...params, expected_head: s.head(), message: ' \n ' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
 })
 
 it('reports hook refusals and a missing identity in plain words, and never takes the environment as author', async () => {
@@ -255,7 +255,9 @@ it('discards only confirmed paths from an unchanged observation', async () => {
   await expect(
     s.request('repository.v1.git.discard', { ...params, confirmed: false })
   ).rejects.toThrow('confirmation_required')
-  await expect(s.request('repository.v1.git.discard', params)).rejects.toThrow('invalid_params')
+  await expect(s.request('repository.v1.git.discard', params)).rejects.toMatchObject({
+    code: 'invalid_params',
+  })
   // An unrelated file may change; a confirmed one may not.
   writeFileSync(join(s.folder, 'kept'), 'other, edited later\n')
   const discarded = await s.request('repository.v1.git.discard', { ...params, confirmed: true })

@@ -77,8 +77,11 @@ it('bounds ignored scans beside oversized dependencies', async () => {
   expect(
     records.mock.calls.every(
       ([, command]) =>
-        command.kind === 'tracked' &&
-        (command.path === 'node_modules/explicit' || command.paths?.join('/') === 'node_modules')
+        (command.kind === 'tracked' && command.path === 'node_modules/explicit') ||
+        (command.kind === 'exact.index' &&
+          command.paths.every(
+            (path) => path === 'node_modules' || path === 'node_modules/explicit'
+          ))
     )
   ).toBe(true)
   expect(run.mock.calls.some(([, command]) => command.kind === 'status')).toBe(false)
@@ -509,7 +512,7 @@ it('discovers external worktrees only after opt-in without adopting them for exe
   expect(external).toMatchObject({
     branch: 'refs/heads/side',
     availability: 'available',
-    dirty: false,
+    dirty: null, // Unlisted worktrees do not incur a dirty scan.
   })
   expect((await s.catalog()).entries.find((e: any) => e.kind === 'external').worktree_id).toBe(
     external.worktree_id
@@ -629,9 +632,9 @@ it('supports frozen tree/history/comparison/blame/search and prevents metadata a
   expect(blame.entries[1].commit).toBe(head.commit)
   const search = await s.request('repository.v1.search', { ...p, query: 'second' })
   expect(search.entries[0]).toMatchObject({ path: 'sample.txt', line: 2, text: 'second' })
-  await expect(s.request('repository.v1.blob', { ...p, path: '.git/config' })).rejects.toThrow(
-    'invalid_params'
-  )
+  await expect(
+    s.request('repository.v1.blob', { ...p, path: '.git/config' })
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   symlinkSync(join(s.repo, '.git'), join(s.repo, 'escape'))
   const working = await s.request('repository.v1.observe', { worktree_id: target })
   await expect(

@@ -859,10 +859,10 @@ it('allocates concurrent isolated branches, reuses original jobs and leaves the 
   expect(git(s.repo, 'branch', '--show-current')).toBe('main')
   await expect(
     s.request('workspace.create', { ...params, base_ref: '--upload-pack=touch evil' }, 'injection')
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(
     s.request('workspace.create', { ...params, base_ref: 'HEAD;touch evil' })
-  ).rejects.toThrow('invalid_params')
+  ).rejects.toMatchObject({ code: 'invalid_params' })
   await expect(s.request('workspace.create', { ...params, base_ref: 'missing' })).rejects.toThrow(
     'invalid_ref'
   )

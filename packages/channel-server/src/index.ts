@@ -371,6 +371,7 @@ export async function serveChannel(
         if (frame.kind !== 'hello') throw new ChannelError('hello_required')
         ready = true
         clearTimeout(authDeadline)
+        const capabilities = welcomeCapabilities(core)
         await send({
           kind: 'welcome',
           version: frame.version,
@@ -379,7 +380,7 @@ export async function serveChannel(
           instance_id: randomUUID(),
           methods: [
             ...Object.keys(MethodSchemas),
-            ...(core.host.runs.shell.description ? HOST_METHODS : []),
+            ...(capabilities.host_v1 ? HOST_METHODS : []),
             POLICY_ENABLE,
             OWNER_STOP_ENABLE,
             COMMAND_CONTEXT_ENABLE,
@@ -392,7 +393,7 @@ export async function serveChannel(
           limits: LIMITS,
           // 0.4.2 welcome readers are strict at the envelope, but this
           // existing map is extensible. Never add unnegotiated top-level keys.
-          capabilities: { ...welcomeCapabilities(core), ...core.discovery() },
+          capabilities: { ...capabilities, ...core.discovery() },
         })
         continue
       }

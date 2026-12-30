@@ -574,7 +574,9 @@ export class RepositoryService {
         !sameGitPath(dirname(gitdir), join(project.git_common_dir, 'worktrees')) ||
         (process.platform === 'win32' && lstatSync(dotGit).isSymbolicLink()) ||
         !sameGitPath(
-          resolve(gitdir, readFileSync(join(gitdir, 'gitdir'), 'utf8').replace(/\r?\n$/, '')),
+          canonicalGitPath(
+            resolve(gitdir, readFileSync(join(gitdir, 'gitdir'), 'utf8').replace(/\r?\n$/, ''))
+          ),
           dotGit
         )
       )
@@ -688,7 +690,12 @@ export class RepositoryService {
     if (!matches) throw identityRefusal(this.r.projects.get(target.project_id))
     if (target.workspace_id) {
       const w = this.r.workspaces.get(target.workspace_id)
-      if (w.state !== 'ready' || w.path !== target.path) throw new ChannelError('resource_busy')
+      if (w.state !== 'ready')
+        throw new ChannelError(
+          'resource_busy',
+          `This folder's workspace record is not ready: ${w.state}`
+        )
+      if (w.path !== target.path) throw new ChannelError('resource_busy')
     }
     return target.path
   }

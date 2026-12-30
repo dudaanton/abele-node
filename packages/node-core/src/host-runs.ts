@@ -18,6 +18,7 @@ type Stream = 'stdout' | 'stderr'
 type Output = { seq: number; stream: Stream; text: string; bytes: number }
 type Stop = 'timed_out' | 'cancelled' | 'outcome_unknown'
 type LiveRun = {
+  managedShutdown?: boolean
   row: RunRow
   check?: () => void
   wake: Set<() => void>
@@ -333,7 +334,7 @@ export class HostRuns {
   }
 
   /** Folder-mode admission remains with its existing manager. */
-  external(chat: string, id: string, cwd: string, cancel: () => void) {
+  external(chat: string, id: string, cwd: string, cancel: () => void, managedShutdown = false) {
     if (this.closed) throw new ChannelError('io_error', 'Node is shutting down')
     const row: RunRow = { cwd, run_id: id, state: 'running', exit_code: null, signal: null }
     this.core.db
@@ -349,6 +350,7 @@ export class HostRuns {
         ended = resolve
       }),
       stop: cancel,
+      managedShutdown,
     }
     this.active.set(key, live)
     return {
@@ -375,8 +377,10 @@ export class HostRuns {
   }
 
   async stop() {
-    for (const live of this.active.values()) live.stop('cancelled')
-    await Promise.allSettled([...this.active.values()].map((live) => live.done))
+    // Repository commits have their own bounded shutdown and must keep their grace period.
+    const runs = [...this.active.values()].filter((live) => !live.managedShutdown)
+    for (const live of runs) live.stop('cancelled')
+    await Promise.allSettled(runs.map((live) => live.done))
   }
 
   close() {
