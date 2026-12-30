@@ -1,3 +1,4 @@
+import { canonicalGitPath, sameGitPath } from './git-native-path.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { systemProcessProbe } from '@abele/provider-claude'
 import type { ProcessProbe } from '@abele/provider-contract'
@@ -555,36 +556,48 @@ export class RepositoryService {
     this.readRoot(target.worktree_id)
     const [root, common, directory, sharedIndex, ...rest] = (
       await this.r.git.text(target.path, { kind: 'exact.identity', index })
-    ).split('\n')
+    ).split(process.platform === 'win32' ? /\r?\n/ : '\n')
     if (
       !root ||
       !common ||
       !directory ||
       rest.length ||
-      root !== target.path ||
-      realpathSync(common) !== project.git_common_dir
+      !project.git_common_dir ||
+      !sameGitPath(root, target.path) ||
+      !sameGitPath(canonicalGitPath(common), project.git_common_dir)
     )
       throw new ChannelError('repository_unavailable')
-    const gitdir = realpathSync(directory)
-    if (gitdir !== project.git_common_dir) {
+    const gitdir = canonicalGitPath(directory)
+    const dotGit = join(target.path, '.git')
+    if (!sameGitPath(gitdir, project.git_common_dir)) {
       if (
-        dirname(gitdir) !== join(project.git_common_dir!, 'worktrees') ||
-        resolve(gitdir, readFileSync(join(gitdir, 'gitdir'), 'utf8').replace(/\r?\n$/, '')) !==
-          join(target.path, '.git')
+        !sameGitPath(dirname(gitdir), join(project.git_common_dir, 'worktrees')) ||
+        (process.platform === 'win32' && lstatSync(dotGit).isSymbolicLink()) ||
+        !sameGitPath(
+          resolve(gitdir, readFileSync(join(gitdir, 'gitdir'), 'utf8').replace(/\r?\n$/, '')),
+          dotGit
+        )
       )
         throw new ChannelError('repository_unavailable')
     } else if (
-      target.path !== project.repository_path &&
-      realpathSync(join(target.path, '.git')) !== gitdir &&
+      (!project.repository_path || !sameGitPath(target.path, project.repository_path)) &&
+      !sameGitPath(canonicalGitPath(dotGit), gitdir) &&
       !parseWorktrees(await this.r.git.run(target.path, { kind: 'worktrees' })).some(
-        (record) => !record.bare && record.path === target.path
+        (record) => !record.bare && sameGitPath(record.path, target.path)
       )
     ) {
       throw new ChannelError('repository_unavailable')
     }
     this.checkRead(target)
     this.readRoot(target.worktree_id)
-    return { gitdir, sharedIndex: sharedIndex ? resolve(target.path, sharedIndex) : null }
+    const indexPath = sharedIndex ? resolve(target.path, sharedIndex) : null
+    // Canonicalize the directory only. The index reader still checks the final entry
+    // without following symlinks, and can report a missing or replaced index.
+    const nativeIndex =
+      indexPath && process.platform === 'win32'
+        ? join(canonicalGitPath(dirname(indexPath)), basename(indexPath))
+        : indexPath
+    return { gitdir, sharedIndex: nativeIndex }
   }
 
   private async validate(target: Target) {
@@ -606,12 +619,13 @@ export class RepositoryService {
       ])
       if (
         identity &&
-        (realpathSync(identity.root) !== target.path ||
-          realpathSync(identity.common) !== project.git_common_dir)
+        (!sameGitPath(canonicalGitPath(identity.root), target.path) ||
+          !project.git_common_dir ||
+          !sameGitPath(canonicalGitPath(identity.common), project.git_common_dir))
       )
         throw new Error()
       const records = parseWorktrees(worktrees)
-      if (!records.some((w) => w.path === target.path && !w.bare)) throw new Error()
+      if (!records.some((w) => !w.bare && sameGitPath(w.path, target.path))) throw new Error()
     })().catch((error: unknown) => {
       if (error instanceof ChannelError && error.details.reason === 'folder_identity_changed')
         throw error
@@ -1307,7 +1321,7 @@ export class RepositoryService {
     // Porcelain retains logical paths when an ancestor symlink is redirected.
     const records = snapshot.records.map((record) => {
       try {
-        return { ...record, path: realpathSync(record.path) }
+        return { ...record, path: canonicalGitPath(record.path) }
       } catch {
         return record
       }
