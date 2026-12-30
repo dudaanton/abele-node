@@ -359,6 +359,7 @@ async function main() {
   const version = JSON.parse(
     readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')
   ).version as string
+  const doctorResources = args[0] === 'doctor' && flag('--resources')
   const commandOptions: Record<string, string[]> = {
     update: ['--check', '--force', '--version'],
     'approve-pair': ['--list', '--installation-id', '--fingerprint'],
@@ -747,7 +748,7 @@ async function main() {
       return
     }
     case 'doctor': {
-      if (flag('--resources')) {
+      if (doctorResources) {
         console.log(
           JSON.stringify(await control(state, { action: 'resources' }), null, json ? undefined : 2)
         )

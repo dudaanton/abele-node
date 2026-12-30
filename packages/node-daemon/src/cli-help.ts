@@ -35,6 +35,7 @@ const valueOptions = new Set([
   '--fingerprint',
 ])
 const switches = new Set([
+  '--resources',
   '--popular',
   '--help',
   '-h',

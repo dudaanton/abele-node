@@ -12,6 +12,8 @@ param(
 )
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
+# Native exit codes are checked explicitly, including on PowerShell 7.
+$PSNativeCommandUseErrorActionPreference = $false
 $Prefix = [IO.Path]::GetFullPath($Prefix)
 $StateDir = [IO.Path]::GetFullPath($StateDir)
 $prefixPath = $Prefix.TrimEnd('\') + '\'
@@ -25,7 +27,8 @@ $launcher = Join-Path $Prefix 'abele-node.cmd'
 
 function Invoke-Abele {
     & $launcher @args
-    if ($LASTEXITCODE -ne 0) { throw "abele-node failed ($LASTEXITCODE)" }
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) { throw "abele-node $($args[0]) failed ($exitCode)" }
 }
 function Set-InstallPath([bool]$Add) {
     $parts = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' |
@@ -39,10 +42,15 @@ function Set-InstallPath([bool]$Add) {
 function Start-AbeleDeployment {
     $entry = Join-Path $Prefix 'launch.mjs'
     $stdout = Join-Path $Prefix 'stdout.log'
-    $script:process = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput $stdout -RedirectStandardError (Join-Path $Prefix 'stderr.log') -WindowStyle Hidden -PassThru
+    $stderr = Join-Path $Prefix 'stderr.log'
+    $ready = $null
+    $script:process = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
-        if ($process.HasExited) { throw (Get-Content -LiteralPath (Join-Path $Prefix 'stderr.log') -Raw) }
+        if ($process.HasExited) {
+            $detail = Get-Content -LiteralPath $stderr -Raw -ErrorAction SilentlyContinue
+            throw "Daemon exited during startup ($($process.ExitCode)). $detail"
+        }
         $line = Get-Content -LiteralPath $stdout -Tail 1 -ErrorAction SilentlyContinue
         if ($line) {
             $ready = $line | ConvertFrom-Json -ErrorAction SilentlyContinue
@@ -50,7 +58,10 @@ function Start-AbeleDeployment {
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$ready.port -or $ready.pid -ne $process.Id) { throw 'Daemon did not become ready' }
+    if (!$ready.port -or $ready.pid -ne $process.Id) {
+        $detail = Get-Content -LiteralPath $stderr -Tail 20 -ErrorAction SilentlyContinue
+        throw "Daemon did not become ready. $($detail -join [Environment]::NewLine)"
+    }
     $status = Invoke-Abele status --json | ConvertFrom-Json
     if (!$status.running -or $status.pid -ne $process.Id) { throw 'Daemon exited after startup' }
     Invoke-Abele doctor --resources --json | Out-Null

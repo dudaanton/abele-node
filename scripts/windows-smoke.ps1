@@ -1,5 +1,6 @@
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 $root = Join-Path ([IO.Path]::GetTempPath()) ('abele windows ' + [guid]::NewGuid())
 $prefix = Join-Path $root 'install'
 $state = Join-Path $root 'state'
@@ -41,6 +42,7 @@ try {
         $failures.Add("$step ($($elapsed.ElapsedMilliseconds) ms): $_")
         Write-Host "FAIL $($failures[$failures.Count - 1])"
     }
+    if (!$command) { throw ($failures -join [Environment]::NewLine) }
     $step = 'status'
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "START $step"
@@ -83,9 +85,11 @@ try {
         $entry = Join-Path $prefix 'launch.mjs'
         $restart = Start-Process -FilePath $node -ArgumentList @(('"' + $entry + '"'), 'start', '--json') -RedirectStandardOutput (Join-Path $root 'restart.stdout') -RedirectStandardError (Join-Path $root 'restart.stderr') -WindowStyle Hidden -PassThru
         $deadline = [DateTime]::UtcNow.AddSeconds(35)
+        $status = $null
         do {
             if ($restart.HasExited) { throw 'Restart exited' }
             $status = & $command status --json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Status failed during restart' }
             if ($status.running -and $status.pid -eq $restart.Id -and $status.port) { break }
             Start-Sleep -Milliseconds 250
         } while ([DateTime]::UtcNow -lt $deadline)
@@ -169,6 +173,8 @@ try {
         if (Test-Path -LiteralPath (Join-Path $prefix 'installation.json')) {
             & $installer -Prefix $prefix -Uninstall | Out-Null
         }
+    } catch {
+        Write-Warning "Cleanup uninstall failed: $_"
     } finally {
         if ($restart -and !$restart.HasExited) { Stop-Process -Id $restart.Id -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $root -Recurse -Force
