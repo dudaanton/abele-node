@@ -406,7 +406,10 @@ export type HostSnapshot = {
 }
 
 const fileMode = (file: Image) => Number(file.stat.mode & 0o7777n)
+// Negative mode is reserved for a prepared unlink in the existing snapshot schema.
+const ABSENT_MODE = -1
 function matchingImage(current: Image | null, snapshot: HostSnapshot) {
+  if (snapshot.afterMode === ABSENT_MODE) return current === null
   return (
     current !== null &&
     fileMode(current) === snapshot.afterMode &&
@@ -518,7 +521,15 @@ export class HostFileMutations {
       : hostTextPage(base, hostDecode(body), p.offset, p.limit)
   }
 
-  async restore(change: HostSnapshot, change_id: string, check: () => void) {
+  async restore(
+    change: HostSnapshot,
+    change_id: string,
+    check: () => void,
+    prepare: (
+      result: { path: string; change_id: string; version: string | null },
+      snapshot: HostSnapshot
+    ) => void
+  ) {
     const path = change.path
     return this.locked(path, async () => {
       check()
@@ -530,16 +541,27 @@ export class HostFileMutations {
         throw new ChannelError('changed', 'File content or mode differs from the recorded change', {
           path,
         })
+      const result = { path, change_id, version: change.before ? hostVersion(change.before) : null }
+      const prepared = (mode: number) =>
+        prepare(result, {
+          path,
+          before: current.bytes,
+          beforeMode: fileMode(current),
+          after: change.before ?? Buffer.alloc(0),
+          afterMode: mode,
+        })
       if (change.before === null) {
+        prepared(ABSENT_MODE)
         check()
         validateDestination(path, current)
         unlinkSync(path)
       } else {
         await publishHostFile(path, current, change.before, check, {
           mode: change.beforeMode!,
+          prepared,
         })
       }
-      return { path, change_id, version: change.before ? hostVersion(change.before) : null }
+      return result
     })
   }
 }

@@ -169,7 +169,7 @@ export async function checkIndexedSubmodules(git: GitRunner, target: Target, pat
   // An uninitialized gitlink can lack .git. Check its index identity too;
   // these pathspecs read index metadata, never enumerate untracked files.
   const targets = new Set(paths)
-  await git.records(target.path, { kind: 'tracked', paths }, (row) => {
+  await git.records(target.path, { kind: 'exact.index', paths }, (row) => {
     const match = row.match(/^160000 [a-f0-9]+ \d\t([\s\S]*)$/)
     if (match && targets.has(match[1]!)) throw new ChannelError('unsafe_path')
   })

@@ -16,6 +16,8 @@ import {
   RepositoryWatchSchema,
   RepositoryUnwatchSchema,
   WorktreePageSchema,
+  ExactWorktreeSchema,
+  CurrentRepositoryFileSchema,
   RepositoryEditingSchema,
   RepositoryMutationResultSchema,
   type RepositoryMethod,
@@ -87,6 +89,12 @@ export class RepositoryClient {
     return RepositoryContentChunkSchema.parse(
       await this.call('repository.v1.recovery.read', params)
     )
+  }
+  async worktree(params: RepositoryParams<'repository.v1.worktree.get'>) {
+    return ExactWorktreeSchema.parse(await this.call('repository.v1.worktree.get', params))
+  }
+  async currentFile(params: RepositoryParams<'repository.v1.current'>) {
+    return CurrentRepositoryFileSchema.parse(await this.call('repository.v1.current', params))
   }
   async worktrees(params: RepositoryParams<'repository.v1.worktrees'>) {
     return WorktreePageSchema.parse(await this.call('repository.v1.worktrees', params))

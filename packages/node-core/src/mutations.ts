@@ -207,18 +207,18 @@ export class FileMutationCoordinator {
   }
   writeRepository(actor: AuthorityContext, params: RepositoryWrite, operation?: string) {
     return this.schedule(params, async () => {
-      await this.r.git.bounded(15000, () =>
+      const checkBoundary = await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
-      return this.apply(actor, 'repository.v1.write', params, operation)
+      return this.apply(actor, 'repository.v1.write', params, operation, checkBoundary)
     })
   }
   restoreRepository(actor: AuthorityContext, params: RepositoryRestore, operation?: string) {
     return this.schedule(params, async () => {
-      await this.r.git.bounded(15000, () =>
+      const checkBoundary = await this.r.git.bounded(15000, () =>
         this.r.repository.prepareEdit(actor, params.worktree_id, params.path)
       )
-      return this.apply(actor, 'repository.v1.restore', params, operation)
+      return this.apply(actor, 'repository.v1.restore', params, operation, checkBoundary)
     })
   }
   fileOperation(
@@ -916,7 +916,13 @@ export class FileMutationCoordinator {
       throw e
     }
   }
-  private apply(actor: AuthorityContext, method: Method, params: Params, operation?: string) {
+  private apply(
+    actor: AuthorityContext,
+    method: Method,
+    params: Params,
+    operation?: string,
+    checkBoundary?: () => void
+  ) {
     const workspace = resourceId(params),
       repository = 'worktree_id' in params
     const current = () => this.current(workspace, params.path, repository)
@@ -1052,8 +1058,10 @@ export class FileMutationCoordinator {
           !sameInode(fstatSync(fd!), lstatSync(target))
         )
           return this.finish(row, intent, 'conflict', final?.content_id ?? null, null)
+        checkBoundary?.()
       } else {
         try {
+          checkBoundary?.()
           fd = openSync(
             target,
             constants.O_WRONLY |

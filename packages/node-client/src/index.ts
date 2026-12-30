@@ -18,6 +18,8 @@ export { TraceClient } from './trace.js'
 import { TraceClient } from './trace.js'
 export type { DebuggerObservationState } from './debugger.js'
 import {
+  CommandContextMethodSchemas,
+  CommandContextRunSchema,
   SessionSchema,
   SessionDeletedSchema,
   MethodSchemas,
@@ -222,6 +224,13 @@ export class NodeClient {
     result: (operation) => this.operationResult(operation),
   })
   private channel?: RequestChannel
+  private negotiated = new Map<string, Promise<unknown>>()
+
+  /** Call after a policy change that affects the advertised capabilities. */
+  invalidateDescription() {
+    this.negotiated.delete('node.describe')
+  }
+
   /** Entries on the wire, by operation. Settles, never rejects, once the outcome is kept. */
   private sending = new Map<string, Promise<void>>()
   /** Entries whose outcome stayed unknown. They keep their place and ID until a flush retries. */
@@ -367,6 +376,7 @@ export class NodeClient {
     this.target.expected_node_id = channel.welcome.node_id
     const requests = new RequestChannel(channel)
     this.negotiatedHostDescription = negotiatedHost(channel.welcome)
+    this.negotiated.clear()
     this.channel = requests
     this.streams.reset()
     this.subscriptions.clear()
@@ -383,6 +393,7 @@ export class NodeClient {
     this.debugger.disconnected()
     const channel = this.channel
     this.channel = undefined
+    this.negotiated.clear()
     this.subscriptions.clear()
     await channel?.close()
   }
@@ -526,7 +537,98 @@ export class NodeClient {
   }
   request(method: string, params: unknown): Promise<unknown> {
     if (!this.channel) return Promise.reject(new ChannelError('disconnected'))
+    if (
+      [
+        'node.describe',
+        'command.context.v1.enable',
+        'integration.context.v1.enable',
+        'execution.policy.v1.enable',
+      ].includes(method) &&
+      params &&
+      typeof params === 'object' &&
+      !Array.isArray(params) &&
+      !Object.keys(params).length
+    ) {
+      let pending = this.negotiated.get(method)
+      if (!pending) {
+        pending = this.channel.request(method, params).catch((error: unknown) => {
+          if (this.negotiated.get(method) === pending) this.negotiated.delete(method)
+          throw error
+        })
+        this.negotiated.set(method, pending)
+      }
+      return pending
+    }
     return this.channel.request(method, params)
+  }
+  /** Wait for a retained run. Journal events wake status checks, including during the first check. */
+  async waitForCommand(
+    params: {
+      context_id: string
+      parent_chat_id: string
+      run_id: string
+    },
+    { signal, pollMs = 1000 }: { signal?: AbortSignal; pollMs?: number } = {}
+  ) {
+    const binding = CommandContextMethodSchemas['command.context.v1.status'].parse(params)
+    const active = (state: string) => state === 'running' || state === 'pending_approval'
+    let negotiatedChannel: RequestChannel | undefined
+    let notified = false
+    let wake: (() => void) | undefined
+    const unsubscribe = this.onEvent((event) => {
+      if (event.stream_id !== binding.context_id || event.type !== 'command.updated') return
+      const data = event.data as { run_id?: unknown; state?: unknown } | null
+      if (data?.run_id !== binding.run_id || typeof data.state !== 'string' || active(data.state))
+        return
+      notified = true
+      wake?.()
+    })
+    try {
+      signal?.throwIfAborted()
+      if (!this.streams.has(binding.context_id))
+        await this.subscribe(binding.context_id).catch((error: unknown) => {
+          if (!(error instanceof ChannelError)) throw error
+        })
+      for (;;) {
+        signal?.throwIfAborted()
+        try {
+          const channel = this.channel
+          if (channel && channel !== negotiatedChannel) {
+            const method = 'command.context.v1.enable'
+            await (this.negotiated.get(method) ?? this.request(method, {}))
+            if (channel !== this.channel) throw new ChannelError('disconnected')
+            negotiatedChannel = channel
+          }
+          const run = CommandContextRunSchema.parse(
+            await this.request('command.context.v1.status', binding)
+          )
+          signal?.throwIfAborted()
+          if (!active(run.state)) return run
+        } catch (error) {
+          if (
+            !(error instanceof ChannelError) ||
+            !['disconnected', 'outcome_unknown'].includes(error.code)
+          )
+            throw error
+        }
+        if (!notified)
+          await new Promise<void>((done) => {
+            const finish = () => {
+              clearTimeout(timer)
+              signal?.removeEventListener('abort', finish)
+              wake = undefined
+              done()
+            }
+            const timer = setTimeout(finish, pollMs)
+            wake = finish
+            signal?.addEventListener('abort', finish, { once: true })
+            if (signal?.aborted) finish()
+          })
+        notified = false
+      }
+    } finally {
+      unsubscribe()
+    }
   }
   async listSessions(after_id?: string) {
     const result = await this.request('session.list', { ...(after_id ? { after_id } : {}) })

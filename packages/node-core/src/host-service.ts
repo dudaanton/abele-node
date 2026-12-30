@@ -156,7 +156,12 @@ export class HostService {
         case 'host.v1.restore': {
           const p = HostMethodSchemas[method].parse(raw)
           result = await this.receipts.perform(method, p, () =>
-            this.files.restore(this.receipts.snapshot(p.chat_id, p.change_id), p.change_id, check)
+            this.files.restore(
+              this.receipts.snapshot(p.chat_id, p.change_id),
+              p.change_id,
+              check,
+              (result, snapshot) => this.receipts.saveSnapshot(p, result, snapshot, randomUUID())
+            )
           )
           break
         }

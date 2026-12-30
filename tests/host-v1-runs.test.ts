@@ -1,9 +1,14 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, type ChildProcess } from 'node:child_process'
 import { afterEach, expect, it, vi } from 'vitest'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { NodeCore } from '@abele/node-core'
-import { commandGroupEnded } from '../packages/node-core/src/host-process.js'
+import { processSnapshots } from '@abele/provider-claude'
+import {
+  commandGroupEnded,
+  killCommandGroup,
+  trackCommandDescendants,
+} from '../packages/node-core/src/host-process.js'
 import type { HostRun } from '@abele/node-protocol'
 
 let root: string | undefined
@@ -169,35 +174,90 @@ it.skipIf(process.platform === 'win32')(
   }
 )
 
-it.skipIf(process.platform === 'win32')(
-  'cancels a descendant in a separate session',
-  async ({ skip }) => {
-    try {
-      execFileSync('/bin/ps', ['-p', String(process.pid)], { stdio: 'ignore' })
-    } catch {
-      skip()
-      return
+for (const leaderExited of [false, true])
+  it.skipIf(process.platform === 'win32')(
+    `cancels a detached descendant (leader exited: ${leaderExited})`,
+    async ({ skip }) => {
+      try {
+        execFileSync('/bin/ps', ['-p', String(process.pid)], { stdio: 'ignore' })
+      } catch {
+        skip()
+        return
+      }
+      const { call, cwd } = fixture()
+      const run_id = 'escaped-session'
+      const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'"
+      const script =
+        'const child=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{detached:true,stdio:"ignore"});console.log(child.pid)' +
+        (leaderExited ? ';child.unref();setTimeout(()=>{},1200)' : '')
+      await call('run', {
+        cwd,
+        op_id: run_id,
+        background: true,
+        command:
+          (leaderExited ? 'sleep 40 </dev/null >/dev/null 2>&1 & ' : '') +
+          quote(process.execPath) +
+          ' -e ' +
+          quote(script) +
+          (leaderExited ? '; exit 0' : ''),
+      })
+      const live = await call('status', { run_id, wait_ms: 5000 })
+      const pid = Number(live.stdout.trim())
+      expect(pid).toBeGreaterThan(1)
+      try {
+        if (leaderExited)
+          await expect
+            .poll(() => call('status', { run_id }))
+            .toMatchObject({ state: 'running', exit_code: 0 })
+        expect(() => process.kill(pid, 0)).not.toThrow()
+        expect(await call('cancel', { run_id })).toMatchObject({ state: 'cancelled' })
+        await expect.poll(() => commandGroupEnded(pid), { timeout: 5000 }).toBe(true)
+      } finally {
+        if (!(await commandGroupEnded(pid))) process.kill(pid, 'SIGKILL')
+      }
     }
-    const { call, cwd } = fixture()
-    const run_id = 'escaped-session'
-    const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'"
-    const script =
-      'const child=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{detached:true,stdio:"ignore"});console.log(child.pid)'
-    await call('run', {
-      cwd,
-      op_id: run_id,
-      background: true,
-      command: quote(process.execPath) + ' -e ' + quote(script),
+  )
+
+it.skipIf(process.platform === 'win32')(
+  'signals only remembered detached identities after leader exit',
+  async () => {
+    const leader = { pid: 987001, exitCode: null as number | null, signalCode: null }
+    const escaped = { pid: 987002, group: 987002, fingerprint: 'first' }
+    const reused = { pid: 987003, group: 987003, fingerprint: 'second' }
+    type Snapshot = Awaited<ReturnType<typeof processSnapshots.next>>
+    let stopped!: (view: Snapshot) => void
+    const pending = new Promise<Snapshot>((resolve) => {
+      stopped = resolve
     })
-    const live = await call('status', { run_id, wait_ms: 5000 })
-    const pid = Number(live.stdout.trim())
-    expect(pid).toBeGreaterThan(1)
+    const before = { descendants: () => [escaped, reused] } as unknown as Snapshot
+    const after = {
+      identity: (pid: number) =>
+        pid === escaped.pid ? escaped : { ...reused, fingerprint: 'reused' },
+    } as unknown as Snapshot
+    const next = vi
+      .spyOn(processSnapshots, 'next')
+      .mockResolvedValueOnce(before)
+      .mockReturnValueOnce(pending)
+    const fresh = vi.spyOn(processSnapshots, 'fresh').mockResolvedValue(after)
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === leader.pid && signal === 0)
+        throw Object.assign(new Error('reaped'), { code: 'ESRCH' })
+      return true
+    })
     try {
-      expect(() => process.kill(pid, 0)).not.toThrow()
-      expect(await call('cancel', { run_id })).toMatchObject({ state: 'cancelled' })
-      await expect.poll(() => commandGroupEnded(pid), { timeout: 5000 }).toBe(true)
+      const child = leader as unknown as ChildProcess
+      const remembered = trackCommandDescendants(child)
+      await Promise.resolve()
+      leader.exitCode = 0
+      stopped(after)
+      await killCommandGroup(child, remembered)
+      expect(kill).toHaveBeenCalledWith(-leader.pid, 'SIGKILL')
+      expect(kill).toHaveBeenCalledWith(escaped.pid, 'SIGKILL')
+      expect(kill).not.toHaveBeenCalledWith(reused.pid, 'SIGKILL')
     } finally {
-      if (!(await commandGroupEnded(pid))) process.kill(pid, 'SIGKILL')
+      kill.mockRestore()
+      fresh.mockRestore()
+      next.mockRestore()
     }
   }
 )

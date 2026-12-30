@@ -191,6 +191,10 @@ export function nodeCapabilities(core: NodeCore) {
         status: 'supported',
         evidence: 'repository.v1; opaque-worktrees; frozen-objects; bounded-worker-search',
       },
+      repository_exact_file_v1: {
+        status: 'supported',
+        evidence: 'repository.v1.current; repository.v1.worktree.get; lazy catalogue dirty state',
+      },
       repository_editing_v1: {
         status: 'supported',
         evidence: 'durable-file-mutations; identity-bound-external-owner-approval',

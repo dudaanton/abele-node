@@ -121,6 +121,7 @@ export class RepositoryWatches {
     if ([...this.subscriptions.values()].filter((other) => !renewed(other)).length >= 16)
       throw new ChannelError('resource_busy')
     let stream: { stream_id: string; revision: number } | undefined, id: string, s: Subscription
+    let captured = false
     try {
       const watched = await this.host.watchFingerprint(target, changes)
       id = randomUUID()
@@ -136,7 +137,11 @@ export class RepositoryWatches {
         changes,
       }
       stream = changes
-        ? await this.changes.open(target.worktree_id, () => this.host.changeBaseline(target))
+        ? await this.changes.open(target.worktree_id, async () => {
+            const baseline = await this.host.changeBaseline(target)
+            captured = true
+            return baseline
+          })
         : undefined
       // Initial fingerprinting yields to token revocation, opt-out and shutdown.
       // Recheck before allocating timers/handles, not just when publishing the first hint.
@@ -264,7 +269,7 @@ export class RepositoryWatches {
         if (reason === 'overflow' || s.dirty !== 'overflow') s.dirty = reason
         return
       }
-      reason = s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
+      reason = reason === 'overflow' || s.dirty === 'overflow' ? 'overflow' : (s.dirty ?? reason)
       s.dirty = undefined
       s.checking = true
       let lost = false
@@ -463,7 +468,7 @@ export class RepositoryWatches {
     // Hear nested edits at once, and describe anything that happened while nobody watched.
     await attach()
     // A continuous lease already has a baseline and keeps its metadata polling cursor.
-    if (!prior || !follows || interrupted || prior.monitor !== s.monitor) schedule()
+    if (!captured && (!prior || !follows || interrupted || prior.monitor !== s.monitor)) schedule()
     return {
       subscription_id: id,
       expires_at: new Date(s.expires).toISOString(),

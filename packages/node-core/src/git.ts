@@ -20,6 +20,8 @@ export type GitCommand =
   | { kind: 'common' }
   | { kind: 'identity' }
   | { kind: 'directory' }
+  | { kind: 'exact.identity'; index?: boolean }
+  | { kind: 'exact.index'; paths: string[]; visible?: boolean }
   | { kind: 'branch' }
   | { kind: 'resolve'; ref: string }
   | { kind: 'worktrees' }
@@ -181,6 +183,38 @@ export class GitRunner {
       case 'identity':
         args = ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']
         break
+      case 'exact.identity':
+        args = [
+          'rev-parse',
+          '--path-format=absolute',
+          '--show-toplevel',
+          '--git-common-dir',
+          '--absolute-git-dir',
+          ...(command.index ? ['--shared-index-path'] : []),
+        ]
+        break
+      case 'exact.index': {
+        const paths = command.paths
+        args = [
+          'ls-files',
+          '-z',
+          '--stage',
+          ...(command.visible ? ['-t', '--others', '--exclude-standard'] : []),
+          '--',
+          ...paths.map((path) => {
+            // A plain glob pathspec also matches descendants of a directory.
+            // End with a character class so Git matches only the entry itself.
+            const last = Array.from(path).at(-1)!
+            const prefix = path.slice(0, -last.length).replace(/[\\*?\[\]]/g, '\\$&')
+            const suffix =
+              Buffer.byteLength(last) === 1
+                ? '[\\' + last + ']'
+                : '?'.repeat(Buffer.byteLength(last))
+            return ':(top,glob)' + prefix + suffix
+          }),
+        ]
+        break
+      }
       case 'directory':
         args = ['rev-parse', '--absolute-git-dir']
         break
@@ -431,7 +465,7 @@ export class GitRunner {
     return new Promise<Buffer>((resolve, reject) => {
       const argv = [
         '--no-pager',
-        '--literal-pathspecs',
+        ...(command.kind === 'exact.index' ? [] : ['--literal-pathspecs']),
         '-c',
         'log.showSignature=false',
         '-c',

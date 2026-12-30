@@ -58,6 +58,25 @@ export const WorktreeEntrySchema = z
     listed: z.boolean().optional(),
   })
   .strict()
+export const ExactWorktreeSchema = WorktreeEntrySchema.pick({
+  worktree_id: true,
+  project_id: true,
+  workspace_id: true,
+  kind: true,
+  path_label: true,
+  identity: true,
+}).required()
+export const CurrentRepositoryFileSchema = z
+  .object({
+    path: file,
+    size: z.number().int().nonnegative(),
+    content_id: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable(),
+    base64: z.string().max(2796204).nullable(),
+  })
+  .strict()
 export type WorktreeEntry = z.infer<typeof WorktreeEntrySchema>
 export const RepositoryTreeEntrySchema = z
   .object({
@@ -324,10 +343,15 @@ export const RepositoryMethodSchemas = {
       length: z.number().int().min(1).max(131072).default(131072),
     })
     .strict(),
+  'repository.v1.worktree.get': z.object({ ...target, project_id: id }).strict(),
+  'repository.v1.current': z
+    .object({ ...target, path: file, include_ignored: z.boolean().optional() })
+    .strict(),
   'repository.v1.worktrees': z
     .object({
       project_id: id,
       include_selection: z.boolean().optional(),
+      include_dirty: z.boolean().optional(),
       include_identity: z.boolean().optional(),
       ...paging,
     })

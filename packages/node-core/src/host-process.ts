@@ -65,25 +65,52 @@ async function killWindowsGroup(child: ChildProcess, pid: number) {
     if (current.get(row.ProcessId) === row.Start) signalProcessTree(row.ProcessId, 'SIGKILL')
 }
 
-export async function killCommandGroup(child: ChildProcess) {
+type CommandDescendant = ReturnType<
+  Awaited<ReturnType<typeof processSnapshots.fresh>>['descendants']
+>[number]
+
+export function trackCommandDescendants(child: ChildProcess) {
+  const members = new Map<number, CommandDescendant>()
+  const alive = () => child.exitCode === null && child.signalCode === null
+  if (process.platform !== 'win32')
+    void (async () => {
+      while (alive()) {
+        try {
+          const snapshot = await processSnapshots.next(alive)
+          if (!alive() || !child.pid) break
+          for (const member of snapshot.descendants(child.pid))
+            if (member.group !== child.pid) members.set(member.pid, member)
+        } catch {
+          break
+        }
+      }
+    })()
+  return members
+}
+
+export async function killCommandGroup(
+  child: ChildProcess,
+  remembered: ReadonlyMap<number, CommandDescendant> = new Map()
+) {
   if (!child.pid) return
   const pid = child.pid
   if (isWindows) return killWindowsGroup(child, pid)
-  let escaped: ReturnType<Awaited<ReturnType<typeof processSnapshots.fresh>>['descendants']> = []
+  const escaped = new Map(remembered)
   if (process.platform !== 'win32' && child.exitCode === null && child.signalCode === null) {
     try {
-      escaped = (await processSnapshots.fresh())
-        .descendants(pid)
-        .filter((process) => process.group !== pid)
+      const snapshot = await processSnapshots.fresh()
+      if (child.exitCode === null && child.signalCode === null)
+        for (const member of snapshot.descendants(pid))
+          if (member.group !== pid) escaped.set(member.pid, member)
     } catch {
       // The process group can still be signalled when the inventory is unavailable.
     }
   }
   signalCommandGroup(child)
-  if (escaped.length) {
+  if (escaped.size) {
     try {
       const current = await processSnapshots.fresh()
-      for (const member of escaped) {
+      for (const member of escaped.values()) {
         try {
           if (current.identity(member.pid)?.fingerprint === member.fingerprint)
             process.kill(member.pid, 'SIGKILL')

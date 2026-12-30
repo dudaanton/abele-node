@@ -107,6 +107,142 @@ const entry = (path: string, kind: 'file' | 'directory', size: number | null = 1
   size: kind === 'directory' ? null : size,
 })
 
+it('keeps ten watched worktrees idle above the snapshot cache limit', async () => {
+  const s = await setup('ready')
+  for (let i = 0; i < 8; i++) git(s.repo, 'worktree', 'add', '--detach', join(s.dir, 'extra-' + i))
+  const repository = s.core.resources.repository as any
+  const sizes = repository.retainedSizes
+  const set = sizes.set.bind(sizes)
+  // Charge tiny fixtures like large snapshots while exercising the real eviction path.
+  vi.spyOn(sizes, 'set').mockImplementation((object: any, bytes: any) =>
+    set(object, object.monitor && object.stamps ? 20 * 1024 * 1024 : bytes)
+  )
+  const { entries } = await s.request('repository.v1.worktrees', {
+    project_id: s.project.project_id,
+  })
+  expect(entries).toHaveLength(10)
+  const scan = vi.spyOn(repository, 'workingState')
+  for (const { worktree_id } of entries)
+    await s.request('repository.v1.watch', { worktree_id, changes: null })
+  const subscriptions = [...repository.subscriptions.values()] as any[]
+  await wait(() => subscriptions.every((watch) => !watch.checking && !watch.pending))
+  expect(repository.snapshots.size).toBe(1)
+  const run = vi.spyOn(s.core.resources.git, 'run')
+  expect(scan).toHaveBeenCalledTimes(10)
+  scan.mockClear()
+  const start = Date.now()
+  const clock = vi.spyOn(Date, 'now')
+  for (const watch of subscriptions) watch.expires = start + 120_000
+  for (let tick = 0; tick <= 300; tick++) {
+    clock.mockReturnValue(start + tick * 200)
+    for (const watch of subscriptions) watch.run('reconciliation')
+    await Promise.all([...repository.reconciliations])
+    expect(scan).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+  }
+  expect(repository.subscriptions.size).toBe(10)
+  const evicted = subscriptions.find(
+    (watch) => !repository.snapshots.has(watch.target.worktree_id + ':false')
+  )
+  expect(evicted).toBeDefined()
+  writeFileSync(join(evicted.target.path, 'file'), 'changed after eviction\n')
+  evicted.run('filesystem')
+  await Promise.all([...repository.reconciliations])
+  expect(scan).toHaveBeenCalledTimes(1)
+}, 60000)
+
+it('retains the native monitor for a quiet active watch across cache expiry', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const watch = repository.subscriptions.get(lease.subscription_id)
+  const monitor = watch.monitor
+  monitor.touched = Date.now() - 11 * 60_000
+  repository.prune()
+  expect(monitor.closed).toBe(false)
+})
+
+it('repairs a missed edit even after a newer foreground observation', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const watch = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !watch.checking && !watch.pending)
+  watch.detach()
+  watch.monitor.reliable = false
+  const before = s.core.head('catalog')
+  writeFileSync(join(s.repo, 'file'), 'missed edit\n')
+  await s.request('repository.v1.observe', { worktree_id: s.root })
+  watch.run('reconciliation')
+  await Promise.all([...repository.reconciliations])
+  expect(
+    s
+      .batches(before)
+      .some((batch) =>
+        batch.git?.status.some((row: any) => row.path === 'file' && row.entry?.worktree === 'M')
+      )
+  ).toBe(true)
+})
+
+it('requests a status reread when a tracked deletion leaves an untracked copy', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const watch = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !watch.checking && !watch.pending)
+  const before = s.core.head('catalog')
+  git(s.repo, 'rm', '--cached', 'file')
+  watch.run('filesystem')
+  await Promise.all([...repository.reconciliations])
+  expect(s.batches(before).at(-1)?.complete).toBe(false)
+  const { revision } = await s.request('repository.v1.observe', { worktree_id: s.root })
+  const status = await s.request('repository.v1.status', { worktree_id: s.root, revision })
+  expect(
+    status.entries
+      .filter((row: any) => row.path === 'file')
+      .map((row: any) => row.index)
+      .sort()
+  ).toEqual(['?', 'D'])
+})
+
+it('keeps an opened ignored file out of ordinary watch polling', async () => {
+  const s = await setup('ready')
+  writeFileSync(join(s.repo, '.gitignore'), 'private.txt\n')
+  writeFileSync(join(s.repo, 'private.txt'), 'ignored\n')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const watch = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !watch.checking && !watch.pending)
+  const { revision } = await s.request('repository.v1.observe', {
+    worktree_id: s.root,
+    include_ignored: true,
+  })
+  await s.request('repository.v1.blob', {
+    worktree_id: s.root,
+    revision,
+    path: 'private.txt',
+    include_ignored: true,
+  })
+  const baseline = vi.spyOn(repository, 'changeBaseline')
+  watch.run('reconciliation')
+  await Promise.all([...repository.reconciliations])
+  expect(baseline).not.toHaveBeenCalled()
+})
+
+it('prioritizes an incoming overflow over a queued filesystem change', async () => {
+  const s = await setup('ready')
+  const lease = await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })
+  const repository = s.core.resources.repository as any
+  const watch = repository.subscriptions.get(lease.subscription_id)
+  await wait(() => !watch.checking && !watch.pending)
+  const before = s.core.head('catalog')
+  vi.spyOn(repository, 'startBackground').mockReturnValueOnce(false)
+  watch.run('filesystem')
+  watch.run('overflow')
+  await Promise.all([...repository.reconciliations])
+  expect(s.batches(before).at(-1)).toMatchObject({ complete: false, reason: 'overflow' })
+})
+
 it('skips ref enumeration and duplicate membership reads for a change stream edit', async () => {
   const s = await setup('ready')
   await s.request('repository.v1.watch', { worktree_id: s.root, changes: null })

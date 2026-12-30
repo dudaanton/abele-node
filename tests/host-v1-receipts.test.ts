@@ -98,6 +98,30 @@ it('leaves a spent ID after a crash between file publication and receipt persist
   expect(readFileSync(f.path, 'utf8')).toBe('old\n')
 })
 
+it.each([false, true])(
+  'recovers a published restore after receipt failure (created=%s)',
+  async (created) => {
+    const f = fixture()
+    if (!created) writeFileSync(f.path, 'old')
+    const { change_id } = (await f.call('write', {
+      op_id: 'write',
+      path: f.path,
+      text: 'new',
+    })) as { change_id: string }
+    core!.db.exec(`CREATE TRIGGER restore_crash BEFORE UPDATE ON host_receipts
+    WHEN NEW.op = 'restore-crash' BEGIN SELECT RAISE(FAIL, 'restore receipt interrupted'); END`)
+    await expect(f.call('restore', { change_id, op_id: 'restore-crash' })).rejects.toThrow(
+      'restore receipt interrupted'
+    )
+    f.reopen()
+    core!.db.exec('DROP TRIGGER restore_crash')
+    await expect(f.call('result', { op_id: 'restore-crash' })).resolves.toMatchObject({
+      state: 'done',
+      value: { path: f.path, change_id, ...(created ? { version: null } : {}) },
+    })
+  }
+)
+
 it('expires receipts and snapshots while retaining spent operation IDs', async () => {
   const f = fixture()
   const p = { op_id: 'creation', path: f.path, text: 'new' }

@@ -5,7 +5,7 @@ import type { HostParams, HostRun } from '@abele/node-protocol'
 import type { NodeCore } from './index.js'
 import { hostPaths } from './host-files.js'
 import { HostShell } from './host-shell.js'
-import { commandGroupEnded, killCommandGroup } from './host-process.js'
+import { commandGroupEnded, killCommandGroup, trackCommandDescendants } from './host-process.js'
 
 type Params = HostParams<'host.v1.run'>
 type RunRow = Pick<HostRun, 'cwd' | 'run_id' | 'state' | 'exit_code' | 'signal' | 'reason'>
@@ -209,6 +209,7 @@ export class HostRuns {
     let child: ChildProcess | undefined
     let reason: Stop | undefined
     let cancellation: Promise<void> | undefined
+    let descendants: ReturnType<typeof trackCommandDescendants> | undefined
     let started: () => void
     const spawned = new Promise<void>((resolve) => {
       started = resolve
@@ -222,7 +223,7 @@ export class HostRuns {
       stop: (state) => {
         if (row.state !== 'running' || reason) return
         reason = state
-        if (child) cancellation = killCommandGroup(child)
+        if (child) cancellation = killCommandGroup(child, descendants)
       },
     }
     this.active.set(key, live)
@@ -250,6 +251,7 @@ export class HostRuns {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         child = running
+        descendants = trackCommandDescendants(running)
         for (const stream of ['stdout', 'stderr'] as const)
           running[stream].on('data', (data: Buffer) =>
             publish(stream, decoders[stream].write(data))

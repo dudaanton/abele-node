@@ -165,7 +165,7 @@ export class HostReceipts {
         const state = snapshotState(this.snapshot(p.chat_id, prepared.id, true))
         const recover =
           state === 'after'
-            ? { value: JSON.parse(prepared.body) as HostChange }
+            ? { value: JSON.parse(prepared.body) as EffectValue }
             : state === 'before'
               ? {
                   error: {
@@ -196,8 +196,12 @@ export class HostReceipts {
     return { state: 'done', value: stored.value }
   }
 
-  saveSnapshot(p: EffectParams, change: HostChange, snapshot: HostSnapshot) {
-    const id = change.change_id
+  saveSnapshot(
+    p: EffectParams,
+    change: HostChange | HostResult<'host.v1.restore'>,
+    snapshot: HostSnapshot,
+    id = change.change_id
+  ) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.db
